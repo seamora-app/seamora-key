@@ -38,7 +38,12 @@ Desktop.ini
 # Local environment & signing material
 .env
 .env.*
+.signing-local/
 *.p12
+*.p8
 *.cer
+*.csr
 *.key
 *.pem
+*.provisionprofile
+*.mobileprovision

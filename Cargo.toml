@@ -7,10 +7,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "2026.12.16"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Daniel Do <connect@seamora.app>"]
+license = "GPL-3.0-or-later"
 description = "seamora-key — Lightweight Vietnamese typing tool and encoding converter for Windows and macOS"
 
 [workspace.dependencies]

@@ -1185,7 +1185,7 @@ impl App {
             WindowKind::Converter => Size::new(560.0, 540.0),
             WindowKind::Shortcuts => Size::new(520.0, 470.0),
             WindowKind::ExcludedApps => Size::new(520.0, 440.0),
-            WindowKind::About => Size::new(450.0, 455.0),
+            WindowKind::About => Size::new(450.0, 490.0),
             WindowKind::Dialog => Size::new(480.0, 265.0),
         };
         let settings = window::Settings {

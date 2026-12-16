@@ -8,6 +8,8 @@ pub const BUNDLE_ID: &str = "vn.key.seamora.app";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_OWNER: &str = "Daniel Do";
 pub const APP_COPYRIGHT: &str = "© 2026 Daniel Do";
+pub const APP_LICENSE: &str = env!("CARGO_PKG_LICENSE");
+pub const APP_LICENSE_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 pub const APP_WEBSITE: &str = "https://seamora.app";
 pub const APP_EMAIL: &str = "connect@seamora.app";
 

@@ -27,6 +27,7 @@ try {
 
     New-Item -ItemType Directory -Force -Path $Dist | Out-Null
     Copy-Item -Force (Join-Path $Root "target\release\seamora-key.exe") $OutExe
+    Copy-Item -Force (Join-Path $Root "LICENSE") (Join-Path $Dist "LICENSE")
 
     $hash = (Get-FileHash -Algorithm SHA256 $OutExe).Hash
     "$hash  seamora-key.exe" | Set-Content -Encoding UTF8 $HashFile

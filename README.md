@@ -50,3 +50,9 @@ CODESIGN_IDENTITY="seamora-key Local Dev" ./scripts/build-macos-app.sh --dev
 
 - **macOS:** `~/Library/Application Support/seamora-key/` (`settings.ini`, `shortcuts.ini`, `hook.log`, `seamora-key.lock`)
 - **Windows:** `%LOCALAPPDATA%\seamora-key\` (`settings.ini`, `shortcuts.ini`, `hook.log`)
+
+## License
+
+Copyright © 2026 Daniel Do.
+
+`seamora-key` is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License** as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.

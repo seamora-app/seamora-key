@@ -1,7 +1,8 @@
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use seamora_core::i18n::{
-    APP_COPYRIGHT, APP_EMAIL, APP_NAME, APP_VERSION, APP_WEBSITE, about_description, t,
+    APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_NAME, APP_VERSION, APP_WEBSITE,
+    about_description, t,
 };
 
 use crate::app::Message;
@@ -108,6 +109,12 @@ fn overview_content(english: bool) -> Element<'static, Message> {
     let meta_card = container(column![
         meta_row(t(english, "Bản quyền", "Copyright"), APP_COPYRIGHT),
         rule::horizontal(1).style(theme::flat_divider),
+        link_row(
+            t(english, "Giấy phép", "License"),
+            APP_LICENSE,
+            APP_LICENSE_URL,
+        ),
+        rule::horizontal(1).style(theme::flat_divider),
         link_row(t(english, "Trang web", "Website"), APP_WEBSITE, APP_WEBSITE),
         rule::horizontal(1).style(theme::flat_divider),
         link_row(t(english, "Liên hệ", "Email"), APP_EMAIL, MAILTO_EMAIL),
@@ -128,8 +135,8 @@ fn overview_content(english: bool) -> Element<'static, Message> {
 
     let note = text(t(
         english,
-        "Sử dụng các thư viện mã nguồn mở (MIT, Apache-2.0, Zlib, Unicode-3.0) và phông chữ gốc của hệ điều hành.",
-        "Built with open-source libraries (MIT, Apache-2.0, Zlib, Unicode-3.0) and native system fonts.",
+        "Sử dụng các thư viện mã nguồn mở tương thích (MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0, MPL-2.0, Unicode-3.0) và phông chữ gốc của hệ điều hành.",
+        "Built with compatible open-source libraries (MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0, MPL-2.0, Unicode-3.0) and native system fonts.",
     ))
     .size(11)
     .color(TEXT_MUTED);
