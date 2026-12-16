@@ -1,0 +1,834 @@
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread::{self, JoinHandle};
+
+use seamora_core::settings::SettingsStore;
+use seamora_core::viet::Edit;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, INPUT, KEYEVENTF_KEYUP,
+    LASTINPUTINFO, MapVirtualKeyW, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_5,
+    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetWindowLongW, GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
+    PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WNDCLASSW,
+};
+
+use crate::hook::processor::{
+    HookAction, HookProcessor, KeyInput, LogicalKey, PunctKey, TrailingAction,
+};
+use crate::logger::log_hook;
+use crate::traits::{DeliveryMode, HookEvent, HookEventSink, INJECTION_MARKER};
+use crate::windows::input::{build_edit_inputs, make_key_input};
+
+const WATCHDOG_TIMER_ID: usize = 1;
+const WATCHDOG_INTERVAL_MS: u32 = 2_000;
+const REHOOK_MIN_GAP_MS: u32 = 30_000;
+const LLKHF_INJECTED: u32 = 0x10;
+const ES_PASSWORD: i32 = 0x20;
+const US_KLID: usize = 0x0409_0409;
+
+// WTS session change reasons (WinUser.h)
+const WTS_CONSOLE_CONNECT: usize = 0x1;
+const WTS_REMOTE_CONNECT: usize = 0x3;
+const WTS_SESSION_LOGON: usize = 0x5;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+// Power broadcast resume reasons
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+const TRACKED_MOD_VKS: &[(u16, LogicalKey)] = &[
+    (VK_LSHIFT, LogicalKey::LShift),
+    (VK_RSHIFT, LogicalKey::RShift),
+    (VK_LCONTROL, LogicalKey::LCtrl),
+    (VK_RCONTROL, LogicalKey::RCtrl),
+    (VK_LMENU, LogicalKey::LAlt),
+    (VK_RMENU, LogicalKey::RAlt),
+    (VK_LWIN, LogicalKey::LMeta),
+    (VK_RWIN, LogicalKey::RMeta),
+];
+
+struct WinHookState {
+    settings: Arc<SettingsStore>,
+    sink: HookEventSink,
+    processor: HookProcessor,
+    last_external_app_id: Arc<RwLock<Option<String>>>,
+    keyboard_hook: HHOOK,
+    mouse_hook: HHOOK,
+    own_pid: u32,
+    own_integrity: i32,
+    back_scan: u16,
+    foreground: HWND,
+    focus: HWND,
+    layout: isize,
+    target_pid: u32,
+    target_app_id: Option<String>,
+    last_opts_gen_for_target: u64,
+    allowed: bool,
+    delivery_mode: DeliveryMode,
+    synthesized_shift_release: bool,
+    last_key_tick: u32,
+    last_mouse_tick: u32,
+    last_rehook_tick: u32,
+    resync_requested: bool,
+}
+
+thread_local! {
+    static HOOK_STATE: RefCell<Option<Box<WinHookState>>> = const { RefCell::new(None) };
+}
+
+/// Windows global low-level keyboard & mouse hook (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`).
+pub struct WindowsInputHook {
+    thread_id: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    last_external_app_id: Arc<RwLock<Option<String>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WindowsInputHook {
+    pub fn start(settings: Arc<SettingsStore>, sink: HookEventSink) -> Result<Self, String> {
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let last_external_app_id = Arc::new(RwLock::new(None));
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+        let tid_bg = Arc::clone(&thread_id);
+        let app_id_bg = Arc::clone(&last_external_app_id);
+        let worker = thread::Builder::new()
+            .name("seamora-key input hook".to_string())
+            .spawn(move || {
+                run_win_hook_thread(tid_bg, settings, sink, app_id_bg, ready_tx);
+            })
+            .map_err(|e| format!("Failed to spawn hook thread: {e}"))?;
+
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                thread_id,
+                stop,
+                last_external_app_id,
+                worker: Some(worker),
+            }),
+            Ok(Err(e)) => {
+                let _ = worker.join();
+                Err(e)
+            }
+            Err(_) => Err("Keyboard hook startup timed out.".to_string()),
+        }
+    }
+
+    pub fn last_external_app_id(&self) -> Option<String> {
+        self.last_external_app_id.read().unwrap().clone()
+    }
+}
+
+impl Drop for WindowsInputHook {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_win_hook_thread(
+    tid_slot: Arc<AtomicU32>,
+    settings: Arc<SettingsStore>,
+    sink: HookEventSink,
+    last_external_app_id: Arc<RwLock<Option<String>>>,
+    ready_tx: mpsc::Sender<Result<(), String>>,
+) {
+    unsafe {
+        let tid = GetCurrentThreadId();
+        tid_slot.store(tid, Ordering::Release);
+        let mut msg = std::mem::zeroed();
+        PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, 0);
+
+        let own_integrity = process_integrity_handle(GetCurrentProcess());
+        if own_integrity < 0 {
+            let _ = ready_tx.send(Err("Cannot determine process integrity.".to_string()));
+            return;
+        }
+
+        let back_scan = MapVirtualKeyW(VK_BACK as u32, 0) as u16;
+        let now = GetTickCount();
+        let mut state = Box::new(WinHookState {
+            settings,
+            sink,
+            processor: HookProcessor::new(),
+            last_external_app_id,
+            keyboard_hook: ptr::null_mut(),
+            mouse_hook: ptr::null_mut(),
+            own_pid: std::process::id(),
+            own_integrity,
+            back_scan,
+            foreground: ptr::null_mut(),
+            focus: ptr::null_mut(),
+            layout: 0,
+            target_pid: 0,
+            target_app_id: None,
+            last_opts_gen_for_target: 0,
+            allowed: false,
+            delivery_mode: DeliveryMode::Direct,
+            synthesized_shift_release: false,
+            last_key_tick: now,
+            last_mouse_tick: now,
+            last_rehook_tick: now.wrapping_sub(REHOOK_MIN_GAP_MS),
+            resync_requested: false,
+        });
+
+        let active_mods = query_live_modifiers();
+        state.processor.resync_modifiers(&active_mods);
+
+        if let Err(e) = install_hooks(&mut state, true) {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+
+        // Hidden message-only window for watchdog timer, WTS session notifications, and power resume.
+        let msg_hwnd = create_message_window();
+        if !msg_hwnd.is_null() {
+            WTSRegisterSessionNotification(msg_hwnd, NOTIFY_FOR_THIS_SESSION);
+            SetTimer(msg_hwnd, WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None);
+        }
+
+        HOOK_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(state);
+        });
+
+        let _ = ready_tx.send(Ok(()));
+
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+
+        if !msg_hwnd.is_null() {
+            KillTimer(msg_hwnd, WATCHDOG_TIMER_ID);
+            WTSUnRegisterSessionNotification(msg_hwnd);
+            DestroyWindow(msg_hwnd);
+        }
+
+        HOOK_STATE.with(|slot| {
+            if let Some(st) = slot.borrow_mut().take() {
+                if !st.mouse_hook.is_null() {
+                    UnhookWindowsHookEx(st.mouse_hook);
+                }
+                if !st.keyboard_hook.is_null() {
+                    UnhookWindowsHookEx(st.keyboard_hook);
+                }
+            }
+        });
+    }
+}
+
+unsafe fn create_message_window() -> HWND {
+    let class_name: Vec<u16> = "SeamoraKeyHookMsgWnd\0".encode_utf16().collect();
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(msg_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: ptr::null_mut(),
+        hCursor: ptr::null_mut(),
+        hbrBackground: ptr::null_mut(),
+        lpszMenuName: ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    unsafe {
+        RegisterClassW(&wc);
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        )
+    }
+}
+
+unsafe extern "system" fn msg_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_WTSSESSION_CHANGE => {
+            if matches!(
+                wparam,
+                WTS_SESSION_UNLOCK | WTS_SESSION_LOGON | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+            ) {
+                HOOK_STATE.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.resync_requested = true;
+                    }
+                });
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
+                HOOK_STATE.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.resync_requested = true;
+                    }
+                });
+            }
+            1
+        }
+        WM_TIMER if wparam == WATCHDOG_TIMER_ID => {
+            HOOK_STATE.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    check_hooks_watchdog(st);
+                }
+            });
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn install_hooks(st: &mut WinHookState, startup: bool) -> Result<(), String> {
+    let module = unsafe { GetModuleHandleW(ptr::null()) };
+    let new_kb = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_keyboard), module, 0) };
+    if new_kb.is_null() {
+        let err = unsafe { GetLastError() };
+        let msg = format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed, error {err}");
+        if startup {
+            return Err(msg);
+        }
+        log_hook(&msg);
+        return Err(msg);
+    }
+    let new_mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module, 0) };
+    if new_mouse.is_null() {
+        let err = unsafe { GetLastError() };
+        unsafe { UnhookWindowsHookEx(new_kb) };
+        let msg = format!("SetWindowsHookExW(WH_MOUSE_LL) failed, error {err}");
+        if startup {
+            return Err(msg);
+        }
+        log_hook(&msg);
+        return Err(msg);
+    }
+    let old_kb = st.keyboard_hook;
+    let old_mouse = st.mouse_hook;
+    st.keyboard_hook = new_kb;
+    st.mouse_hook = new_mouse;
+    if !old_kb.is_null() {
+        unsafe { UnhookWindowsHookEx(old_kb) };
+    }
+    if !old_mouse.is_null() {
+        unsafe { UnhookWindowsHookEx(old_mouse) };
+    }
+    let now = unsafe { GetTickCount() };
+    st.last_key_tick = now;
+    st.last_mouse_tick = now;
+    Ok(())
+}
+
+fn check_hooks_watchdog(st: &mut WinHookState) {
+    let now = unsafe { GetTickCount() };
+    let mut reason: Option<String> = None;
+    let session = st.resync_requested;
+    if session {
+        st.resync_requested = false;
+        reason = Some("session unlock or resume from sleep".to_string());
+    } else if now.wrapping_sub(st.last_rehook_tick) >= REHOOK_MIN_GAP_MS {
+        let mut info = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if unsafe { GetLastInputInfo(&mut info) } != 0 {
+            let since_key = info.dwTime.wrapping_sub(st.last_key_tick) as i32;
+            let since_mouse = info.dwTime.wrapping_sub(st.last_mouse_tick) as i32;
+            if since_key > 1500 && since_mouse > 500 {
+                reason = Some(format!(
+                    "input seen by Windows but not by the keyboard hook ({since_key} ms)"
+                ));
+            }
+        }
+    }
+    let Some(reason) = reason else {
+        return;
+    };
+    st.last_rehook_tick = now;
+    if session {
+        let active = query_live_modifiers();
+        st.processor.resync_modifiers(&active);
+        st.synthesized_shift_release = false;
+    }
+    let ok = unsafe { install_hooks(st, false).is_ok() };
+    log_hook(format!(
+        "Hook re-installed ({}): {reason}",
+        if ok { "ok" } else { "failed" }
+    ));
+}
+
+fn query_live_modifiers() -> Vec<LogicalKey> {
+    let mut mods = Vec::new();
+    for &(vk, logical) in TRACKED_MOD_VKS {
+        if unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } {
+            mods.push(logical);
+        }
+    }
+    mods
+}
+
+fn drop_stale_keys(st: &mut WinHookState, except_vk: u16) {
+    for &(vk, logical) in TRACKED_MOD_VKS {
+        if vk != except_vk
+            && st.processor.is_mod_down(logical)
+            && unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) == 0 }
+            && st.processor.drop_stale_modifier(logical)
+        {
+            log_hook(format!("Dropped stale key state, vk={vk}"));
+        }
+    }
+}
+
+unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut next_hook: HHOOK = ptr::null_mut();
+    if code >= 0 {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            HOOK_STATE.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    next_hook = st.mouse_hook;
+                    st.last_mouse_tick = unsafe { GetTickCount() };
+                    let m = wparam as u32;
+                    if matches!(
+                        m,
+                        WM_LBUTTONDOWN
+                            | WM_RBUTTONDOWN
+                            | WM_MBUTTONDOWN
+                            | WM_XBUTTONDOWN
+                            | WM_MOUSEWHEEL
+                            | WM_MOUSEHWHEEL
+                    ) {
+                        st.processor.on_mouse_event();
+                    }
+                }
+            });
+        }));
+    }
+    unsafe { CallNextHookEx(next_hook, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn on_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut next_hook: HHOOK = ptr::null_mut();
+    let mut swallow = false;
+    if code >= 0 && lparam != 0 {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            HOOK_STATE.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    next_hook = st.keyboard_hook;
+                    st.last_key_tick = unsafe { GetTickCount() };
+                    let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+                    swallow = handle_win_key(st, wparam as u32, kb);
+                }
+            });
+        }));
+        if res.is_err() {
+            log_hook("Recovered from panic inside Windows WH_KEYBOARD_LL callback.");
+            swallow = false;
+        }
+    }
+    if swallow {
+        1
+    } else {
+        unsafe { CallNextHookEx(next_hook, code, wparam, lparam) }
+    }
+}
+
+fn map_win_vk(vk: u32) -> LogicalKey {
+    match vk as u16 {
+        65..=90 => LogicalKey::Letter(vk as u8),
+        48..=57 => LogicalKey::Digit(vk as u8),
+        96..=105 => LogicalKey::Digit(b'0' + (vk as u8 - 96)),
+        0xDB => LogicalKey::LeftBracket,
+        0xDD => LogicalKey::RightBracket,
+        VK_OEM_PERIOD => LogicalKey::Punctuation(PunctKey::Period),
+        VK_OEM_COMMA => LogicalKey::Punctuation(PunctKey::Comma),
+        VK_OEM_1 => LogicalKey::Punctuation(PunctKey::Semicolon),
+        VK_OEM_2 => LogicalKey::Punctuation(PunctKey::Slash),
+        VK_OEM_7 => LogicalKey::Punctuation(PunctKey::Quote),
+        VK_OEM_MINUS => LogicalKey::Punctuation(PunctKey::Minus),
+        VK_OEM_PLUS => LogicalKey::Punctuation(PunctKey::Equal),
+        VK_OEM_5 => LogicalKey::Punctuation(PunctKey::Backslash),
+        VK_OEM_3 => LogicalKey::Punctuation(PunctKey::Grave),
+        32 => LogicalKey::Space,
+        VK_RETURN => LogicalKey::Enter,
+        VK_TAB => LogicalKey::Tab,
+        VK_ESCAPE => LogicalKey::Escape,
+        VK_BACK => LogicalKey::Backspace,
+        VK_LSHIFT | VK_SHIFT => LogicalKey::LShift,
+        VK_RSHIFT => LogicalKey::RShift,
+        VK_LCONTROL | VK_CONTROL => LogicalKey::LCtrl,
+        VK_RCONTROL => LogicalKey::RCtrl,
+        VK_LMENU | VK_MENU => LogicalKey::LAlt,
+        VK_RMENU => LogicalKey::RAlt,
+        VK_LWIN => LogicalKey::LMeta,
+        VK_RWIN => LogicalKey::RMeta,
+        VK_CAPITAL => LogicalKey::CapsLock,
+        _ => LogicalKey::Other(vk),
+    }
+}
+
+fn is_live_shift_down(st: &WinHookState) -> bool {
+    if st.processor.is_mod_down(LogicalKey::LShift) || st.processor.is_mod_down(LogicalKey::RShift)
+    {
+        return true;
+    }
+    !st.synthesized_shift_release
+        && unsafe {
+            (GetAsyncKeyState(VK_LSHIFT as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RSHIFT as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0
+        }
+}
+
+fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
+    let press = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let release = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if !press && !release {
+        return false;
+    }
+    if (kb.flags & LLKHF_INJECTED) != 0 {
+        if kb.dwExtraInfo != INJECTION_MARKER as usize && press {
+            st.processor.reset_word();
+        }
+        return false;
+    }
+
+    let vk = kb.vkCode;
+    drop_stale_keys(st, vk as u16);
+
+    let key_input = KeyInput {
+        key: map_win_vk(vk),
+        raw_code: vk,
+        pressed: press,
+        shift_down: is_live_shift_down(st),
+        caps_lock_on: unsafe { (GetKeyState(VK_CAPITAL as i32) & 1) != 0 },
+        ctrl_down: st.processor.is_mod_down(LogicalKey::LCtrl)
+            || st.processor.is_mod_down(LogicalKey::RCtrl),
+        alt_down: st.processor.is_mod_down(LogicalKey::LAlt)
+            || st.processor.is_mod_down(LogicalKey::RAlt),
+        meta_down: st.processor.is_mod_down(LogicalKey::LMeta)
+            || st.processor.is_mod_down(LogicalKey::RMeta),
+    };
+
+    let target_allowed = if press && !key_input.key.is_modifier() {
+        validate_target(st)
+    } else {
+        true
+    };
+    let opts = st.settings.current();
+    let opts_gen = st.settings.generation();
+
+    match st
+        .processor
+        .handle_key(key_input, &opts, opts_gen, target_allowed)
+    {
+        HookAction::PassThrough => false,
+        HookAction::Swallow => true,
+        HookAction::ToggleMode => {
+            let next = st.settings.toggle_mode();
+            if next.smart_switch
+                && let Some(app_id) = st.last_external_app_id.read().unwrap().clone()
+            {
+                st.settings.record_app_mode(&app_id, next.vietnamese);
+            }
+            (st.sink)(HookEvent::ModeToggled);
+            false
+        }
+        HookAction::Inject { edit, trailing } => {
+            if !verify_focus_unchanged(st) {
+                st.processor.reset_word();
+                return false;
+            }
+            inject_edit(st, &edit, trailing);
+            true
+        }
+    }
+}
+
+fn focus_hwnd(thread: u32, fg: HWND) -> HWND {
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if unsafe { GetGUIThreadInfo(thread, &mut info) } != 0 && !info.hwndFocus.is_null() {
+        info.hwndFocus
+    } else {
+        fg
+    }
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn is_classic_edit_class(cls: &str) -> bool {
+    cls.eq_ignore_ascii_case("Edit") || cls.to_ascii_lowercase().contains("richedit")
+}
+
+fn is_classic_password(hwnd: HWND) -> bool {
+    let cls = window_class_name(hwnd);
+    is_classic_edit_class(&cls) && (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_PASSWORD) != 0
+}
+
+fn validate_target(st: &mut WinHookState) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() {
+        st.processor.reset_word();
+        return false;
+    }
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    if thread == 0 || pid == 0 {
+        st.processor.reset_word();
+        return false;
+    }
+    let f = focus_hwnd(thread, fg);
+    let hkl = unsafe { GetKeyboardLayout(thread) } as isize;
+    let mut fp = 0u32;
+    unsafe { GetWindowThreadProcessId(f, &mut fp) };
+    if fp == 0 {
+        fp = pid;
+    }
+    let cur_gen = st.settings.generation();
+    if fg != st.foreground
+        || f != st.focus
+        || hkl != st.layout
+        || fp != st.target_pid
+        || cur_gen != st.last_opts_gen_for_target
+    {
+        let pid_changed = fp != st.target_pid;
+        if fg != st.foreground || f != st.focus || hkl != st.layout || pid_changed {
+            st.processor.reset_word();
+        }
+        st.foreground = fg;
+        st.focus = f;
+        st.layout = hkl;
+        st.target_pid = fp;
+        st.last_opts_gen_for_target = cur_gen;
+
+        if pid_changed {
+            st.target_app_id = if fp == st.own_pid {
+                None
+            } else {
+                process_exe_name_pid(fp)
+            };
+        }
+
+        let excluded = st
+            .target_app_id
+            .as_deref()
+            .is_some_and(|id| st.settings.is_app_excluded(id));
+
+        if pid_changed && let Some(app_id) = st.target_app_id.clone() {
+            *st.last_external_app_id.write().unwrap() = Some(app_id.clone());
+            let opts = st.settings.current();
+            if opts.smart_switch && !excluded {
+                if let Some(saved_vi) = st.settings.lookup_app_mode(&app_id) {
+                    if saved_vi != opts.vietnamese {
+                        st.settings.set_vietnamese(saved_vi);
+                        (st.sink)(HookEvent::ModeToggled);
+                    }
+                } else {
+                    st.settings.record_app_mode(&app_id, opts.vietnamese);
+                }
+            }
+            (st.sink)(HookEvent::FrontmostAppChanged { app_id, excluded });
+        }
+
+        let il = if fp == st.own_pid {
+            st.own_integrity
+        } else {
+            process_integrity_pid(fp)
+        };
+        let us = (hkl as usize & 0xFFFF_FFFF) == US_KLID;
+        st.allowed = us
+            && fp != st.own_pid
+            && !excluded
+            && il >= 0
+            && il <= st.own_integrity
+            && !is_classic_password(f);
+        let cls = window_class_name(if !f.is_null() { f } else { fg });
+        st.delivery_mode = if st.allowed && !is_classic_edit_class(&cls) {
+            DeliveryMode::GuardChar
+        } else {
+            DeliveryMode::Direct
+        };
+    }
+    st.allowed
+}
+
+fn verify_focus_unchanged(st: &WinHookState) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    let mut pid = 0u32;
+    let th = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    fg == st.foreground && th != 0 && focus_hwnd(th, fg) == st.focus
+}
+
+fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
+    let l_shift = st.processor.is_mod_down(LogicalKey::LShift)
+        || (!st.synthesized_shift_release
+            && unsafe { (GetAsyncKeyState(VK_LSHIFT as i32) as u16 & 0x8000) != 0 });
+    let r_shift = st.processor.is_mod_down(LogicalKey::RShift)
+        || (!st.synthesized_shift_release
+            && unsafe { (GetAsyncKeyState(VK_RSHIFT as i32) as u16 & 0x8000) != 0 });
+
+    if l_shift {
+        st.synthesized_shift_release = true;
+        send_inputs(&[make_key_input(VK_LSHIFT, 0, KEYEVENTF_KEYUP)]);
+    }
+    if r_shift {
+        st.synthesized_shift_release = true;
+        send_inputs(&[make_key_input(VK_RSHIFT, 0, KEYEVENTF_KEYUP)]);
+    }
+
+    let seq = build_edit_inputs(edit, trailing, st.delivery_mode, st.back_scan);
+    if !seq.is_empty() && send_inputs(&seq) != seq.len() as u32 {
+        st.processor.reset_word();
+        (st.sink)(HookEvent::InjectionFailed);
+    }
+
+    let mut restore = Vec::with_capacity(2);
+    if l_shift && st.processor.is_mod_down(LogicalKey::LShift) {
+        restore.push(make_key_input(VK_LSHIFT, 0, 0));
+    }
+    if r_shift && st.processor.is_mod_down(LogicalKey::RShift) {
+        restore.push(make_key_input(VK_RSHIFT, 0, 0));
+    }
+    st.synthesized_shift_release = false;
+    if !restore.is_empty() {
+        send_inputs(&restore);
+    }
+}
+
+fn send_inputs(inputs: &[INPUT]) -> u32 {
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    }
+}
+
+fn process_exe_name_pid(pid: u32) -> Option<String> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(h) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or(&path).trim();
+    if file_name.is_empty() {
+        None
+    } else {
+        Some(file_name.to_ascii_lowercase())
+    }
+}
+
+fn process_integrity_pid(pid: u32) -> i32 {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return -1;
+    }
+    let il = process_integrity_handle(h);
+    unsafe { CloseHandle(h) };
+    il
+}
+
+fn process_integrity_handle(process: HANDLE) -> i32 {
+    if process.is_null() {
+        return -1;
+    }
+    let mut token: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return -1;
+    }
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenIntegrityLevel, ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        unsafe { CloseHandle(token) };
+        return -1;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return -1;
+    }
+    let label = unsafe { &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
+    let sid = label.Label.Sid;
+    if sid.is_null() {
+        return -1;
+    }
+    let count = unsafe { *GetSidSubAuthorityCount(sid) };
+    if count == 0 {
+        return -1;
+    }
+    unsafe { *GetSidSubAuthority(sid, (count - 1) as u32) as i32 }
+}

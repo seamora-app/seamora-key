@@ -1,0 +1,8 @@
+[package]
+name = "seamora-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+unicode-normalization.workspace = true

@@ -1,0 +1,63 @@
+name: seamora-key CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+defaults:
+  run:
+    working-directory: seamora-key
+
+jobs:
+  check:
+    name: Format & Clippy
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test-core:
+    name: Core Typing & Corpus Tests (~886k assertions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p seamora-core --release
+
+  build-macos:
+    name: macOS Universal (.app)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --workspace --release
+      - run: ./scripts/build-macos-app.sh --universal
+      - run: |
+          cd dist
+          zip -ry seamora-key-macos-universal.app.zip seamora-key.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seamora-key-macos-universal
+          path: seamora-key/dist/seamora-key-macos-universal.app.zip
+
+  build-windows:
+    name: Windows x86_64 (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: pwsh
+        run: .\scripts\build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seamora-key-windows-x64
+          path: |
+            seamora-key/dist/seamora-key.exe
+            seamora-key/dist/seamora-key.exe@Hash.txt

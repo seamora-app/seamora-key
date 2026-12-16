@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <filter id="macos_shadow" x="-8%" y="-6%" width="116%" height="118%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#07284B" flood-opacity="0.28"/>
+    </filter>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1986E3"/>
+      <stop offset="100%" stop-color="#0A59A0"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="25%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="rib_low" x1="65%" y1="5%" x2="10%" y2="95%">
+      <stop offset="0%" stop-color="#5EB5FA"/>
+      <stop offset="45%" stop-color="#9CD5FF"/>
+      <stop offset="100%" stop-color="#D9EEFF"/>
+    </linearGradient>
+    <linearGradient id="rib_up" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EDF6FF"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(100 96) scale(1.609375)" filter="url(#macos_shadow)">
+    <path d="M 152.58 0.00 L 359.42 0.00 C 430.08 0.00, 461.82 10.24, 483.33 28.67 C 501.76 50.18, 512.00 81.92, 512.00 152.58 L 512.00 359.42 C 512.00 430.08, 501.76 461.82, 483.33 483.33 C 461.82 501.76, 430.08 512.00, 359.42 512.00 L 152.58 512.00 C 81.92 512.00, 50.18 501.76, 28.67 483.33 C 10.24 461.82, 0.00 430.08, 0.00 359.42 L 0.00 152.58 C 0.00 81.92, 10.24 50.18, 28.67 28.67 C 50.18 10.24, 81.92 0.00, 152.58 0.00 Z" fill="url(#bg)"/>
+    <path d="M 152.58 0.00 L 359.42 0.00 C 430.08 0.00, 461.82 10.24, 483.33 28.67 C 501.76 50.18, 512.00 81.92, 512.00 152.58 L 512.00 359.42 C 512.00 430.08, 501.76 461.82, 483.33 483.33 C 461.82 501.76, 430.08 512.00, 359.42 512.00 L 152.58 512.00 C 81.92 512.00, 50.18 501.76, 28.67 483.33 C 10.24 461.82, 0.00 430.08, 0.00 359.42 L 0.00 152.58 C 0.00 81.92, 10.24 50.18, 28.67 28.67 C 50.18 10.24, 81.92 0.00, 152.58 0.00 Z" stroke="url(#rim)" stroke-width="3"/>
+    <g transform="translate(256 256) skewX(-9) translate(-256 -256)">
+      <path d="M 208 228 L 304 228 A 84 84 0 0 1 304 396 L 150 396 Q 137 396, 142 384 L 156 351 Q 161 340, 174 340 L 304 340 A 28 28 0 0 0 304 284 L 208 284 Z" fill="url(#rib_low)"/>
+      <path d="M 362 116 Q 375 116, 370 128 L 356 161 Q 351 172, 338 172 L 208 172 A 28 28 0 0 0 208 228 L 304 228 A 28 28 0 0 1 304 284 L 208 284 A 84 84 0 0 1 208 116 Z" fill="url(#rib_up)"/>
+    </g>
+  </g>
+</svg>

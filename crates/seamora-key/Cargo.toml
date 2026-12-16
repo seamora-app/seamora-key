@@ -1,0 +1,22 @@
+[package]
+name = "seamora-key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description.workspace = true
+
+[dependencies]
+seamora-core.workspace = true
+seamora-platform.workspace = true
+iced.workspace = true
+tray-icon.workspace = true
+global-hotkey.workspace = true
+arboard.workspace = true
+rfd.workspace = true
+png.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource.workspace = true

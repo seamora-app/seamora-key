@@ -1,0 +1,134 @@
+use std::io;
+use std::ptr;
+
+use seamora_core::i18n::PRODUCT_NAME;
+use seamora_core::settings::StartupAdapter;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Manages Current-User Windows Startup via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+#[derive(Debug, Default)]
+pub struct WindowsStartup;
+
+impl WindowsStartup {
+    fn read_value() -> Option<String> {
+        let subkey = to_wide_z(RUN_SUBKEY);
+        let value_name = to_wide_z(PRODUCT_NAME);
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != ERROR_SUCCESS || hkey.is_null() {
+            return None;
+        }
+        let mut bytes: u32 = 0;
+        let rc_len = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if rc_len != ERROR_SUCCESS || bytes < 2 {
+            unsafe { RegCloseKey(hkey) };
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let rc_data = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut bytes,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if rc_data != ERROR_SUCCESS {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf16(&buf).ok()
+    }
+}
+
+impl StartupAdapter for WindowsStartup {
+    fn is_enabled(&self) -> bool {
+        Self::read_value().is_some()
+    }
+
+    fn set_enabled(&self, enabled: bool) -> io::Result<()> {
+        let subkey = to_wide_z(RUN_SUBKEY);
+        let value_name = to_wide_z(PRODUCT_NAME);
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+
+        let result = if enabled {
+            let exe = std::env::current_exe()?;
+            let command = format!("\"{}\" --tray", exe.to_string_lossy());
+            let already_matches =
+                Self::read_value().is_some_and(|existing| existing.eq_ignore_ascii_case(&command));
+            if already_matches {
+                Ok(())
+            } else {
+                let wide = to_wide_z(&command);
+                let byte_len = (wide.len() * 2) as u32;
+                let set_rc = unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        value_name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wide.as_ptr().cast::<u8>(),
+                        byte_len,
+                    )
+                };
+                if set_rc == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(set_rc as i32))
+                }
+            }
+        } else {
+            let del_rc = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+            // Ignore ERROR_FILE_NOT_FOUND (2) when already absent.
+            if del_rc == ERROR_SUCCESS || del_rc == 2 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(del_rc as i32))
+            }
+        };
+
+        unsafe { RegCloseKey(hkey) };
+        result
+    }
+}

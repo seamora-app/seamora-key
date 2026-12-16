@@ -1,0 +1,44 @@
+# Rust / Cargo build outputs (Cargo.lock is tracked for reproducible app builds)
+/target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+
+# Packaging & release outputs
+/dist/
+*.app/
+*.dmg
+*.icns
+*.iconset/
+*.exe
+*.msi
+*.zip
+
+# Runtime & diagnostic logs / lock files
+hook.log
+*.log
+seamora-key.lock
+
+# macOS & Windows OS metadata
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local environment & signing material
+.env
+.env.*
+*.p12
+*.cer
+*.key
+*.pem
