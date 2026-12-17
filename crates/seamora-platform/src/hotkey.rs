@@ -104,6 +104,9 @@ impl PlatformHotkeyManager {
                 }
                 match err {
                     Error::AlreadyRegistered(_) => Err(HotkeyRegisterError::AlreadyRegistered),
+                    Error::OsError(io_err) => Err(HotkeyRegisterError::OsError(
+                        io_err.raw_os_error().unwrap_or(-1),
+                    )),
                     _ => Err(HotkeyRegisterError::OsError(-1)),
                 }
             }

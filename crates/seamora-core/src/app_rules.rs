@@ -43,7 +43,7 @@ impl SmartSwitchMap {
 
     pub fn parse_ini(text: &str) -> Self {
         let mut map = Self::new();
-        for raw in text.lines() {
+        for raw in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
@@ -153,7 +153,7 @@ impl ExcludedApps {
 
     pub fn parse_text(text: &str) -> Self {
         let mut out = Self::new();
-        for raw in text.lines() {
+        for raw in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;

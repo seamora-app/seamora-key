@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, INPUT, KEYEVENTF_KEYUP,
     LASTINPUTINFO, MapVirtualKeyW, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE,
@@ -32,13 +33,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowLongW, GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
-    PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WNDCLASSW,
+    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowThreadProcessId,
+    HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, PeekMessageW, PostThreadMessageW,
+    RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WNDCLASSW,
 };
+use windows_sys::core::BOOL;
 
 use crate::hook::processor::{
     HookAction, HookProcessor, KeyInput, LogicalKey, PunctKey, TrailingAction,
@@ -52,7 +55,30 @@ const WATCHDOG_INTERVAL_MS: u32 = 2_000;
 const REHOOK_MIN_GAP_MS: u32 = 30_000;
 const LLKHF_INJECTED: u32 = 0x10;
 const ES_PASSWORD: i32 = 0x20;
-const US_KLID: usize = 0x0409_0409;
+const LANG_ENGLISH: u16 = 0x0009;
+const LANG_VIETNAMESE: u16 = 0x002A;
+const US_DEVICE_ID: u16 = 0x0409;
+
+/// Returns `true` when the Windows keyboard layout `HKL` is a standard Latin/English layout
+/// compatible with Seamora Key (US, US-International, US-Apple Boot Camp, UK, AU, CA, Dvorak,
+/// Colemak), while bypassing East-Asian / third-party IMEs (`0xE000..=0xEFFF`), Windows built-in
+/// Vietnamese keyboard/IME (`LANG_VIETNAMESE`), and non-Latin layouts.
+pub fn is_supported_windows_hkl(hkl: isize) -> bool {
+    let raw = (hkl as usize) & 0xFFFF_FFFF;
+    if raw == 0 {
+        return false;
+    }
+    let lang_id = (raw & 0xFFFF) as u16;
+    let device_id = ((raw >> 16) & 0xFFFF) as u16;
+    if (device_id & 0xF000) == 0xE000 {
+        return false;
+    }
+    let primary_lang = lang_id & 0x03FF;
+    if primary_lang == LANG_VIETNAMESE {
+        return false;
+    }
+    primary_lang == LANG_ENGLISH || device_id == US_DEVICE_ID
+}
 
 // WTS session change reasons (WinUser.h)
 const WTS_CONSOLE_CONNECT: usize = 0x1;
@@ -74,6 +100,23 @@ const TRACKED_MOD_VKS: &[(u16, LogicalKey)] = &[
     (VK_RWIN, LogicalKey::RMeta),
 ];
 
+/// Transient Windows taskbar / system tray / Alt-Tab chrome window classes that briefly receive
+/// OS focus when the user interacts with the tray icon or task switcher. Ignoring them for
+/// `last_external_app_id` and Smart Switch matches macOS, where clicking the menu bar never
+/// changes the frontmost application.
+pub fn is_shell_chrome_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TaskListThumbnailWnd"
+            | "MultitaskingViewFrame"
+            | "XamlExplorerHostIslandWindow"
+            | "ForegroundStaging"
+    )
+}
+
 struct WinHookState {
     settings: Arc<SettingsStore>,
     sink: HookEventSink,
@@ -81,14 +124,19 @@ struct WinHookState {
     last_external_app_id: Arc<RwLock<Option<String>>>,
     keyboard_hook: HHOOK,
     mouse_hook: HHOOK,
+    win_event_hook: HWINEVENTHOOK,
     own_pid: u32,
+    own_exe_name: Option<String>,
     own_integrity: i32,
     back_scan: u16,
+    lshift_scan: u16,
+    rshift_scan: u16,
     foreground: HWND,
     focus: HWND,
     layout: isize,
     target_pid: u32,
     target_app_id: Option<String>,
+    target_excluded: bool,
     last_opts_gen_for_target: u64,
     allowed: bool,
     delivery_mode: DeliveryMode,
@@ -181,7 +229,11 @@ fn run_win_hook_thread(
             return;
         }
 
+        let own_pid = std::process::id();
+        let own_exe_name = process_exe_name_pid(own_pid);
         let back_scan = MapVirtualKeyW(VK_BACK as u32, 0) as u16;
+        let lshift_scan = MapVirtualKeyW(VK_LSHIFT as u32, 0) as u16;
+        let rshift_scan = MapVirtualKeyW(VK_RSHIFT as u32, 0) as u16;
         let now = GetTickCount();
         let mut state = Box::new(WinHookState {
             settings,
@@ -190,14 +242,19 @@ fn run_win_hook_thread(
             last_external_app_id,
             keyboard_hook: ptr::null_mut(),
             mouse_hook: ptr::null_mut(),
-            own_pid: std::process::id(),
+            win_event_hook: ptr::null_mut(),
+            own_pid,
+            own_exe_name,
             own_integrity,
             back_scan,
+            lshift_scan,
+            rshift_scan,
             foreground: ptr::null_mut(),
             focus: ptr::null_mut(),
             layout: 0,
             target_pid: 0,
             target_app_id: None,
+            target_excluded: false,
             last_opts_gen_for_target: 0,
             allowed: false,
             delivery_mode: DeliveryMode::Direct,
@@ -216,6 +273,19 @@ fn run_win_hook_thread(
             return;
         }
 
+        // Subscribe to foreground window switches so Smart Switch, Excluded Apps, and tray status
+        // update immediately without waiting for the next keypress (matching macOS behavior).
+        state.win_event_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            ptr::null_mut(),
+            Some(on_win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let _ = validate_target(&mut state);
+
         // Hidden message-only window for watchdog timer, WTS session notifications, and power resume.
         let msg_hwnd = create_message_window();
         if !msg_hwnd.is_null() {
@@ -227,6 +297,7 @@ fn run_win_hook_thread(
             *slot.borrow_mut() = Some(state);
         });
 
+        log_hook("Windows WH_KEYBOARD_LL hook started.");
         let _ = ready_tx.send(Ok(()));
 
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -241,6 +312,9 @@ fn run_win_hook_thread(
 
         HOOK_STATE.with(|slot| {
             if let Some(st) = slot.borrow_mut().take() {
+                if !st.win_event_hook.is_null() {
+                    UnhookWinEvent(st.win_event_hook);
+                }
                 if !st.mouse_hook.is_null() {
                     UnhookWindowsHookEx(st.mouse_hook);
                 }
@@ -249,6 +323,7 @@ fn run_win_hook_thread(
                 }
             }
         });
+        log_hook("Windows WH_KEYBOARD_LL hook stopped.");
     }
 }
 
@@ -368,6 +443,9 @@ unsafe fn install_hooks(st: &mut WinHookState, startup: bool) -> Result<(), Stri
 }
 
 fn check_hooks_watchdog(st: &mut WinHookState) {
+    if st.settings.generation() != st.last_opts_gen_for_target {
+        let _ = validate_target(st);
+    }
     let now = unsafe { GetTickCount() };
     let mut reason: Option<String> = None;
     let session = st.resync_requested;
@@ -425,6 +503,27 @@ fn drop_stale_keys(st: &mut WinHookState, except_vk: u16) {
             log_hook(format!("Dropped stale key state, vk={vk}"));
         }
     }
+}
+
+unsafe extern "system" fn on_win_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        HOOK_STATE.with(|slot| {
+            if let Some(st) = slot.borrow_mut().as_mut() {
+                let _ = validate_target(st);
+            }
+        });
+    }));
 }
 
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -572,9 +671,11 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
         HookAction::PassThrough => false,
         HookAction::Swallow => true,
         HookAction::ToggleMode => {
+            let _ = validate_target(st);
             let next = st.settings.toggle_mode();
             if next.smart_switch
                 && let Some(app_id) = st.last_external_app_id.read().unwrap().clone()
+                && !st.settings.is_app_excluded(&app_id)
             {
                 st.settings.record_app_mode(&app_id, next.vietnamese);
             }
@@ -646,8 +747,9 @@ fn validate_target(st: &mut WinHookState) -> bool {
         || fp != st.target_pid
         || cur_gen != st.last_opts_gen_for_target
     {
+        let fg_changed = fg != st.foreground;
         let pid_changed = fp != st.target_pid;
-        if fg != st.foreground || f != st.focus || hkl != st.layout || pid_changed {
+        if fg_changed || f != st.focus || hkl != st.layout || pid_changed {
             st.processor.reset_word();
         }
         st.foreground = fg;
@@ -656,43 +758,67 @@ fn validate_target(st: &mut WinHookState) -> bool {
         st.target_pid = fp;
         st.last_opts_gen_for_target = cur_gen;
 
-        if pid_changed {
+        let fg_cls = window_class_name(fg);
+        let shell_chrome = is_shell_chrome_class(&fg_cls);
+        if shell_chrome {
+            st.allowed = false;
+            st.delivery_mode = DeliveryMode::Direct;
+            return false;
+        }
+
+        let prev_app_id = st.target_app_id.clone();
+        if pid_changed || fg_changed {
             st.target_app_id = if fp == st.own_pid {
                 None
             } else {
-                process_exe_name_pid(fp)
+                resolve_target_app_id(fg, fp).filter(|id| {
+                    st.own_exe_name
+                        .as_deref()
+                        .is_none_or(|own| !id.eq_ignore_ascii_case(own))
+                })
             };
         }
+        let app_changed = st.target_app_id != prev_app_id;
 
         let excluded = st
             .target_app_id
             .as_deref()
             .is_some_and(|id| st.settings.is_app_excluded(id));
+        let prev_excluded = st.target_excluded;
+        st.target_excluded = excluded;
 
-        if pid_changed && let Some(app_id) = st.target_app_id.clone() {
-            *st.last_external_app_id.write().unwrap() = Some(app_id.clone());
-            let opts = st.settings.current();
-            if opts.smart_switch && !excluded {
-                if let Some(saved_vi) = st.settings.lookup_app_mode(&app_id) {
-                    if saved_vi != opts.vietnamese {
-                        st.settings.set_vietnamese(saved_vi);
-                        (st.sink)(HookEvent::ModeToggled);
-                    }
-                } else {
-                    st.settings.record_app_mode(&app_id, opts.vietnamese);
+        if let Some(app_id) = st.target_app_id.clone() {
+            {
+                let mut ext = st.last_external_app_id.write().unwrap();
+                if ext.as_deref() != Some(app_id.as_str()) {
+                    *ext = Some(app_id.clone());
                 }
             }
-            (st.sink)(HookEvent::FrontmostAppChanged { app_id, excluded });
+            if app_changed || excluded != prev_excluded {
+                let opts = st.settings.current();
+                if app_changed && opts.smart_switch && !excluded {
+                    if let Some(saved_vi) = st.settings.lookup_app_mode(&app_id) {
+                        if saved_vi != opts.vietnamese {
+                            st.settings.set_vietnamese(saved_vi);
+                            (st.sink)(HookEvent::ModeToggled);
+                        }
+                    } else {
+                        st.settings.record_app_mode(&app_id, opts.vietnamese);
+                    }
+                }
+                (st.sink)(HookEvent::FrontmostAppChanged { app_id, excluded });
+            }
         }
 
+        let is_own_app = fp == st.own_pid || st.target_app_id.is_none();
         let il = if fp == st.own_pid {
             st.own_integrity
         } else {
             process_integrity_pid(fp)
         };
-        let us = (hkl as usize & 0xFFFF_FFFF) == US_KLID;
-        st.allowed = us
-            && fp != st.own_pid
+        let latin_layout = is_supported_windows_hkl(hkl);
+        st.allowed = latin_layout
+            && !is_own_app
             && !excluded
             && il >= 0
             && il <= st.own_integrity
@@ -724,11 +850,11 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
 
     if l_shift {
         st.synthesized_shift_release = true;
-        send_inputs(&[make_key_input(VK_LSHIFT, 0, KEYEVENTF_KEYUP)]);
+        send_inputs(&[make_key_input(VK_LSHIFT, st.lshift_scan, KEYEVENTF_KEYUP)]);
     }
     if r_shift {
         st.synthesized_shift_release = true;
-        send_inputs(&[make_key_input(VK_RSHIFT, 0, KEYEVENTF_KEYUP)]);
+        send_inputs(&[make_key_input(VK_RSHIFT, st.rshift_scan, KEYEVENTF_KEYUP)]);
     }
 
     let seq = build_edit_inputs(edit, trailing, st.delivery_mode, st.back_scan);
@@ -739,10 +865,10 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
 
     let mut restore = Vec::with_capacity(2);
     if l_shift && st.processor.is_mod_down(LogicalKey::LShift) {
-        restore.push(make_key_input(VK_LSHIFT, 0, 0));
+        restore.push(make_key_input(VK_LSHIFT, st.lshift_scan, 0));
     }
     if r_shift && st.processor.is_mod_down(LogicalKey::RShift) {
-        restore.push(make_key_input(VK_RSHIFT, 0, 0));
+        restore.push(make_key_input(VK_RSHIFT, st.rshift_scan, 0));
     }
     st.synthesized_shift_release = false;
     if !restore.is_empty() {
@@ -758,6 +884,50 @@ fn send_inputs(inputs: &[INPUT]) -> u32 {
             size_of::<INPUT>() as i32,
         )
     }
+}
+
+struct UwpChildCtx {
+    host_pid: u32,
+    child_pid: u32,
+}
+
+unsafe extern "system" fn find_uwp_child_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam as *mut UwpChildCtx) };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid != 0 && pid != ctx.host_pid {
+        let cls = window_class_name(hwnd);
+        if cls == "Windows.UI.Core.CoreWindow" {
+            ctx.child_pid = pid;
+            return 0;
+        }
+    }
+    1
+}
+
+/// Resolve the user-facing executable name for a foreground/focus window, unwrapping
+/// `ApplicationFrameHost.exe` to its hosted UWP `Windows.UI.Core.CoreWindow` app when present.
+fn resolve_target_app_id(fg: HWND, focus_pid: u32) -> Option<String> {
+    let exe = process_exe_name_pid(focus_pid)?;
+    if exe == "applicationframehost.exe" && !fg.is_null() {
+        let mut ctx = UwpChildCtx {
+            host_pid: focus_pid,
+            child_pid: 0,
+        };
+        unsafe {
+            EnumChildWindows(
+                fg,
+                Some(find_uwp_child_pid),
+                (&mut ctx as *mut UwpChildCtx) as LPARAM,
+            );
+        }
+        if ctx.child_pid != 0
+            && let Some(uwp_exe) = process_exe_name_pid(ctx.child_pid)
+        {
+            return Some(uwp_exe);
+        }
+    }
+    Some(exe)
 }
 
 fn process_exe_name_pid(pid: u32) -> Option<String> {

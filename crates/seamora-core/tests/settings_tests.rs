@@ -186,3 +186,35 @@ fn p2_smart_switch_excluded_apps_and_advanced_options_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn utf8_bom_files_from_windows_notepad_parse_cleanly() {
+    use seamora_core::app_rules::{ExcludedApps, SmartSwitchMap};
+
+    let ex = ExcludedApps::parse_text("\u{FEFF}notepad.exe\r\nCode.exe\r\n");
+    assert!(ex.contains("notepad.exe"));
+    assert!(ex.contains("code.exe"));
+
+    let sw = SmartSwitchMap::parse_ini("\u{FEFF}cmd.exe=EN\r\nnotepad.exe=VN\r\n");
+    assert_eq!(sw.get("cmd.exe"), Some(false));
+    assert_eq!(sw.get("notepad.exe"), Some(true));
+
+    let sc = parse_shortcuts_text("\u{FEFF}vn=Việt Nam\r\n");
+    assert_eq!(sc.get("vn"), Some("Việt Nam"));
+
+    let dir = temp_dir("utf8-bom");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.ini"),
+        "\u{FEFF}EnglishUi=True\r\nVietnamese=False\r\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("excluded_apps.ini"), "\u{FEFF}notepad.exe\r\n").unwrap();
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup);
+    assert!(store.current().english_ui);
+    assert!(!store.current().vietnamese);
+    assert!(store.is_app_excluded("notepad.exe"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

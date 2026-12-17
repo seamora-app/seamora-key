@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
@@ -211,6 +211,73 @@ pub enum Message {
     DialogDismiss,
 }
 
+const TRAY_CLICK_DEBOUNCE_MS: u64 = 220;
+const TRAY_DBLCLICK_SUPPRESS_UP_MS: u64 = 500;
+const TRAY_DBLCLICK_UNDO_WINDOW_MS: u64 = 600;
+
+#[derive(Debug, Default)]
+struct TrayClickTracker {
+    pending_seq: Option<u64>,
+    seq_counter: u64,
+    suppress_left_up_until: Option<Instant>,
+    last_single_toggle: Option<(Instant, bool)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayClickOutcome {
+    None,
+    ScheduleTimeout(u64),
+    OpenMain { undo_to_vietnamese: Option<bool> },
+    ToggleMode,
+}
+
+impl TrayClickTracker {
+    fn on_external_mode_change(&mut self) {
+        self.last_single_toggle = None;
+    }
+
+    fn on_double_click(&mut self, now: Instant) -> TrayClickOutcome {
+        self.pending_seq = None;
+        self.suppress_left_up_until =
+            Some(now + Duration::from_millis(TRAY_DBLCLICK_SUPPRESS_UP_MS));
+        let undo_to_vietnamese = self.last_single_toggle.take().and_then(|(at, prev_vi)| {
+            (now.saturating_duration_since(at)
+                <= Duration::from_millis(TRAY_DBLCLICK_UNDO_WINDOW_MS))
+            .then_some(prev_vi)
+        });
+        TrayClickOutcome::OpenMain { undo_to_vietnamese }
+    }
+
+    fn on_left_up(&mut self, now: Instant) -> TrayClickOutcome {
+        if let Some(until) = self.suppress_left_up_until.take()
+            && now <= until
+        {
+            return TrayClickOutcome::None;
+        }
+        if self.pending_seq.take().is_some() {
+            // Second click within debounce window -> open Control Panel (handles macOS double-click too).
+            self.last_single_toggle = None;
+            return TrayClickOutcome::OpenMain {
+                undo_to_vietnamese: None,
+            };
+        }
+        self.seq_counter = self.seq_counter.wrapping_add(1);
+        let seq = self.seq_counter;
+        self.pending_seq = Some(seq);
+        TrayClickOutcome::ScheduleTimeout(seq)
+    }
+
+    fn on_timeout(&mut self, seq: u64, now: Instant, prev_vietnamese: bool) -> TrayClickOutcome {
+        if self.pending_seq == Some(seq) {
+            self.pending_seq = None;
+            self.last_single_toggle = Some((now, prev_vietnamese));
+            TrayClickOutcome::ToggleMode
+        } else {
+            TrayClickOutcome::None
+        }
+    }
+}
+
 pub struct App {
     store: Arc<SettingsStore>,
     cached_opts: Options,
@@ -228,8 +295,7 @@ pub struct App {
     hotkey_manager: Option<PlatformHotkeyManager>,
     hotkey_held: bool,
     windows: HashMap<window::Id, WindowKind>,
-    pending_click_seq: Option<u64>,
-    click_seq_counter: u64,
+    tray_clicks: TrayClickTracker,
     shortcuts_editor: ShortcutsEditorState,
     excluded_apps_editor: ExcludedAppsEditorState,
     converter_state: ConverterState,
@@ -275,8 +341,7 @@ impl App {
             hotkey_manager: None,
             hotkey_held: false,
             windows: HashMap::new(),
-            pending_click_seq: None,
-            click_seq_counter: 0,
+            tray_clicks: TrayClickTracker::default(),
             shortcuts_editor: ShortcutsEditorState::new(initial_shortcuts),
             excluded_apps_editor: ExcludedAppsEditorState::new(initial_excluded),
             converter_state: ConverterState::default(),
@@ -404,6 +469,7 @@ impl App {
                 Task::none()
             }
             Message::SetVietnamese(v) => {
+                self.tray_clicks.on_external_mode_change();
                 self.mutate_live(|o| o.vietnamese = v);
                 self.record_smart_switch_for_current_app(v);
                 Task::none()
@@ -875,7 +941,9 @@ impl App {
             .as_ref()
             .and_then(|h| h.last_external_app_id())
             .or_else(|| self.last_external_app_id.clone());
-        if let Some(id) = app_id {
+        if let Some(id) = app_id
+            && !self.store.is_app_excluded(&id)
+        {
             self.store.record_app_mode(&id, vietnamese);
         }
     }
@@ -900,6 +968,7 @@ impl App {
             }
             PlatformBridgeEvent::Hook(hook_ev) => match hook_ev {
                 HookEvent::ModeToggled => {
+                    self.tray_clicks.on_external_mode_change();
                     self.refresh_tray();
                     Task::none()
                 }
@@ -947,6 +1016,7 @@ impl App {
                     HotKeyState::Pressed => {
                         if !self.hotkey_held {
                             self.hotkey_held = true;
+                            self.tray_clicks.on_external_mode_change();
                             let next = self.store.toggle_mode();
                             self.record_smart_switch_for_current_app(next.vietnamese);
                             self.refresh_tray();
@@ -963,6 +1033,7 @@ impl App {
                     return Task::none();
                 };
                 if menu_ev.id == ids.toggle {
+                    self.tray_clicks.on_external_mode_change();
                     let next = self.store.toggle_mode();
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
@@ -981,37 +1052,44 @@ impl App {
                 TrayIconEvent::DoubleClick {
                     button: MouseButton::Left,
                     ..
-                } => {
-                    self.pending_click_seq = None;
-                    self.open_or_focus(WindowKind::Main)
-                }
+                } => match self.tray_clicks.on_double_click(Instant::now()) {
+                    TrayClickOutcome::OpenMain { undo_to_vietnamese } => {
+                        if let Some(prev_vi) = undo_to_vietnamese
+                            && self.store.current().vietnamese != prev_vi
+                        {
+                            let restored = self.store.toggle_mode();
+                            self.record_smart_switch_for_current_app(restored.vietnamese);
+                            self.refresh_tray();
+                        }
+                        self.open_or_focus(WindowKind::Main)
+                    }
+                    _ => Task::none(),
+                },
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
-                } => {
-                    if self.pending_click_seq.take().is_some() {
-                        // Second click within 200ms -> open Control Panel (handles macOS double-click too).
-                        self.open_or_focus(WindowKind::Main)
-                    } else {
-                        self.click_seq_counter = self.click_seq_counter.wrapping_add(1);
-                        let seq = self.click_seq_counter;
-                        self.pending_click_seq = Some(seq);
+                } => match self.tray_clicks.on_left_up(Instant::now()) {
+                    TrayClickOutcome::OpenMain { .. } => self.open_or_focus(WindowKind::Main),
+                    TrayClickOutcome::ScheduleTimeout(seq) => {
                         if let Some(tx) = bridge_tx() {
                             let _ = thread::spawn(move || {
-                                thread::sleep(Duration::from_millis(200));
+                                thread::sleep(Duration::from_millis(TRAY_CLICK_DEBOUNCE_MS));
                                 let _ =
                                     tx.unbounded_send(PlatformBridgeEvent::TrayClickTimeout(seq));
                             });
                         }
                         Task::none()
                     }
-                }
+                    TrayClickOutcome::None | TrayClickOutcome::ToggleMode => Task::none(),
+                },
                 _ => Task::none(),
             },
             PlatformBridgeEvent::TrayClickTimeout(seq) => {
-                if self.pending_click_seq == Some(seq) {
-                    self.pending_click_seq = None;
+                let prev_vi = self.store.current().vietnamese;
+                if self.tray_clicks.on_timeout(seq, Instant::now(), prev_vi)
+                    == TrayClickOutcome::ToggleMode
+                {
                     let next = self.store.toggle_mode();
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
@@ -1210,5 +1288,86 @@ impl App {
             return window::close(id);
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_single_click_toggles_after_debounce() {
+        let mut tracker = TrayClickTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.on_left_up(t0), TrayClickOutcome::ScheduleTimeout(1));
+        assert_eq!(
+            tracker.on_timeout(1, t0 + Duration::from_millis(220), true),
+            TrayClickOutcome::ToggleMode
+        );
+    }
+
+    #[test]
+    fn tray_windows_fast_double_click_suppresses_trailing_left_up() {
+        let mut tracker = TrayClickTracker::default();
+        let t0 = Instant::now();
+        // Win32 sequence: LeftUp -> DoubleClick (within debounce) -> trailing LeftUp
+        assert_eq!(tracker.on_left_up(t0), TrayClickOutcome::ScheduleTimeout(1));
+        assert_eq!(
+            tracker.on_double_click(t0 + Duration::from_millis(70)),
+            TrayClickOutcome::OpenMain {
+                undo_to_vietnamese: None
+            }
+        );
+        // Trailing WM_LBUTTONUP must be swallowed, not treated as a new single click!
+        assert_eq!(
+            tracker.on_left_up(t0 + Duration::from_millis(95)),
+            TrayClickOutcome::None
+        );
+        // Original timeout is stale and ignored.
+        assert_eq!(
+            tracker.on_timeout(1, t0 + Duration::from_millis(220), true),
+            TrayClickOutcome::None
+        );
+    }
+
+    #[test]
+    fn tray_windows_slow_double_click_undoes_premature_toggle() {
+        let mut tracker = TrayClickTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.on_left_up(t0), TrayClickOutcome::ScheduleTimeout(1));
+        // Debounce fires at 220ms and toggles VN (true) -> EN (false).
+        assert_eq!(
+            tracker.on_timeout(1, t0 + Duration::from_millis(220), true),
+            TrayClickOutcome::ToggleMode
+        );
+        // Windows WM_LBUTTONDBLCLK fires at 280ms (< 500ms GetDoubleClickTime) -> restores VN (true) and opens Main.
+        assert_eq!(
+            tracker.on_double_click(t0 + Duration::from_millis(280)),
+            TrayClickOutcome::OpenMain {
+                undo_to_vietnamese: Some(true)
+            }
+        );
+        // Trailing WM_LBUTTONUP is swallowed.
+        assert_eq!(
+            tracker.on_left_up(t0 + Duration::from_millis(305)),
+            TrayClickOutcome::None
+        );
+    }
+
+    #[test]
+    fn tray_macos_double_click_opens_main_without_toggling() {
+        let mut tracker = TrayClickTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.on_left_up(t0), TrayClickOutcome::ScheduleTimeout(1));
+        assert_eq!(
+            tracker.on_left_up(t0 + Duration::from_millis(120)),
+            TrayClickOutcome::OpenMain {
+                undo_to_vietnamese: None
+            }
+        );
+        assert_eq!(
+            tracker.on_timeout(1, t0 + Duration::from_millis(220), true),
+            TrayClickOutcome::None
+        );
     }
 }

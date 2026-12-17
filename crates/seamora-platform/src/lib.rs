@@ -108,8 +108,11 @@ pub fn open_external_url(url: &str) {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("rundll32.exe")
             .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
 }
@@ -138,6 +141,10 @@ pub fn activate_app_on_main_thread() {
     #[cfg(target_os = "macos")]
     {
         macos::dock::activate_app();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::window::activate_app();
     }
 }
 

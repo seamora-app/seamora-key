@@ -5,10 +5,46 @@ use std::mem::size_of;
 use seamora_core::viet::Edit;
 use seamora_platform::hook::processor::{LogicalKey, TrailingAction};
 use seamora_platform::traits::{DeliveryMode, INJECTION_MARKER};
+use seamora_platform::windows::hook::{is_shell_chrome_class, is_supported_windows_hkl};
 use seamora_platform::windows::input::build_edit_inputs;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_RETURN,
 };
+
+#[test]
+fn windows_shell_chrome_filter_skips_taskbar_but_keeps_file_explorer() {
+    assert!(is_shell_chrome_class("Shell_TrayWnd"));
+    assert!(is_shell_chrome_class("Shell_SecondaryTrayWnd"));
+    assert!(is_shell_chrome_class("NotifyIconOverflowWindow"));
+    assert!(is_shell_chrome_class("TaskListThumbnailWnd"));
+    assert!(is_shell_chrome_class("MultitaskingViewFrame"));
+    assert!(!is_shell_chrome_class("CabinetWClass"));
+    assert!(!is_shell_chrome_class("Notepad"));
+    assert!(!is_shell_chrome_class("Chrome_WidgetWin_1"));
+}
+
+#[test]
+fn windows_hkl_allows_latin_english_and_bypasses_imes() {
+    // Standard English / Latin layouts
+    assert!(is_supported_windows_hkl(0x0409_0409)); // English (US)
+    assert!(is_supported_windows_hkl(0x0809_0809)); // English (UK)
+    assert!(is_supported_windows_hkl(0x0409_0C09)); // English (Australia) + US keyboard
+    assert!(is_supported_windows_hkl(0x0409_1009)); // English (Canada) + US keyboard
+    assert!(is_supported_windows_hkl(0xF001_0409u32 as isize)); // US-International / substitute
+    assert!(is_supported_windows_hkl(0xF002_0409u32 as isize)); // US-Dvorak / US-Apple substitute
+
+    // Must bypass null, IMEs, Windows built-in Vietnamese keyboard/IME, and non-English layouts
+    assert!(!is_supported_windows_hkl(0));
+    assert!(!is_supported_windows_hkl(0xE001_0411u32 as isize)); // Japanese MS-IME
+    assert!(!is_supported_windows_hkl(0xE008_0804u32 as isize)); // Chinese Pinyin IME
+    assert!(!is_supported_windows_hkl(0xE001_0412u32 as isize)); // Korean IME
+    assert!(!is_supported_windows_hkl(0x042A_042A)); // Windows built-in Vietnamese layout
+    assert!(!is_supported_windows_hkl(0xF001_042Au32 as isize)); // Windows built-in Vietnamese Telex
+    assert!(!is_supported_windows_hkl(0xE001_042Au32 as isize)); // Windows Vietnamese IME
+    assert!(!is_supported_windows_hkl(0x0419_0419)); // Russian
+    assert!(!is_supported_windows_hkl(0x0401_0401)); // Arabic
+    assert!(!is_supported_windows_hkl(0x0407_0407)); // German QWERTZ
+}
 
 #[test]
 fn windows_send_input_payload_matches_vkey_spec() {

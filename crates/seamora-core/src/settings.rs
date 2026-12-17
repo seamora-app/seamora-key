@@ -200,7 +200,7 @@ pub fn default_shortcuts() -> ShortcutMap {
 
 pub fn parse_shortcuts_text(text: &str) -> ShortcutMap {
     let mut map = ShortcutMap::new();
-    for raw_line in text.lines() {
+    for raw_line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
@@ -498,11 +498,14 @@ impl SettingsStore {
         let first_run = !ini_exists && !self.shortcuts_file.exists();
         let mut d = HashMap::new();
         if ini_exists && let Ok(text) = fs::read_to_string(&self.settings_file) {
-            for line in text.lines() {
+            for line in text.strip_prefix('\u{FEFF}').unwrap_or(&text).lines() {
                 if let Some(i) = line.find('=')
                     && i > 0
                 {
-                    d.insert(line[..i].to_string(), line[i + 1..].to_string());
+                    d.insert(
+                        line[..i].trim().to_string(),
+                        line[i + 1..].trim().to_string(),
+                    );
                 }
             }
         }

@@ -296,6 +296,7 @@ unsafe extern "C-unwind" fn tap_callback(
                 let next = ctx.settings.toggle_mode();
                 if next.smart_switch
                     && let Some(app_id) = ctx.app_ctx.last_external_app_id()
+                    && !ctx.settings.is_app_excluded(&app_id)
                 {
                     ctx.settings.record_app_mode(&app_id, next.vietnamese);
                 }
