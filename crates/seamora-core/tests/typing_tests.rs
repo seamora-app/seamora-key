@@ -1495,3 +1495,313 @@ fn p2_advanced_telex_and_history_cases() {
     assert_eq!(e.word(), "laf");
     assert_eq!(e.restore_raw_word(), None);
 }
+
+#[test]
+fn esc_restore_edge_cases() {
+    fn run_opts<'a>(
+        method: InputMethod,
+        repeat_key_undo: bool,
+        deferred_english: bool,
+        shortcuts: Option<&'a ShortcutMap>,
+    ) -> TypingOptions<'a> {
+        TypingOptions::new(
+            method,
+            false,
+            true,
+            true,
+            repeat_key_undo,
+            deferred_english,
+            shortcuts.is_some(),
+            shortcuts,
+        )
+    }
+
+    // 1. Standard Telex + continued English typing + Backspace staying English
+    {
+        let mut e = Engine::new();
+        let opts = run_opts(InputMethod::SimpleTelex, true, false, None);
+        let mut visible = String::new();
+        for c in "cof".chars() {
+            let old = e.word().to_string();
+            let next = e.push(c, &opts);
+            apply_edit(&mut visible, &Edit::between(&old, &next));
+        }
+        assert_eq!(visible, "cò");
+        let edit = e.restore_raw_word().expect("should restore cof");
+        apply_edit(&mut visible, &edit);
+        assert_eq!(visible, "cof");
+        for c in "fee".chars() {
+            let old = e.word().to_string();
+            let next = e.push(c, &opts);
+            apply_edit(&mut visible, &Edit::between(&old, &next));
+        }
+        assert_eq!(visible, "coffee");
+        // Backspace after Esc stays in English mode
+        e.backspace();
+        visible.pop();
+        let old = e.word().to_string();
+        let next = e.push('s', &opts);
+        apply_edit(&mut visible, &Edit::between(&old, &next));
+        assert_eq!(visible, "coffes");
+    }
+
+    // 2. VNI + Uppercase + multi-mark words + DeferredEnglish + QuickTelex + ToneRemove
+    {
+        let mut e = Engine::new();
+        let vni = run_opts(InputMethod::Vni, true, false, None);
+        for c in "la2".chars() {
+            e.push(c, &vni);
+        }
+        assert_eq!(e.word(), "là");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "a2")));
+        assert_eq!(e.word(), "la2");
+        assert_eq!(e.push('3', &vni), "la23");
+
+        e.reset();
+        let telex = run_opts(InputMethod::SimpleTelex, true, false, None);
+        for c in "Tooi".chars() {
+            e.push(c, &telex);
+        }
+        assert_eq!(e.word(), "Tôi");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(2, "ooi")));
+        assert_eq!(e.word(), "Tooi");
+
+        e.reset();
+        for c in "dduongwf".chars() {
+            e.push(c, &telex);
+        }
+        assert_eq!(e.word(), "đường");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(5, "dduongwf")));
+        assert_eq!(e.word(), "dduongwf");
+
+        // DeferredEnglish: pressing Esc mid-word restores immediately and Space does not re-edit
+        e.reset();
+        let deferred = run_opts(InputMethod::SimpleTelex, true, true, None);
+        for c in "source".chars() {
+            e.push(c, &deferred);
+        }
+        assert_ne!(e.word(), "source");
+        assert!(e.restore_raw_word().is_some());
+        assert_eq!(e.word(), "source");
+        assert_eq!(e.commit_boundary(' ', &deferred), None);
+
+        // QuickTelex (`cc` -> `ch`) restores `cc`
+        e.reset();
+        let qt = telex.clone().with_advanced(true, false, false, false);
+        for c in "cc".chars() {
+            e.push(c, &qt);
+        }
+        assert_eq!(e.word(), "ch");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "c")));
+        assert_eq!(e.word(), "cc");
+
+        // ToneRemove (`booze` -> `boe`) restores `booze`
+        e.reset();
+        for c in "booze".chars() {
+            e.push(c, &telex);
+        }
+        assert_eq!(e.word(), "boe");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "oze")));
+        assert_eq!(e.word(), "booze");
+    }
+
+    // 3. Bug 1 regression: Backspace mid-word then Esc
+    {
+        let mut e = Engine::new();
+        let opts = run_opts(InputMethod::SimpleTelex, true, false, None);
+
+        // `laf` -> `là`, Backspace -> `l`, Esc must NOT insert `a`!
+        for c in "laf".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(e.word(), "là");
+        e.backspace();
+        assert_eq!(e.word(), "l");
+        assert_eq!(e.restore_raw_word(), None);
+        // Typing `as` after Backspace -> `lá`, Esc restores `las` (not `laas`)
+        for c in "as".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(e.word(), "lá");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "as")));
+        assert_eq!(e.word(), "las");
+
+        // `toois` -> `tối`, Backspace -> `tố`, Esc restores `toos` (not `tooi`)
+        e.reset();
+        for c in "toois".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(e.word(), "tối");
+        e.backspace();
+        assert_eq!(e.word(), "tố");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "oos")));
+        assert_eq!(e.word(), "toos");
+
+        // Tone movement: `hoas` (`hóa`) + `n` (`hoán`) -> BS (`hoá`) -> Esc restores `hoas`
+        e.reset();
+        for c in "hoasn".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(e.word(), "hoán");
+        e.backspace();
+        assert_eq!(e.word(), "hoá");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "as")));
+        assert_eq!(e.word(), "hoas");
+
+        // Tone movement + 2x BS: `hoasn` (`hoán`) -> BS (`hoá`) -> BS (`ho`) -> Esc is None
+        e.reset();
+        for c in "hoasn".chars() {
+            e.push(c, &opts);
+        }
+        e.backspace();
+        e.backspace();
+        assert_eq!(e.word(), "ho");
+        assert_eq!(e.restore_raw_word(), None);
+
+        // Flexible stroke at end: `duongwd` (`đương`) -> 4x BS (`đ`) -> Esc restores `dd`
+        e.reset();
+        for c in "duongwd".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(e.word(), "đương");
+        for _ in 0..4 {
+            e.backspace();
+        }
+        assert_eq!(e.word(), "đ");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "dd")));
+        assert_eq!(e.word(), "dd");
+    }
+
+    // 4. Bug 2 regression: RepeatKeyUndo / literal undo + Esc
+    {
+        let mut e = Engine::new();
+        let undo_on = run_opts(InputMethod::SimpleTelex, true, false, None);
+
+        // `verr` -> `ver` (already plain ASCII): Esc passes through (does not turn into `verr`)
+        for c in "verr".chars() {
+            e.push(c, &undo_on);
+        }
+        assert_eq!(e.word(), "ver");
+        assert_eq!(e.restore_raw_word(), None);
+
+        // `tooiss` -> `tôis` (had RepeatKeyUndo on tone, still has circumflex): Esc restores `toois`
+        e.reset();
+        for c in "tooiss".chars() {
+            e.push(c, &undo_on);
+        }
+        assert_eq!(e.word(), "tôis");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(3, "oois")));
+        assert_eq!(e.word(), "toois");
+
+        // `pass` -> `pas` (known doubled English word after RepeatKeyUndo): Esc restores `pass`
+        e.reset();
+        for c in "pass".chars() {
+            e.push(c, &undo_on);
+        }
+        assert_eq!(e.word(), "pas");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(0, "s")));
+        assert_eq!(e.word(), "pass");
+        assert_eq!(e.restore_raw_word(), None);
+
+        // `aszz` -> `az` (literal undo on tone-remove): Esc passes through
+        e.reset();
+        for c in "aszz".chars() {
+            e.push(c, &undo_on);
+        }
+        assert_eq!(e.word(), "az");
+        assert_eq!(e.restore_raw_word(), None);
+
+        // `tooiss` (`tôis`) -> BS (`tôi`) -> Esc restores `tooi`
+        e.reset();
+        for c in "tooiss".chars() {
+            e.push(c, &undo_on);
+        }
+        assert_eq!(e.word(), "tôis");
+        e.backspace();
+        assert_eq!(e.word(), "tôi");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(2, "ooi")));
+        assert_eq!(e.word(), "tooi");
+
+        // RepeatKeyUndo OFF: `ddd` -> `dd`, `ww` -> `w`, `[[` -> `[`, `ass` -> `as` all pass through
+        let undo_off = run_opts(InputMethod::Telex, false, false, None);
+        for (seq, expected) in [("ddd", "dd"), ("ww", "w"), ("[[", "["), ("ass", "as")] {
+            e.reset();
+            for c in seq.chars() {
+                e.push(c, &undo_off);
+            }
+            assert_eq!(e.word(), expected);
+            assert_eq!(e.restore_raw_word(), None, "Esc should ignore {seq}");
+        }
+    }
+
+    // 5. Bug 3 regression: Shortcuts do not re-expand after Esc
+    {
+        let mut sc = ShortcutMap::new();
+        sc.insert("vn", "Việt Nam");
+        sc.insert("caf", "Cà phê");
+        sc.insert("tphcm", "TP. Hồ Chí Minh");
+        let opts = run_opts(InputMethod::SimpleTelex, true, false, Some(&sc));
+
+        // `caf` (`cà`) + Esc -> `caf` + Space -> stays `caf` (no shortcut expansion)
+        let mut e = Engine::new();
+        for c in "caf".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(e.word(), "cà");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "af")));
+        assert_eq!(e.commit_boundary(' ', &opts), None);
+
+        // `vn ` -> `Việt Nam ` -> BS (`Việt Nam`) -> Esc -> `vn` -> Space -> stays `vn`
+        e.reset();
+        for c in "vn".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(
+            e.commit_boundary(' ', &opts),
+            Some(Edit::new(2, "Việt Nam"))
+        );
+        e.backspace();
+        assert_eq!(e.word(), "Việt Nam");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(8, "vn")));
+        assert_eq!(e.word(), "vn");
+        assert_eq!(e.commit_boundary(' ', &opts), None);
+
+        // `vn ` -> 2x BS (`Việt Na`) -> Esc passes through (does not wipe edited expansion)
+        e.reset();
+        for c in "vn".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(
+            e.commit_boundary(' ', &opts),
+            Some(Edit::new(2, "Việt Nam"))
+        );
+        e.backspace();
+        e.backspace();
+        assert_eq!(e.word(), "Việt Na");
+        assert_eq!(e.restore_raw_word(), None);
+
+        // Normal shortcut without Esc (`tphcm `) still expands cleanly
+        e.reset();
+        for c in "tphcm".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(
+            e.commit_boundary(' ', &opts),
+            Some(Edit::new(5, "TP. Hồ Chí Minh"))
+        );
+    }
+
+    // 6. Backspace across Space into prior accented word then Esc
+    {
+        let mut e = Engine::new();
+        let opts = run_opts(InputMethod::SimpleTelex, true, false, None);
+        for c in "laf".chars() {
+            e.push(c, &opts);
+        }
+        assert_eq!(e.commit_boundary(' ', &opts), None);
+        e.backspace();
+        assert_eq!(e.word(), "là");
+        assert_eq!(e.restore_raw_word(), Some(Edit::new(1, "af")));
+        assert_eq!(e.word(), "laf");
+    }
+}

@@ -46,6 +46,7 @@ fn first_run_creates_files_and_enables_startup() {
     assert!(store.current().startup);
     assert!(!store.current().english_ui);
     assert!(store.current().vietnamese);
+    assert!(store.current().esc_restore);
     assert_eq!(store.current().method, InputMethod::SimpleTelex);
     assert_eq!(store.current().shortcut_map.get("VN"), Some("Việt Nam"));
 
@@ -161,7 +162,7 @@ fn p2_smart_switch_excluded_apps_and_advanced_options_roundtrip() {
     edited.quick_start_consonant = true;
     edited.quick_end_consonant = true;
     edited.allow_consonant_zfwj = true;
-    edited.esc_restore = true;
+    edited.esc_restore = false;
     edited.auto_capitalize = true;
     edited.excluded_apps = ex;
     store.set(edited);
@@ -177,7 +178,7 @@ fn p2_smart_switch_excluded_apps_and_advanced_options_roundtrip() {
     assert!(cur.quick_start_consonant);
     assert!(cur.quick_end_consonant);
     assert!(cur.allow_consonant_zfwj);
-    assert!(cur.esc_restore);
+    assert!(!cur.esc_restore);
     assert!(cur.auto_capitalize);
     assert!(store2.is_app_excluded("com.apple.terminal"));
     assert!(store2.is_app_excluded("com.jetbrains.rustrover"));

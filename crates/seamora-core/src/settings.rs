@@ -99,7 +99,7 @@ impl Options {
             quick_start_consonant: false,
             quick_end_consonant: false,
             allow_consonant_zfwj: false,
-            esc_restore: false,
+            esc_restore: true,
             auto_capitalize: false,
         }
     }
@@ -553,7 +553,7 @@ impl SettingsStore {
             quick_start_consonant: parse_bool(&d, "QuickStartConsonant", false),
             quick_end_consonant: parse_bool(&d, "QuickEndConsonant", false),
             allow_consonant_zfwj: parse_bool(&d, "AllowConsonantZfwj", false),
-            esc_restore: parse_bool(&d, "EscRestore", false),
+            esc_restore: parse_bool(&d, "EscRestore", true),
             auto_capitalize: parse_bool(&d, "AutoCapitalize", false),
         };
 

@@ -734,10 +734,10 @@ fn punctuation_and_enter_commit_deferred_english_and_brackets_uppercase() {
 fn p2_esc_restore_and_auto_capitalize() {
     let mut p = HookProcessor::new();
     let mut opts = Options::defaults();
-    opts.esc_restore = true;
+    assert!(opts.esc_restore, "EscRestore should be enabled by default");
     opts.auto_capitalize = true;
 
-    // Type `laf` -> `là`, then press Esc -> restore `laf`
+    // Type `laf` -> `là`, then press Esc -> restore `laf` (and swallow Esc KeyUp)
     for (code, ch) in [(1, b'L'), (2, b'A'), (3, b'F')] {
         p.handle_key(
             key(
@@ -776,6 +776,24 @@ fn p2_esc_restore_and_auto_capitalize() {
             edit: Edit::new(1, "af"),
             trailing: TrailingAction::None,
         }
+    );
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true
+        ),
+        HookAction::Swallow
     );
     // Pressing Esc again on an unmodified literal word passes through so dialogs/Vim still work.
     assert_eq!(
@@ -869,4 +887,244 @@ fn p2_esc_restore_and_auto_capitalize() {
         HookAction::PassThrough
     );
     assert_eq!(p.engine().word(), "Ho");
+}
+
+#[test]
+fn esc_restore_processor_edge_cases() {
+    let press_letter = |p: &mut HookProcessor, opts: &Options, opts_gen: u64, ch: u8| {
+        p.handle_key(
+            key(
+                LogicalKey::Letter(ch),
+                ch as u32,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            opts,
+            opts_gen,
+            true,
+        )
+    };
+
+    let mut p = HookProcessor::new();
+    let opts = Options::defaults();
+
+    // 1. Esc restores active word to English and subsequent letters pass through as English.
+    for ch in *b"COF" {
+        press_letter(&mut p, &opts, 1, ch);
+    }
+    assert_eq!(p.engine().word(), "cò");
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true
+        ),
+        HookAction::Inject {
+            edit: Edit::new(1, "of"),
+            trailing: TrailingAction::None,
+        }
+    );
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true
+        ),
+        HookAction::Swallow
+    );
+    for ch in *b"FEE" {
+        assert_eq!(press_letter(&mut p, &opts, 1, ch), HookAction::PassThrough);
+    }
+    assert_eq!(p.engine().word(), "coffee");
+
+    // 2. Backspace mid-word (`laf` -> `là` -> BS -> `l`) then Esc passes through (no phantom `a`).
+    p.reset_word();
+    for ch in *b"LAF" {
+        press_letter(&mut p, &opts, 1, ch);
+    }
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Backspace,
+                0x33,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true
+        ),
+        HookAction::PassThrough
+    );
+    assert_eq!(p.engine().word(), "l");
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true
+        ),
+        HookAction::PassThrough
+    );
+
+    // 3. RepeatKeyUndo (`verr` -> `ver`) then Esc passes through.
+    p.reset_word();
+    for ch in *b"VERR" {
+        press_letter(&mut p, &opts, 1, ch);
+    }
+    assert_eq!(p.engine().word(), "ver");
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true
+        ),
+        HookAction::PassThrough
+    );
+
+    // 4. Shortcuts enabled: `caf` -> `cà` + Esc -> `caf` + Space does not expand shortcut.
+    let mut sc_opts = Options::defaults();
+    sc_opts.shortcuts_enabled = true;
+    sc_opts.shortcut_map.insert("caf", "Cà phê");
+    for ch in *b"CAF" {
+        press_letter(&mut p, &sc_opts, 2, ch);
+    }
+    assert_eq!(p.engine().word(), "cà");
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &sc_opts,
+            2,
+            true
+        ),
+        HookAction::Inject {
+            edit: Edit::new(1, "af"),
+            trailing: TrailingAction::None,
+        }
+    );
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Space,
+                0x31,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &sc_opts,
+            2,
+            true
+        ),
+        HookAction::PassThrough
+    );
+
+    // 5. Shift+Esc or disabled `esc_restore` passes through and resets word.
+    for ch in *b"LAF" {
+        press_letter(&mut p, &opts, 3, ch);
+    }
+    assert_eq!(p.engine().word(), "là");
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            3,
+            true
+        ),
+        HookAction::PassThrough
+    );
+    assert_eq!(p.engine().word(), "");
+
+    let mut disabled = Options::defaults();
+    disabled.esc_restore = false;
+    for ch in *b"LAF" {
+        press_letter(&mut p, &disabled, 4, ch);
+    }
+    assert_eq!(p.engine().word(), "là");
+    assert_eq!(
+        p.handle_key(
+            key(
+                LogicalKey::Escape,
+                0x35,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &disabled,
+            4,
+            true
+        ),
+        HookAction::PassThrough
+    );
+    assert_eq!(p.engine().word(), "");
 }

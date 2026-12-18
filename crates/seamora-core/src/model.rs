@@ -252,6 +252,16 @@ impl OwnedTypingOptions {
     }
 }
 
+/// Ownership metadata for a single keystroke recorded in `raw` / `full_raw`,
+/// allowing `Backspace` to drop only the keystrokes belonging to the deleted visible character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawKeyMeta {
+    /// Character index in `WordState::word` created or modified by this keystroke.
+    pub owner: usize,
+    /// True when this keystroke applied or moved a tone mark (so tone movement re-anchors it).
+    pub is_tone: bool,
+}
+
 /// Mutable state of the word currently being typed.
 #[derive(Debug, Clone, Default)]
 pub struct WordState {
@@ -259,8 +269,12 @@ pub struct WordState {
     pub raw: String,
     /// Unfiltered raw keystrokes including keys consumed by `RepeatKeyUndo`.
     pub full_raw: String,
+    pub raw_meta: Vec<RawKeyMeta>,
+    pub full_raw_meta: Vec<RawKeyMeta>,
     pub literal: bool,
     pub english_word: bool,
+    /// True after `restore_raw_word()` (`EscRestore`) so boundary commits do not re-expand shortcuts.
+    pub esc_restored: bool,
     pub shortcut_applied: bool,
     pub just_undid: bool,
     pub had_repeat_undo: bool,
@@ -276,8 +290,11 @@ impl WordState {
         self.word.clear();
         self.raw.clear();
         self.full_raw.clear();
+        self.raw_meta.clear();
+        self.full_raw_meta.clear();
         self.literal = false;
         self.english_word = false;
+        self.esc_restored = false;
         self.shortcut_applied = false;
         self.just_undid = false;
         self.had_repeat_undo = false;

@@ -2,11 +2,12 @@ use std::collections::VecDeque;
 
 use crate::english;
 use crate::model::{
-    OwnedTypingOptions, ShortcutMap, TypingContext, TypingOptions, WordState, apply_shortcut_case,
+    OwnedTypingOptions, RawKeyMeta, ShortcutMap, TypingContext, TypingOptions, WordState,
+    apply_shortcut_case,
 };
 use crate::orthography;
 use crate::rules::{RuleBook, RuleStage};
-use crate::viet::{Edit, InputMethod};
+use crate::viet::{self, Edit, InputMethod};
 
 const MAX_HISTORY_WORDS: usize = 8;
 const MAX_TRAILING_DELIMITERS: usize = 4;
@@ -17,8 +18,11 @@ struct WordSnapshot {
     word: String,
     raw: String,
     full_raw: String,
+    raw_meta: Vec<RawKeyMeta>,
+    full_raw_meta: Vec<RawKeyMeta>,
     literal: bool,
     english_word: bool,
+    esc_restored: bool,
     shortcut_applied: bool,
     just_undid: bool,
     had_repeat_undo: bool,
@@ -37,6 +41,42 @@ fn is_shortcut_boundary(delimiter: char) -> bool {
     matches!(
         delimiter,
         ' ' | '\n' | '\t' | '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '"' | '\''
+    )
+}
+
+fn tone_char_index(chars: &[char]) -> Option<(usize, usize)> {
+    for (i, &ch) in chars.iter().enumerate() {
+        if let Some((_, tone)) = viet::info(ch)
+            && tone != 0
+        {
+            return Some((i, tone));
+        }
+    }
+    None
+}
+
+fn linear_meta(len: usize) -> Vec<RawKeyMeta> {
+    (0..len)
+        .map(|owner| RawKeyMeta {
+            owner,
+            is_tone: false,
+        })
+        .collect()
+}
+
+fn quick_start_expanded(old_word: &str, new_word: &str) -> bool {
+    let old_chars: Vec<char> = old_word.chars().collect();
+    let new_chars: Vec<char> = new_word.chars().collect();
+    if new_chars.len() != old_chars.len() + 1 || old_chars.is_empty() || new_chars.len() < 2 {
+        return false;
+    }
+    matches!(
+        (
+            viet::to_lower_char(old_chars[0]),
+            viet::to_lower_char(new_chars[0]),
+            viet::to_lower_char(new_chars[1]),
+        ),
+        ('f', 'p', 'h') | ('j', 'g', 'i') | ('w', 'q', 'u')
     )
 }
 
@@ -85,21 +125,48 @@ impl Engine {
 
     /// Restore the currently active word to its raw typed keys in a single step (for `EscRestore`).
     pub fn restore_raw_word(&mut self) -> Option<Edit> {
-        if self.st.word.is_empty()
-            || self.st.full_raw.is_empty()
-            || self.st.word == self.st.full_raw
+        if self.st.word.is_empty() || self.st.raw.is_empty() {
+            return None;
+        }
+        // If the word was already locked to plain literal ASCII (e.g. RepeatKeyUndo on `aszz` -> `az`,
+        // StrokeUndo `ddd` -> `dd`, TelexDoubleW `ww` -> `w`, AutoEnglish revert, or a previous Esc),
+        // let Esc pass through instead of re-inserting undone keys.
+        if self.st.literal
+            && !self.st.shortcut_applied
+            && !orthography::has_vietnamese_mark(&self.st.word)
         {
             return None;
         }
-        let edit = Edit::between(&self.st.word, &self.st.full_raw);
-        self.st.word = self.st.full_raw.clone();
-        self.st.raw = self.st.full_raw.clone();
+        let target = if self.st.had_repeat_undo {
+            english::choose_english_restore(&self.st.raw, &self.st.full_raw).to_string()
+        } else {
+            self.st.raw.clone()
+        };
+        if target.is_empty() || self.st.word == target {
+            return None;
+        }
+        let edit = Edit::between(&self.st.word, &target);
+        let meta = linear_meta(target.chars().count());
+        self.st.word = target.clone();
+        self.st.raw = target.clone();
+        self.st.full_raw = target;
+        self.st.raw_meta = meta.clone();
+        self.st.full_raw_meta = meta;
         self.st.literal = true;
         self.st.english_word = true;
+        self.st.esc_restored = true;
+        self.st.shortcut_applied = false;
+        self.st.had_repeat_undo = false;
+        self.st.just_undid = false;
         self.st.pre_transform_word = None;
         self.st.last_transform_key = None;
         self.st.pending_deferred_english = false;
         self.st.deferred_raw_word = None;
+        debug_assert_eq!(self.st.raw.chars().count(), self.st.raw_meta.len());
+        debug_assert_eq!(
+            self.st.full_raw.chars().count(),
+            self.st.full_raw_meta.len()
+        );
         Some(edit)
     }
 
@@ -136,12 +203,16 @@ impl Engine {
         }
 
         if !self.st.word.is_empty() {
+            let old_word = self.st.word.clone();
             let raw_text = self.st.raw.clone();
             let full_raw_text = self.st.full_raw.clone();
+            let mut raw_meta_snap = self.st.raw_meta.clone();
+            let mut full_raw_meta_snap = self.st.full_raw_meta.clone();
             let mut expanded_shortcut = false;
             let mut restored_english = false;
 
             let fixed_word = if options.has_shortcuts()
+                && !self.st.esc_restored
                 && is_shortcut_boundary(delimiter)
                 && let Some(map) = options.shortcuts
                 && let Some((trigger, expansion)) = map
@@ -199,6 +270,25 @@ impl Engine {
                 }
             };
 
+            if restored_english {
+                raw_meta_snap = linear_meta(raw_text.chars().count());
+                full_raw_meta_snap = linear_meta(full_raw_text.chars().count());
+            } else if !expanded_shortcut
+                && options.quick_start_consonant
+                && quick_start_expanded(&old_word, &fixed_word)
+            {
+                for m in &mut raw_meta_snap {
+                    if m.owner >= 1 {
+                        m.owner += 1;
+                    }
+                }
+                for m in &mut full_raw_meta_snap {
+                    if m.owner >= 1 {
+                        m.owner += 1;
+                    }
+                }
+            }
+
             let edit = if fixed_word != self.st.word {
                 let e = Edit::between(&self.st.word, &fixed_word);
                 self.st.word = fixed_word;
@@ -214,8 +304,11 @@ impl Engine {
                     word: self.st.word.clone(),
                     raw: raw_text,
                     full_raw: full_raw_text,
+                    raw_meta: raw_meta_snap,
+                    full_raw_meta: full_raw_meta_snap,
                     literal: self.st.literal || restored_english || expanded_shortcut,
                     english_word: self.st.english_word || restored_english,
+                    esc_restored: self.st.esc_restored,
                     shortcut_applied: self.st.shortcut_applied || expanded_shortcut,
                     just_undid: self.st.just_undid,
                     had_repeat_undo: self.st.had_repeat_undo,
@@ -247,6 +340,109 @@ impl Engine {
         None
     }
 
+    fn reanchor_moved_tone(
+        old_chars: &[char],
+        new_chars: &[char],
+        raw_meta: &mut [RawKeyMeta],
+        full_raw_meta: Option<&mut [RawKeyMeta]>,
+    ) {
+        if let (Some((oi, ot)), Some((ni, nt))) =
+            (tone_char_index(old_chars), tone_char_index(new_chars))
+            && ot == nt
+            && oi != ni
+        {
+            for m in raw_meta.iter_mut() {
+                if m.is_tone && m.owner == oi {
+                    m.owner = ni;
+                }
+            }
+            if let Some(full) = full_raw_meta {
+                for m in full.iter_mut() {
+                    if m.is_tone && m.owner == oi {
+                        m.owner = ni;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_meta_step(
+        old_chars: &[char],
+        new_chars: &[char],
+        raw_meta: &mut Vec<RawKeyMeta>,
+        mut full_raw_meta: Option<&mut Vec<RawKeyMeta>>,
+    ) {
+        let old_tone = tone_char_index(old_chars);
+        let new_tone = tone_char_index(new_chars);
+        Self::reanchor_moved_tone(
+            old_chars,
+            new_chars,
+            raw_meta,
+            full_raw_meta.as_deref_mut().map(Vec::as_mut_slice),
+        );
+
+        let meta = if new_chars.len() > old_chars.len() {
+            RawKeyMeta {
+                owner: new_chars.len() - 1,
+                is_tone: false,
+            }
+        } else if old_tone.map(|(_, t)| t) != new_tone.map(|(_, t)| t) {
+            if let Some((ni, _)) = new_tone {
+                RawKeyMeta {
+                    owner: ni,
+                    is_tone: true,
+                }
+            } else {
+                let owner = old_tone
+                    .map(|(oi, _)| oi)
+                    .unwrap_or_else(|| new_chars.len().saturating_sub(1));
+                RawKeyMeta {
+                    owner,
+                    is_tone: false,
+                }
+            }
+        } else {
+            let shared = old_chars.len().min(new_chars.len());
+            let shape_changed = (0..shared)
+                .rev()
+                .find(|&i| viet::shape(old_chars[i]) != viet::shape(new_chars[i]));
+            if let Some(idx) = shape_changed {
+                RawKeyMeta {
+                    owner: idx,
+                    is_tone: false,
+                }
+            } else if let Some((ni, _)) = new_tone {
+                RawKeyMeta {
+                    owner: ni,
+                    is_tone: true,
+                }
+            } else {
+                RawKeyMeta {
+                    owner: new_chars.len().saturating_sub(1),
+                    is_tone: false,
+                }
+            }
+        };
+
+        raw_meta.push(meta);
+        if let Some(full) = full_raw_meta {
+            full.push(meta);
+        }
+    }
+
+    fn retain_keys_before(text: &mut String, meta: &mut Vec<RawKeyMeta>, limit: usize) {
+        let mut new_text = String::with_capacity(text.len());
+        let mut new_meta = Vec::with_capacity(meta.len());
+        for (ch, m) in text.chars().zip(meta.iter().copied()) {
+            if m.owner < limit {
+                new_text.push(ch);
+                new_meta.push(m);
+            }
+        }
+        *text = new_text;
+        *meta = new_meta;
+    }
+
     /// Step back one character or walk back across trailing delimiters and prior words in the ring buffer.
     pub fn backspace(&mut self) {
         self.sentence_start = false;
@@ -260,8 +456,11 @@ impl Engine {
                     self.st.word = snap.word;
                     self.st.raw = snap.raw;
                     self.st.full_raw = snap.full_raw;
+                    self.st.raw_meta = snap.raw_meta;
+                    self.st.full_raw_meta = snap.full_raw_meta;
                     self.st.literal = snap.literal;
                     self.st.english_word = snap.english_word;
+                    self.st.esc_restored = snap.esc_restored;
                     self.st.shortcut_applied = snap.shortcut_applied;
                     self.st.just_undid = snap.just_undid;
                     self.st.had_repeat_undo = snap.had_repeat_undo;
@@ -272,14 +471,24 @@ impl Engine {
             }
             return;
         }
-        self.st.raw.pop();
-        self.st.full_raw.pop();
+        let was_shortcut = self.st.shortcut_applied;
         self.st.word.pop();
-        if self.st.word.is_empty() || self.st.raw.is_empty() {
+        let new_len = self.st.word.chars().count();
+        if new_len == 0 {
             // Keep `self.history` intact so continuing to press Backspace walks into prior words!
             self.st.clear();
-        } else if self.st.english_word {
+            return;
+        }
+        if self.st.english_word {
             // Once a word has reverted to English, Backspace stays in English mode until the whole word is erased.
+            self.st.raw.pop();
+            self.st.raw_meta.pop();
+            self.st.full_raw.pop();
+            self.st.full_raw_meta.pop();
+            if self.st.raw.is_empty() {
+                self.st.clear();
+                return;
+            }
             self.st.literal = true;
             self.st.shortcut_applied = false;
             self.st.just_undid = false;
@@ -290,7 +499,30 @@ impl Engine {
             } else {
                 self.st.raw.clone()
             };
+        } else if was_shortcut {
+            // Editing characters inside an already-expanded shortcut (e.g. "Việt Nam" -> "Việt Na")
+            // detaches it from its short trigger so Esc will not replace the edited text with the trigger.
+            self.st.raw = self.st.word.clone();
+            self.st.full_raw = self.st.word.clone();
+            let meta = linear_meta(new_len);
+            self.st.raw_meta = meta.clone();
+            self.st.full_raw_meta = meta;
+            self.st.literal = false;
+            self.st.shortcut_applied = false;
+            self.st.just_undid = false;
+            self.st.had_repeat_undo = false;
+            self.st.pre_transform_word = None;
+            self.st.last_transform_key = None;
         } else {
+            Self::retain_keys_before(&mut self.st.raw, &mut self.st.raw_meta, new_len);
+            Self::retain_keys_before(&mut self.st.full_raw, &mut self.st.full_raw_meta, new_len);
+            if self.st.raw.is_empty() {
+                self.st.clear();
+                return;
+            }
+            if self.st.raw == self.st.full_raw {
+                self.st.had_repeat_undo = false;
+            }
             self.st.literal = false;
             self.st.shortcut_applied = false;
             self.st.just_undid = false;
@@ -300,6 +532,11 @@ impl Engine {
                 self.rebuild_deferred_word();
             }
         }
+        debug_assert_eq!(self.st.raw.chars().count(), self.st.raw_meta.len());
+        debug_assert_eq!(
+            self.st.full_raw.chars().count(),
+            self.st.full_raw_meta.len()
+        );
     }
 
     /// Rebuild the remaining prefix so deleting a trailing consonant (e.g. "đẹpm" -> "đẹp") restores valid Vietnamese state.
@@ -311,17 +548,25 @@ impl Engine {
         let rebuild = rebuild_owned.as_borrowed();
         let remaining_raw = self.st.raw.clone();
         let remaining_full = self.st.full_raw.clone();
+        let remaining_full_meta = self.st.full_raw_meta.clone();
         let had_undo = self.st.had_repeat_undo;
         self.st.word.clear();
         self.st.raw.clear();
+        self.st.raw_meta.clear();
         self.st.full_raw.clear();
+        self.st.full_raw_meta.clear();
         self.st.pending_deferred_english = false;
         self.st.deferred_raw_word = None;
         for ch in remaining_raw.chars() {
+            let old_chars: Vec<char> = self.st.word.chars().collect();
             self.st.raw.push(ch);
-            self.st.word = self.compose(ch, &rebuild);
+            let next = self.compose(ch, &rebuild);
+            let new_chars: Vec<char> = next.chars().collect();
+            Self::record_meta_step(&old_chars, &new_chars, &mut self.st.raw_meta, None);
+            self.st.word = next;
         }
         self.st.full_raw = remaining_full;
+        self.st.full_raw_meta = remaining_full_meta;
         self.st.had_repeat_undo = had_undo;
         if english::is_english_word_token(&remaining_raw, &self.st.word, self.last_options.method) {
             self.st.pending_deferred_english = true;
@@ -332,6 +577,11 @@ impl Engine {
             };
             self.st.deferred_raw_word = Some(restored);
         }
+        debug_assert_eq!(self.st.raw.chars().count(), self.st.raw_meta.len());
+        debug_assert_eq!(
+            self.st.full_raw.chars().count(),
+            self.st.full_raw_meta.len()
+        );
     }
 
     fn compose(&mut self, typed: char, options: &TypingOptions<'_>) -> String {
@@ -366,10 +616,46 @@ impl Engine {
             self.st.clear();
         }
 
+        let old_chars: Vec<char> = self.st.word.chars().collect();
+
         // Stage 0: Restore
         {
             let mut c = TypingContext::new(&mut self.st, options, typed);
+            let is_tone_remove_undo = c.tone_key() == 0;
             if let Some(result) = RuleBook::run(RuleStage::Restore, &mut c) {
+                drop(c);
+                let new_chars: Vec<char> = result.chars().collect();
+                let new_idx = new_chars.len().saturating_sub(1);
+                if is_tone_remove_undo {
+                    self.st.full_raw_meta.push(RawKeyMeta {
+                        owner: new_idx,
+                        is_tone: false,
+                    });
+                } else {
+                    Self::reanchor_moved_tone(
+                        &old_chars,
+                        &new_chars,
+                        &mut self.st.raw_meta,
+                        Some(&mut self.st.full_raw_meta),
+                    );
+                    if let Some(last) = self.st.raw_meta.last_mut() {
+                        last.owner = new_idx;
+                        last.is_tone = false;
+                    }
+                    if let Some(last) = self.st.full_raw_meta.last_mut() {
+                        last.owner = new_idx;
+                        last.is_tone = false;
+                    }
+                    self.st.full_raw_meta.push(RawKeyMeta {
+                        owner: new_idx,
+                        is_tone: false,
+                    });
+                }
+                debug_assert_eq!(self.st.raw.chars().count(), self.st.raw_meta.len());
+                debug_assert_eq!(
+                    self.st.full_raw.chars().count(),
+                    self.st.full_raw_meta.len()
+                );
                 return result;
             }
         }
@@ -384,6 +670,18 @@ impl Engine {
             let mut c = TypingContext::new(&mut self.st, options, typed);
             c.raw = raw_snapshot.clone();
             if let Some(result) = RuleBook::run(RuleStage::Continue, &mut c) {
+                drop(c);
+                let meta = RawKeyMeta {
+                    owner: result.chars().count().saturating_sub(1),
+                    is_tone: false,
+                };
+                self.st.raw_meta.push(meta);
+                self.st.full_raw_meta.push(meta);
+                debug_assert_eq!(self.st.raw.chars().count(), self.st.raw_meta.len());
+                debug_assert_eq!(
+                    self.st.full_raw.chars().count(),
+                    self.st.full_raw_meta.len()
+                );
                 return result;
             }
         }
@@ -393,10 +691,30 @@ impl Engine {
         self.st.just_undid = false;
 
         // Stage 3: Resolve
-        let mut c = TypingContext::new(&mut self.st, options, typed);
-        c.raw = raw_snapshot;
-        c.next = next;
-        RuleBook::run(RuleStage::Resolve, &mut c).unwrap_or(c.next)
+        let result = {
+            let mut c = TypingContext::new(&mut self.st, options, typed);
+            c.raw = raw_snapshot;
+            c.next = next;
+            RuleBook::run(RuleStage::Resolve, &mut c).unwrap_or(c.next)
+        };
+        if self.st.english_word {
+            self.st.raw_meta = linear_meta(self.st.raw.chars().count());
+            self.st.full_raw_meta = linear_meta(self.st.full_raw.chars().count());
+        } else {
+            let new_chars: Vec<char> = result.chars().collect();
+            Self::record_meta_step(
+                &old_chars,
+                &new_chars,
+                &mut self.st.raw_meta,
+                Some(&mut self.st.full_raw_meta),
+            );
+        }
+        debug_assert_eq!(self.st.raw.chars().count(), self.st.raw_meta.len());
+        debug_assert_eq!(
+            self.st.full_raw.chars().count(),
+            self.st.full_raw_meta.len()
+        );
+        result
     }
 
     /// Convenience helper matching VKey.Net classic overload.
