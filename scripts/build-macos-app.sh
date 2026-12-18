@@ -45,6 +45,8 @@ if [[ -z "$SIGN_ID" ]]; then
   fi
 fi
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+
 echo "==> Building $APP_NAME v$VERSION (build $BUILD_NUMBER, mode: $MODE)..."
 if [[ "$MODE" == "universal" ]]; then
   cargo build -p seamora-key --release --target aarch64-apple-darwin
@@ -52,12 +54,12 @@ if [[ "$MODE" == "universal" ]]; then
   mkdir -p "$DIST"
   BIN_PATH="$DIST/$APP_NAME-universal"
   lipo -create \
-    "$ROOT/target/aarch64-apple-darwin/release/$APP_NAME" \
-    "$ROOT/target/x86_64-apple-darwin/release/$APP_NAME" \
+    "$TARGET_DIR/aarch64-apple-darwin/release/$APP_NAME" \
+    "$TARGET_DIR/x86_64-apple-darwin/release/$APP_NAME" \
     -output "$BIN_PATH"
 else
   cargo build -p seamora-key --release
-  BIN_PATH="$ROOT/target/release/$APP_NAME"
+  BIN_PATH="$TARGET_DIR/release/$APP_NAME"
 fi
 
 echo "==> Generating $APP_NAME.icns..."
