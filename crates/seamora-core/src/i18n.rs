@@ -2,8 +2,10 @@ use crate::hotkey::TargetOs;
 
 /// Filesystem/registry/binary slug (kept stable across upgrades so config paths persist).
 pub const PRODUCT_NAME: &str = "seamora-key";
-/// User-facing application display name.
+/// User-facing application display name (English).
 pub const APP_NAME: &str = "Seamora Key";
+/// User-facing application display name (Vietnamese).
+pub const APP_NAME_VI: &str = "CacCac";
 pub const BUNDLE_ID: &str = "vn.key.seamora.app";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_OWNER: &str = "Daniel Do";
@@ -17,6 +19,12 @@ pub const APP_EMAIL: &str = "connect@seamora.app";
 #[inline]
 pub fn t<'a>(english: bool, vi: &'a str, en: &'a str) -> &'a str {
     if english { en } else { vi }
+}
+
+/// Localized application display name (`"CacCac"` in Vietnamese, `"Seamora Key"` in English).
+#[inline]
+pub fn app_name(english: bool) -> &'static str {
+    t(english, APP_NAME_VI, APP_NAME)
 }
 
 pub fn alt_modifier_label(os: TargetOs) -> &'static str {
@@ -96,10 +104,10 @@ pub fn hotkey_hint_label(os: TargetOs, english: bool) -> &'static str {
 pub fn duplicate_instance_notice(os: TargetOs) -> String {
     match os {
         TargetOs::Windows => format!(
-            "{APP_NAME} đang chạy thu gọn trong khay hệ thống.\n{APP_NAME} is already running in the system tray."
+            "{APP_NAME_VI} đang chạy thu gọn trong khay hệ thống.\n{APP_NAME} is already running in the system tray."
         ),
         TargetOs::MacOs => format!(
-            "{APP_NAME} đang chạy trên thanh menu.\n{APP_NAME} is already running in the menu bar."
+            "{APP_NAME_VI} đang chạy trên thanh menu.\n{APP_NAME} is already running in the menu bar."
         ),
     }
 }
@@ -107,7 +115,7 @@ pub fn duplicate_instance_notice(os: TargetOs) -> String {
 pub fn accessibility_banner(english: bool) -> &'static str {
     t(
         english,
-        "Cần cấp quyền Trợ năng (Accessibility) trong Cài đặt Hệ thống để Seamora Key có thể gõ tiếng Việt. Sau khi bật, bộ gõ sẽ tự động hoạt động.",
+        "Cần cấp quyền Trợ năng (Accessibility) trong Cài đặt Hệ thống để CacCac có thể gõ tiếng Việt. Sau khi bật, bộ gõ sẽ tự động hoạt động.",
         "Accessibility permission is required in System Settings so Seamora Key can type Vietnamese. Once granted, typing starts automatically.",
     )
 }

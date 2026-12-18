@@ -1,4 +1,4 @@
-use seamora_core::i18n::{APP_NAME, BUNDLE_ID, t};
+use seamora_core::i18n::{BUNDLE_ID, app_name, t};
 use seamora_core::settings::Options;
 use seamora_platform::traits::PermissionStatus;
 use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
@@ -63,7 +63,7 @@ impl TrayController {
             .with_id("seamora-key-tray")
             .with_menu(Box::new(menu))
             .with_icon(initial_icon)
-            .with_tooltip(APP_NAME)
+            .with_tooltip(app_name(opts.english_ui))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
             .with_autosave_name(format!("{BUNDLE_ID}.tray"))
@@ -117,7 +117,7 @@ impl TrayController {
         } else {
             t(en, "Tiếng Anh", "English")
         };
-        let tooltip = format!("{APP_NAME} — {mode_text}{status_suffix}");
+        let tooltip = format!("{} — {mode_text}{status_suffix}", app_name(en));
         let _ = self.tray.set_tooltip(Some(tooltip));
 
         self.toggle_item.set_text(if opts.vietnamese {

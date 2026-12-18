@@ -13,7 +13,7 @@ use iced::{Element, Size, Subscription, Task, Theme, window};
 use seamora_core::app_rules::ExcludedApps;
 use seamora_core::converter::{self, Charset};
 use seamora_core::hotkey::{HotkeySpec, TargetOs};
-use seamora_core::i18n::{APP_NAME, injection_failed_notice, t};
+use seamora_core::i18n::{app_name, injection_failed_notice, t};
 use seamora_core::os_hotkeys::HotkeyText;
 use seamora_core::settings::{Options, SettingsStore, format_shortcuts_text, parse_shortcuts_text};
 use seamora_core::viet::InputMethod;
@@ -354,26 +354,27 @@ impl App {
 
     pub fn title(&self, id: window::Id) -> String {
         let en = self.store.current().english_ui;
+        let name = app_name(en);
         match self.windows.get(&id) {
-            Some(WindowKind::Main) => APP_NAME.to_string(),
+            Some(WindowKind::Main) => name.to_string(),
             Some(WindowKind::Converter) => format!(
-                "{APP_NAME} — {}",
+                "{name} — {}",
                 t(en, "Công cụ chuyển mã", "Encoding converter")
             ),
             Some(WindowKind::Shortcuts) => {
-                format!("{APP_NAME} — {}", t(en, "Gõ tắt văn bản", "Text shortcuts"))
+                format!("{name} — {}", t(en, "Gõ tắt văn bản", "Text shortcuts"))
             }
             Some(WindowKind::ExcludedApps) => {
                 format!(
-                    "{APP_NAME} — {}",
+                    "{name} — {}",
                     t(en, "Ứng dụng loại trừ", "Excluded applications")
                 )
             }
             Some(WindowKind::About) => {
-                format!("{}{APP_NAME}", t(en, "Thông tin về ", "About "))
+                format!("{}{name}", t(en, "Thông tin về ", "About "))
             }
-            Some(WindowKind::Dialog) => APP_NAME.to_string(),
-            None => APP_NAME.to_string(),
+            Some(WindowKind::Dialog) => name.to_string(),
+            None => name.to_string(),
         }
     }
 

@@ -1,8 +1,8 @@
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use seamora_core::i18n::{
-    APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_NAME, APP_VERSION, APP_WEBSITE,
-    about_description, t,
+    APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_VERSION, APP_WEBSITE,
+    about_description, app_name, t,
 };
 
 use crate::app::Message;
@@ -12,6 +12,7 @@ use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR, TEXT_MUTED, TEXT_PRIMARY};
 pub enum AboutTab {
     #[default]
     Overview,
+    Introduction,
     OpenSource,
 }
 
@@ -23,7 +24,10 @@ pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
         .style(theme::version_pill_style);
 
     let title_row = row![
-        text(APP_NAME).size(18).font(FONT_BOLD).color(TEXT_PRIMARY),
+        text(app_name(english))
+            .size(18)
+            .font(FONT_BOLD)
+            .color(TEXT_PRIMARY),
         version_pill,
     ]
     .spacing(8)
@@ -32,32 +36,47 @@ pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
     let desc = text(about_description(english)).size(12).color(TEXT_MUTED);
 
     let is_overview = tab == AboutTab::Overview;
+    let is_intro = tab == AboutTab::Introduction;
+    let is_oss = tab == AboutTab::OpenSource;
+
     let overview_btn = button(
         text(t(english, "Thông tin", "Overview"))
             .size(12)
-            .font(if is_overview { FONT_BOLD } else { FONT_REGULAR }),
+            .font(if is_overview { FONT_BOLD } else { FONT_REGULAR })
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([4, 10])
+    .padding([4, 8])
     .style(theme::btn_segment(is_overview))
     .on_press(Message::SetAboutTab(AboutTab::Overview));
+
+    let intro_btn = button(
+        text(t(english, "Giới thiệu", "Introduction"))
+            .size(12)
+            .font(if is_intro { FONT_BOLD } else { FONT_REGULAR })
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([4, 8])
+    .style(theme::btn_segment(is_intro))
+    .on_press(Message::SetAboutTab(AboutTab::Introduction));
 
     let oss_btn = button(
         text(t(english, "Mã nguồn mở", "Open Source"))
             .size(12)
-            .font(if !is_overview {
-                FONT_BOLD
-            } else {
-                FONT_REGULAR
-            }),
+            .font(if is_oss { FONT_BOLD } else { FONT_REGULAR })
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([4, 10])
-    .style(theme::btn_segment(!is_overview))
+    .padding([4, 8])
+    .style(theme::btn_segment(is_oss))
     .on_press(Message::SetAboutTab(AboutTab::OpenSource));
 
-    let tab_bar = container(row![overview_btn, oss_btn].spacing(2))
-        .width(Length::Fixed(240.0))
+    let tab_bar = container(row![overview_btn, intro_btn, oss_btn].spacing(2))
+        .width(Length::Fixed(356.0))
         .padding(2)
         .style(theme::pill_track_style);
 
@@ -71,6 +90,7 @@ pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
 
     let content: Element<'static, Message> = match tab {
         AboutTab::Overview => overview_content(english),
+        AboutTab::Introduction => introduction_content(english),
         AboutTab::OpenSource => open_source_content(english),
     };
 
@@ -146,6 +166,79 @@ fn overview_content(english: bool) -> Element<'static, Message> {
         .height(Length::Fill)
         .padding([0, 18])
         .into()
+}
+
+fn introduction_content(english: bool) -> Element<'static, Message> {
+    let meaning_card = container(column![
+        section_header(t(english, "VỀ ỨNG DỤNG", "ABOUT THE APP")),
+        rule::horizontal(1).style(theme::flat_divider),
+        intro_paragraphs(vec![t(
+            english,
+            "CacCac (tên tiếng Anh: Seamora Key) là bộ gõ tiếng Việt mã nguồn mở, nhỏ gọn và tốc độ cao. Tên gọi \"Seamora Key\" mang ý nghĩa gõ phím liền mạch — giữ nhịp gõ tự nhiên, không gián đoạn giữa tiếng Việt và tiếng Anh trên mọi ứng dụng.",
+            "Seamora Key (Vietnamese name: CacCac) is a compact, fast, open-source Vietnamese input method. \"Seamora Key\" means seamless typing — delivering a smooth, uninterrupted typing flow across Vietnamese and English in every app.",
+        )]),
+    ])
+    .width(Length::Fill)
+    .style(theme::card_style);
+
+    let origin_card = container(column![
+        section_header(t(english, "NGUỒN GỐC & PHÁT TRIỂN", "ORIGIN & DEVELOPMENT")),
+        rule::horizontal(1).style(theme::flat_divider),
+        intro_paragraphs(vec![
+            t(
+                english,
+                "Ứng dụng được phát triển từ nhân VKey viết bằng .NET do tác giả Vũ Xuân Hạ xây dựng cho Windows, sau đó được viết lại hoàn toàn bằng ngôn ngữ Rust để tối ưu hiệu năng và hoạt động mượt mà trên nhiều hệ điều hành.",
+                "Evolved from the VKey (.NET) engine originally built for Windows by Vu Xuan Ha, the application has been rewritten from scratch in Rust for native performance and cross-platform reliability.",
+            ),
+            t(
+                english,
+                "Toàn bộ dự án được xây dựng 100% bằng coding agent — từ kiến trúc, bộ máy xử lý tiếng Việt, giao diện cho đến kiểm thử tự động.",
+                "The entire project is developed 100% using coding agents — spanning architecture, the Vietnamese typing engine, desktop UI, and automated testing.",
+            ),
+        ]),
+    ])
+    .width(Length::Fill)
+    .style(theme::card_style);
+
+    let roadmap_card = container(column![
+        section_header(t(english, "NỀN TẢNG & ĐỊNH HƯỚNG", "PLATFORMS & ROADMAP")),
+        rule::horizontal(1).style(theme::flat_divider),
+        intro_paragraphs(vec![
+            t(
+                english,
+                "• Đa nền tảng: Hiện hỗ trợ Windows và macOS (Apple Silicon & Intel), dự kiến mở rộng sang Linux trong thời gian tới.",
+                "• Cross-platform: Currently supports Windows and macOS (Apple Silicon & Intel), with Linux support planned for upcoming releases.",
+            ),
+            t(
+                english,
+                "• Nhập liệu bằng giọng nói: Định hướng bổ sung khả năng nhập liệu bằng giọng nói thay vì chỉ gõ phím, tiếp tục tinh thần nhập liệu liền mạch.",
+                "• Voice input: Future releases aim to add voice dictation alongside or instead of typing, extending the seamless input experience.",
+            ),
+        ]),
+    ])
+    .width(Length::Fill)
+    .style(theme::card_style);
+
+    let list = column![meaning_card, origin_card, roadmap_card]
+        .spacing(8)
+        .padding([0, 18]);
+
+    scrollable(container(list).padding(iced::Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: 12.0,
+        left: 0.0,
+    }))
+    .height(Length::Fill)
+    .into()
+}
+
+fn intro_paragraphs(paragraphs: Vec<&'static str>) -> Element<'static, Message> {
+    let mut col = column![].spacing(6);
+    for p in paragraphs {
+        col = col.push(text(p).size(12).color(TEXT_PRIMARY));
+    }
+    container(col).padding([9, 13]).into()
 }
 
 fn open_source_content(english: bool) -> Element<'static, Message> {

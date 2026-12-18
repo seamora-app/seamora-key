@@ -7,7 +7,7 @@ use iced::{Alignment, Color, Element, Length, Padding};
 use seamora_core::converter::Charset;
 use seamora_core::hotkey::TargetOs;
 use seamora_core::i18n::{
-    APP_NAME, APP_VERSION, accessibility_banner, alt_modifier_label, hide_to_tray_label,
+    APP_VERSION, accessibility_banner, alt_modifier_label, app_name, hide_to_tray_label,
     hotkey_hint_label, open_system_settings_label, recheck_permission_label, start_to_tray_label,
     startup_label, t,
 };
@@ -91,7 +91,7 @@ pub fn view<'a>(
 
     let identity = row![
         theme::app_mark(28.0),
-        text(APP_NAME)
+        text(app_name(en))
             .size(16.5)
             .font(FONT_BOLD)
             .color(TEXT_PRIMARY),

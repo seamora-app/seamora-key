@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use crate::hotkey::{HotkeySpec, TargetOs};
-use crate::i18n::APP_NAME;
+use crate::i18n::{APP_NAME, APP_NAME_VI};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowsEdition {
@@ -179,7 +179,7 @@ impl HotkeyAdvice {
                         )
                     } else {
                         format!(
-                            "Máy này đang chạy {ed_name}. Nếu tiếp tục, {APP_NAME} sẽ chiếm tổ hợp {display} và phím tắt đó của Windows sẽ không dùng được khi {APP_NAME} đang chạy."
+                            "Máy này đang chạy {ed_name}. Nếu tiếp tục, {APP_NAME_VI} sẽ chiếm tổ hợp {display} và phím tắt đó của Windows sẽ không dùng được khi {APP_NAME_VI} đang chạy."
                         )
                     }
                 }
@@ -190,7 +190,7 @@ impl HotkeyAdvice {
                         )
                     } else {
                         format!(
-                            "Nếu tiếp tục, {APP_NAME} sẽ chiếm tổ hợp {display} và phím tắt đó của macOS sẽ không dùng được khi {APP_NAME} đang chạy."
+                            "Nếu tiếp tục, {APP_NAME_VI} sẽ chiếm tổ hợp {display} và phím tắt đó của macOS sẽ không dùng được khi {APP_NAME_VI} đang chạy."
                         )
                     }
                 }
