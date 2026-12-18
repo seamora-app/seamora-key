@@ -8,17 +8,21 @@ use std::thread::{self, JoinHandle};
 use seamora_core::settings::{Options, SettingsStore};
 use seamora_core::viet::Edit;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    LRESULT, WPARAM,
 };
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -63,6 +67,36 @@ const ES_PASSWORD: i32 = 0x20;
 const LANG_ENGLISH: u16 = 0x0009;
 const LANG_VIETNAMESE: u16 = 0x002A;
 const US_DEVICE_ID: u16 = 0x0409;
+pub const SECURITY_MANDATORY_HIGH_RID: i32 = 0x3000;
+
+/// Outcome of querying a Windows target process's Mandatory Integrity Level (UIPI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessIntegrity {
+    Level(i32),
+    /// `OpenProcess` or `OpenProcessToken` returned `ERROR_ACCESS_DENIED` (normal when a
+    /// Medium-IL process inspects an elevated High-IL Administrator process on Windows).
+    AccessDenied,
+    Unknown,
+}
+
+/// Classify whether UIPI permits injecting input into `target` and whether an Admin-elevation
+/// banner should be shown to the user.
+/// Returns `(allowed_by_integrity, elevation_blocked)`.
+pub fn classify_windows_target_elevation(
+    own_integrity: i32,
+    target: ProcessIntegrity,
+) -> (bool, bool) {
+    let own_elevated = own_integrity >= SECURITY_MANDATORY_HIGH_RID;
+    match target {
+        ProcessIntegrity::Level(il) => {
+            let allowed = il >= 0 && il <= own_integrity;
+            let elevation_blocked = !own_elevated && il > own_integrity;
+            (allowed, elevation_blocked)
+        }
+        ProcessIntegrity::AccessDenied => (false, !own_elevated),
+        ProcessIntegrity::Unknown => (false, false),
+    }
+}
 
 /// Returns `true` when the Windows keyboard layout `HKL` is a standard Latin/English layout
 /// compatible with Seamora Key (US, US-International, US-Apple Boot Camp, UK, AU, CA, Dvorak,
@@ -206,6 +240,7 @@ struct WinHookState {
     layout: isize,
     target_pid: u32,
     target_app_id: Option<String>,
+    target_is_own: bool,
     target_excluded: bool,
     elevation_blocked_app: Option<String>,
     last_opts_gen_for_target: u64,
@@ -329,8 +364,9 @@ impl WindowsInputHook {
         {
             return Err(TextInjectError::TargetNotAllowed);
         }
-        let il = process_integrity_pid(fp);
-        if il < 0 || il > self.own_integrity || is_classic_password(f) {
+        let il_res = process_integrity_pid(fp);
+        let (il_allowed, _) = classify_windows_target_elevation(self.own_integrity, il_res);
+        if !il_allowed || is_classic_password(f) {
             return Err(TextInjectError::TargetNotAllowed);
         }
 
@@ -409,6 +445,7 @@ fn run_win_hook_thread(
             layout: 0,
             target_pid: 0,
             target_app_id: None,
+            target_is_own: false,
             target_excluded: false,
             elevation_blocked_app: None,
             last_opts_gen_for_target: 0,
@@ -823,7 +860,7 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
     };
     let opts = st.settings.current();
     let opts_gen = st.settings.generation();
-    let now_ms = unsafe { GetTickCount() } as u64;
+    let now_ms = unsafe { GetTickCount64() };
     let now_dt = if opts.shortcuts_enabled {
         Some(current_local_datetime())
     } else {
@@ -947,12 +984,16 @@ fn validate_target(st: &mut WinHookState) -> bool {
 
         let prev_app_id = st.target_app_id.clone();
         if pid_changed || fg_changed {
-            st.target_app_id = if fp == st.own_pid {
-                None
+            if fp == st.own_pid {
+                st.target_is_own = true;
+                st.target_app_id = None;
             } else {
-                resolve_target_app_id(fg, fp)
-                    .filter(|id| !is_own_family_exe(id, st.own_exe_name.as_deref()))
-            };
+                let resolved = resolve_target_app_id(fg, fp);
+                st.target_is_own = resolved
+                    .as_deref()
+                    .is_some_and(|id| is_own_family_exe(id, st.own_exe_name.as_deref()));
+                st.target_app_id = if st.target_is_own { None } else { resolved };
+            }
         }
         let app_changed = st.target_app_id != prev_app_id;
 
@@ -986,33 +1027,37 @@ fn validate_target(st: &mut WinHookState) -> bool {
             }
         }
 
-        let is_own_app = fp == st.own_pid || st.target_app_id.is_none();
-        let il = if fp == st.own_pid {
-            st.own_integrity
+        let is_own_app = fp == st.own_pid || st.target_is_own;
+        let il_res = if fp == st.own_pid {
+            ProcessIntegrity::Level(st.own_integrity)
         } else {
             process_integrity_pid(fp)
         };
+        let (il_allowed, target_higher_il) =
+            classify_windows_target_elevation(st.own_integrity, il_res);
         let latin_layout = is_supported_windows_hkl(hkl);
-        let elevation_blocked = !is_own_app && !excluded && il > st.own_integrity;
-        let next_elev_app = if elevation_blocked {
-            st.target_app_id.clone()
-        } else {
-            None
-        };
-        if st.elevation_blocked_app != next_elev_app {
-            st.elevation_blocked_app = next_elev_app.clone();
-            if let Some(app_id) = next_elev_app {
-                (st.sink)(HookEvent::ElevationRequired { app_id });
+        // Preserve the last external elevated-app banner when the user opens Seamora Key's own
+        // Control Panel to click "Restart as Admin"; clear it once focus moves to any non-elevated external app.
+        if !is_own_app {
+            let elevation_blocked = !excluded && target_higher_il;
+            let next_elev_app = if elevation_blocked {
+                st.target_app_id
+                    .clone()
+                    .or_else(|| Some("Administrator".to_string()))
             } else {
-                (st.sink)(HookEvent::ElevationCleared);
+                None
+            };
+            if st.elevation_blocked_app != next_elev_app {
+                st.elevation_blocked_app = next_elev_app.clone();
+                if let Some(app_id) = next_elev_app {
+                    (st.sink)(HookEvent::ElevationRequired { app_id });
+                } else {
+                    (st.sink)(HookEvent::ElevationCleared);
+                }
             }
         }
-        st.allowed = latin_layout
-            && !is_own_app
-            && !excluded
-            && il >= 0
-            && il <= st.own_integrity
-            && !is_classic_password(f);
+        st.allowed =
+            latin_layout && !is_own_app && !excluded && il_allowed && !is_classic_password(f);
         let cls = window_class_name(if !f.is_null() { f } else { fg });
         let opts = st.settings.current();
         st.delivery_mode = if st.allowed {
@@ -1165,44 +1210,87 @@ fn resolve_target_app_id(fg: HWND, focus_pid: u32) -> Option<String> {
     Some(exe)
 }
 
+fn process_exe_name_toolhelp(target_pid: u32) -> Option<String> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return None;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = None;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            if entry.th32ProcessID == target_pid {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len])
+                    .trim()
+                    .to_ascii_lowercase();
+                if !name.is_empty() {
+                    found = Some(name);
+                }
+                break;
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
 fn process_exe_name_pid(pid: u32) -> Option<String> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() {
-        return None;
+        // Non-elevated Medium-IL callers get ERROR_ACCESS_DENIED on elevated High-IL processes;
+        // Toolhelp32 still exposes szExeFile so we can identify apps like HTKK.exe accurately.
+        return process_exe_name_toolhelp(pid);
     }
     let mut buf = [0u16; 512];
     let mut len = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
     unsafe { CloseHandle(h) };
     if ok == 0 || len == 0 {
-        return None;
+        return process_exe_name_toolhelp(pid);
     }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
     let file_name = path.rsplit(['\\', '/']).next().unwrap_or(&path).trim();
     if file_name.is_empty() {
-        None
+        process_exe_name_toolhelp(pid)
     } else {
         Some(file_name.to_ascii_lowercase())
     }
 }
 
-fn process_integrity_pid(pid: u32) -> i32 {
+fn process_integrity_pid(pid: u32) -> ProcessIntegrity {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() {
-        return -1;
+        return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            ProcessIntegrity::AccessDenied
+        } else {
+            ProcessIntegrity::Unknown
+        };
     }
-    let il = process_integrity_handle(h);
+    let il = process_integrity_handle_detail(h);
     unsafe { CloseHandle(h) };
     il
 }
 
-fn process_integrity_handle(process: HANDLE) -> i32 {
+fn process_integrity_handle_detail(process: HANDLE) -> ProcessIntegrity {
     if process.is_null() {
-        return -1;
+        return ProcessIntegrity::Unknown;
     }
     let mut token: HANDLE = ptr::null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-        return -1;
+        return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            ProcessIntegrity::AccessDenied
+        } else {
+            ProcessIntegrity::Unknown
+        };
     }
     let mut needed: u32 = 0;
     unsafe {
@@ -1210,7 +1298,7 @@ fn process_integrity_handle(process: HANDLE) -> i32 {
     }
     if needed == 0 {
         unsafe { CloseHandle(token) };
-        return -1;
+        return ProcessIntegrity::Unknown;
     }
     let mut buf = vec![0u8; needed as usize];
     let ok = unsafe {
@@ -1224,16 +1312,23 @@ fn process_integrity_handle(process: HANDLE) -> i32 {
     };
     unsafe { CloseHandle(token) };
     if ok == 0 {
-        return -1;
+        return ProcessIntegrity::Unknown;
     }
     let label = unsafe { &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
     let sid = label.Label.Sid;
     if sid.is_null() {
-        return -1;
+        return ProcessIntegrity::Unknown;
     }
     let count = unsafe { *GetSidSubAuthorityCount(sid) };
     if count == 0 {
-        return -1;
+        return ProcessIntegrity::Unknown;
     }
-    unsafe { *GetSidSubAuthority(sid, (count - 1) as u32) as i32 }
+    ProcessIntegrity::Level(unsafe { *GetSidSubAuthority(sid, (count - 1) as u32) as i32 })
+}
+
+fn process_integrity_handle(process: HANDLE) -> i32 {
+    match process_integrity_handle_detail(process) {
+        ProcessIntegrity::Level(il) => il,
+        ProcessIntegrity::AccessDenied | ProcessIntegrity::Unknown => -1,
+    }
 }

@@ -40,21 +40,30 @@ pub fn is_process_elevated() -> bool {
 }
 
 /// Relaunch the current executable via UAC elevation (`ShellExecuteW` `"runas"`).
-/// Callers should release the single-instance lock before calling and exit on `Ok(())`.
+/// Callers must drop the single-instance guard before calling and exit on `Ok(())`.
+/// Preserves `--portable` when running in Portable Mode.
 pub fn restart_as_admin(tray_mode: bool) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let verb = to_wide_z("runas");
     let file = to_wide_z(&exe.to_string_lossy());
-    let params = to_wide_z(if tray_mode { "--tray" } else { "" });
+    let mut arg_parts: Vec<&str> = Vec::new();
+    if tray_mode {
+        arg_parts.push("--tray");
+    }
+    if crate::paths::is_portable_mode() {
+        arg_parts.push("--portable");
+    }
+    let joined_args = arg_parts.join(" ");
+    let params = to_wide_z(&joined_args);
     let rc = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            if tray_mode {
-                params.as_ptr()
-            } else {
+            if joined_args.is_empty() {
                 ptr::null()
+            } else {
+                params.as_ptr()
             },
             ptr::null(),
             SW_SHOWNORMAL,

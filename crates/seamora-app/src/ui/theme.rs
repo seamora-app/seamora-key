@@ -277,13 +277,18 @@ pub fn warn_banner_style(_theme: &Theme) -> container::Style {
 
 pub fn hud_card_style(_theme: &Theme) -> container::Style {
     let pal = p();
+    let radius = if cfg!(target_os = "windows") {
+        4.0
+    } else {
+        10.0
+    };
     container::Style {
         background: Some(Background::Color(pal.surface_bg)),
         text_color: Some(pal.text_primary),
         border: Border {
             color: pal.border_control,
             width: 1.5,
-            radius: 10.0.into(),
+            radius: radius.into(),
         },
         shadow: Shadow::default(),
         snap: true,

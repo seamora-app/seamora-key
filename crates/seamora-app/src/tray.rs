@@ -5,10 +5,16 @@ use seamora_voice_api::{Edition, VoiceStatus};
 use tray_icon::menu::{IconMenuItem, Menu, MenuId, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::icons::{self, MenuIcons};
+use crate::icons;
+#[cfg(not(target_os = "windows"))]
+use crate::icons::MenuIcons;
+#[cfg(target_os = "windows")]
+use crate::icons::WinMenuBitmaps;
 
 /// Attach an action icon to a menu item: macOS uses native template mode (auto Light/Dark/hover),
-/// while Windows/Linux renders the pre-tinted RGBA icon directly.
+/// Linux renders the pre-tinted RGBA icon directly, and Windows attaches DPI-scaled `PARGB32`
+/// `HBITMAP`s directly to `HMENU` (bypassing `muda`'s hardcoded 16×16 bitmap size).
+#[cfg(not(target_os = "windows"))]
 fn set_menu_action_icon(item: &IconMenuItem, icon: tray_icon::menu::Icon) {
     #[cfg(target_os = "macos")]
     item.set_icon_templated(Some(icon));
@@ -32,9 +38,29 @@ pub struct TrayController {
     tray: TrayIcon,
     viet_icon: Icon,
     eng_icon: Icon,
+    #[cfg(target_os = "macos")]
     viet_mono_icon: Icon,
+    #[cfg(target_os = "macos")]
     eng_mono_icon: Icon,
+    #[cfg(not(target_os = "macos"))]
+    viet_mono_dark_icon: Icon,
+    #[cfg(not(target_os = "macos"))]
+    eng_mono_dark_icon: Icon,
+    #[cfg(not(target_os = "macos"))]
+    viet_mono_light_icon: Icon,
+    #[cfg(not(target_os = "macos"))]
+    eng_mono_light_icon: Icon,
+    #[cfg(not(target_os = "windows"))]
     menu_icons: MenuIcons,
+    // Declared AFTER `tray` so the `HMENU` owned by `tray` is destroyed before our GDI `HBITMAP`s.
+    #[cfg(target_os = "windows")]
+    win_hmenu: isize,
+    #[cfg(target_os = "windows")]
+    win_menu_bitmaps: WinMenuBitmaps,
+    #[cfg(target_os = "windows")]
+    win_pos_toggle: u32,
+    #[cfg(target_os = "windows")]
+    win_pos_voice: Option<u32>,
     toggle_item: IconMenuItem,
     voice_item: Option<IconMenuItem>,
     show_item: IconMenuItem,
@@ -55,9 +81,22 @@ impl TrayController {
     ) -> Result<(Self, TrayMenuIds), String> {
         let viet_icon = icons::vn_tray_icon();
         let eng_icon = icons::en_tray_icon();
+        #[cfg(target_os = "macos")]
         let viet_mono_icon = icons::vn_mono_tray_icon();
+        #[cfg(target_os = "macos")]
         let eng_mono_icon = icons::en_mono_tray_icon();
+        #[cfg(not(target_os = "macos"))]
+        let viet_mono_dark_icon = icons::vn_mono_tray_icon_for_dark_bg(true);
+        #[cfg(not(target_os = "macos"))]
+        let eng_mono_dark_icon = icons::en_mono_tray_icon_for_dark_bg(true);
+        #[cfg(not(target_os = "macos"))]
+        let viet_mono_light_icon = icons::vn_mono_tray_icon_for_dark_bg(false);
+        #[cfg(not(target_os = "macos"))]
+        let eng_mono_light_icon = icons::en_mono_tray_icon_for_dark_bg(false);
+        #[cfg(not(target_os = "windows"))]
         let menu_icons = icons::menu_icons();
+        #[cfg(target_os = "windows")]
+        let win_menu_bitmaps = icons::win_menu_bitmaps();
 
         let toggle_item = IconMenuItem::new("", true, None, None);
         let voice_item = edition
@@ -70,10 +109,13 @@ impl TrayController {
         let secure_input_help_item = IconMenuItem::new("", true, None, None);
         let exit_item = IconMenuItem::new("", true, None, None);
 
-        set_menu_action_icon(&show_item, menu_icons.panel.clone());
-        set_menu_action_icon(&convert_item, menu_icons.convert.clone());
-        set_menu_action_icon(&quick_convert_item, menu_icons.clipboard.clone());
-        set_menu_action_icon(&exit_item, menu_icons.exit.clone());
+        #[cfg(not(target_os = "windows"))]
+        {
+            set_menu_action_icon(&show_item, menu_icons.panel.clone());
+            set_menu_action_icon(&convert_item, menu_icons.convert.clone());
+            set_menu_action_icon(&quick_convert_item, menu_icons.clipboard.clone());
+            set_menu_action_icon(&exit_item, menu_icons.exit.clone());
+        }
 
         let ids = TrayMenuIds {
             toggle: toggle_item.id().clone(),
@@ -115,11 +157,48 @@ impl TrayController {
             }
         }
 
+        // Windows HiDPI menu icons: attach native DPI-scaled PARGB32 `HBITMAP`s directly to the
+        // `HMENU` (`SM_CXSMICON × SM_CYSMICON`) instead of `muda`'s hardcoded 16×16 bitmaps.
+        #[cfg(target_os = "windows")]
+        let (win_hmenu, win_pos_toggle, win_pos_voice) = {
+            use seamora_platform::windows::tray_menu::set_hmenu_item_bitmap;
+            use tray_icon::menu::ContextMenu;
+
+            let hmenu = menu.hpopupmenu();
+            let pos_toggle = 0u32;
+            let (pos_voice, base) = if voice_item.is_some() {
+                (Some(1u32), 2u32)
+            } else {
+                (None, 1u32)
+            };
+            unsafe {
+                set_hmenu_item_bitmap(hmenu, base, &win_menu_bitmaps.panel);
+                set_hmenu_item_bitmap(hmenu, base + 1, &win_menu_bitmaps.convert);
+                set_hmenu_item_bitmap(hmenu, base + 2, &win_menu_bitmaps.clipboard);
+                // base + 3 is the separator item
+                set_hmenu_item_bitmap(hmenu, base + 4, &win_menu_bitmaps.exit);
+            }
+            (hmenu, pos_toggle, pos_voice)
+        };
+
+        #[cfg(target_os = "macos")]
         let initial_icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
             (true, true) => viet_mono_icon.clone(),
             (false, true) => eng_mono_icon.clone(),
             (true, false) => viet_icon.clone(),
             (false, false) => eng_icon.clone(),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let initial_icon = {
+            let dark_tb = seamora_platform::conflicts::is_system_taskbar_dark();
+            match (opts.vietnamese, opts.monochrome_tray_icon, dark_tb) {
+                (true, true, true) => viet_mono_dark_icon.clone(),
+                (false, true, true) => eng_mono_dark_icon.clone(),
+                (true, true, false) => viet_mono_light_icon.clone(),
+                (false, true, false) => eng_mono_light_icon.clone(),
+                (true, false, _) => viet_icon.clone(),
+                (false, false, _) => eng_icon.clone(),
+            }
         };
 
         let mut builder = TrayIconBuilder::new()
@@ -148,9 +227,28 @@ impl TrayController {
             tray,
             viet_icon,
             eng_icon,
+            #[cfg(target_os = "macos")]
             viet_mono_icon,
+            #[cfg(target_os = "macos")]
             eng_mono_icon,
+            #[cfg(not(target_os = "macos"))]
+            viet_mono_dark_icon,
+            #[cfg(not(target_os = "macos"))]
+            eng_mono_dark_icon,
+            #[cfg(not(target_os = "macos"))]
+            viet_mono_light_icon,
+            #[cfg(not(target_os = "macos"))]
+            eng_mono_light_icon,
+            #[cfg(not(target_os = "windows"))]
             menu_icons,
+            #[cfg(target_os = "windows")]
+            win_hmenu,
+            #[cfg(target_os = "windows")]
+            win_menu_bitmaps,
+            #[cfg(target_os = "windows")]
+            win_pos_toggle,
+            #[cfg(target_os = "windows")]
+            win_pos_voice,
             toggle_item,
             voice_item,
             show_item,
@@ -176,14 +274,14 @@ impl TrayController {
         voice_status: VoiceStatus,
     ) {
         let en = opts.english_ui;
-        let icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
-            (true, true) => self.viet_mono_icon.clone(),
-            (false, true) => self.eng_mono_icon.clone(),
-            (true, false) => self.viet_icon.clone(),
-            (false, false) => self.eng_icon.clone(),
-        };
         #[cfg(target_os = "macos")]
         {
+            let icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
+                (true, true) => self.viet_mono_icon.clone(),
+                (false, true) => self.eng_mono_icon.clone(),
+                (true, false) => self.viet_icon.clone(),
+                (false, false) => self.eng_icon.clone(),
+            };
             if opts.monochrome_tray_icon {
                 let _ = self.tray.set_icon_templated(Some(icon));
             } else {
@@ -192,6 +290,15 @@ impl TrayController {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let dark_tb = seamora_platform::conflicts::is_system_taskbar_dark();
+            let icon = match (opts.vietnamese, opts.monochrome_tray_icon, dark_tb) {
+                (true, true, true) => self.viet_mono_dark_icon.clone(),
+                (false, true, true) => self.eng_mono_dark_icon.clone(),
+                (true, true, false) => self.viet_mono_light_icon.clone(),
+                (false, true, false) => self.eng_mono_light_icon.clone(),
+                (true, false, _) => self.viet_icon.clone(),
+                (false, false, _) => self.eng_icon.clone(),
+            };
             let _ = self.tray.set_icon(Some(icon));
         }
 
@@ -239,20 +346,49 @@ impl TrayController {
         } else {
             t(en, "Chuyển sang tiếng Việt", "Switch to Vietnamese")
         });
+        #[cfg(not(target_os = "windows"))]
         self.toggle_item.set_icon(Some(if opts.vietnamese {
             self.menu_icons.flag_en.clone()
         } else {
             self.menu_icons.flag_vn.clone()
         }));
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let bmp = if opts.vietnamese {
+                &self.win_menu_bitmaps.flag_en
+            } else {
+                &self.win_menu_bitmaps.flag_vn
+            };
+            seamora_platform::windows::tray_menu::set_hmenu_item_bitmap(
+                self.win_hmenu,
+                self.win_pos_toggle,
+                bmp,
+            );
+        }
         if let Some(ref item) = self.voice_item {
             let label = match voice_status {
                 VoiceStatus::Listening => t(en, "Dừng nhập bằng giọng nói", "Stop voice typing"),
                 _ => t(en, "Nhập liệu bằng giọng nói…", "Voice typing…"),
             };
             item.set_text(label);
+            #[cfg(not(target_os = "windows"))]
             match voice_status {
                 VoiceStatus::Listening => item.set_icon(Some(self.menu_icons.mic_stop.clone())),
                 _ => set_menu_action_icon(item, self.menu_icons.mic.clone()),
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(pos) = self.win_pos_voice {
+                let bmp = match voice_status {
+                    VoiceStatus::Listening => &self.win_menu_bitmaps.mic_stop,
+                    _ => &self.win_menu_bitmaps.mic,
+                };
+                unsafe {
+                    seamora_platform::windows::tray_menu::set_hmenu_item_bitmap(
+                        self.win_hmenu,
+                        pos,
+                        bmp,
+                    );
+                }
             }
         }
         self.show_item

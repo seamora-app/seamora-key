@@ -1,3 +1,4 @@
+use std::fs;
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -26,6 +27,100 @@ fn task_name_for(slug: &str) -> String {
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build a Task Scheduler 1.2 XML definition for UAC-free elevated autostart at logon.
+/// Explicitly disables battery restrictions (`DisallowStartIfOnBatteries=false`,
+/// `StopIfGoingOnBatteries=false`) and removes the default 72-hour `ExecutionTimeLimit` (`PT0S`)
+/// so the typing engine is never terminated on laptops or long-running desktops.
+pub fn build_elevated_task_xml(exe_path: &str, args: &str) -> String {
+    let cmd = xml_escape(exe_path);
+    let arguments = xml_escape(args);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>\r\n\
+      <Arguments>{arguments}</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn query_scheduled_task_xml(task_name: &str) -> Option<String> {
+    let out = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", task_name, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn scheduled_task_matches(task_name: &str, exe_path: &str) -> bool {
+    let Some(xml) = query_scheduled_task_xml(task_name) else {
+        return false;
+    };
+    let expected_cmd = format!("<Command>{}</Command>", xml_escape(exe_path));
+    let low = xml.to_ascii_lowercase();
+    low.contains(&expected_cmd.to_ascii_lowercase())
+        && low.contains("<runlevel>highestavailable</runlevel>")
+        && low.contains("<executiontimelimit>pt0s</executiontimelimit>")
+        && low.contains("<disallowstartifonbatteries>false</disallowstartifonbatteries>")
+        && low.contains("<stopifgoingonbatteries>false</stopifgoingonbatteries>")
+}
+
 fn query_scheduled_task_exists(task_name: &str) -> bool {
     Command::new("schtasks.exe")
         .args(["/Query", "/TN", task_name])
@@ -35,28 +130,31 @@ fn query_scheduled_task_exists(task_name: &str) -> bool {
 }
 
 fn delete_scheduled_task(task_name: &str) {
+    if !query_scheduled_task_exists(task_name) {
+        return;
+    }
     let _ = Command::new("schtasks.exe")
         .args(["/Delete", "/TN", task_name, "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 }
 
-fn create_elevated_scheduled_task(task_name: &str, exe_command: &str) -> io::Result<()> {
+fn create_elevated_scheduled_task(task_name: &str, exe_path: &str, args: &str) -> io::Result<()> {
+    let xml = build_elevated_task_xml(exe_path, args);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "seamora-task-{}-{}.xml",
+        task_name,
+        std::process::id()
+    ));
+    fs::write(&tmp_path, encode_utf16le_with_bom(&xml))?;
     let output = Command::new("schtasks.exe")
-        .args([
-            "/Create",
-            "/TN",
-            task_name,
-            "/TR",
-            exe_command,
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "HIGHEST",
-            "/F",
-        ])
+        .args(["/Create", "/TN", task_name, "/XML"])
+        .arg(&tmp_path)
+        .arg("/F")
         .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+        .output();
+    let _ = fs::remove_file(&tmp_path);
+    let output = output?;
     if output.status.success() {
         Ok(())
     } else {
@@ -222,8 +320,10 @@ impl StartupAdapter for WindowsStartup {
         let own_task = task_name_for(self.value_name);
         if enabled && run_as_admin {
             let exe = std::env::current_exe()?;
-            let command = format!("\"{}\" --tray", exe.to_string_lossy());
-            create_elevated_scheduled_task(&own_task, &command)?;
+            let exe_str = exe.to_string_lossy();
+            if !scheduled_task_matches(&own_task, &exe_str) {
+                create_elevated_scheduled_task(&own_task, &exe_str, "--tray")?;
+            }
             if let Some(sibling) = self.sibling_value_name {
                 delete_scheduled_task(&task_name_for(sibling));
             }

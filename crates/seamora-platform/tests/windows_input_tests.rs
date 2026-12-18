@@ -167,3 +167,118 @@ fn p0_windows_delivery_profiles_and_clipboard_paste_sequence() {
         assert_eq!(ml[3].Anonymous.ki.wVk, VK_RETURN);
     }
 }
+
+#[test]
+fn windows_uipi_elevation_classification_and_task_scheduler_xml() {
+    use seamora_platform::windows::hook::{
+        ProcessIntegrity, SECURITY_MANDATORY_HIGH_RID, classify_windows_target_elevation,
+    };
+    use seamora_platform::windows::startup::build_elevated_task_xml;
+
+    const MEDIUM_IL: i32 = 0x2000;
+    const HIGH_IL: i32 = SECURITY_MANDATORY_HIGH_RID;
+    const SYSTEM_IL: i32 = 0x4000;
+
+    // Medium-IL Seamora Key inspecting Medium-IL Notepad -> allowed, no elevation banner
+    assert_eq!(
+        classify_windows_target_elevation(MEDIUM_IL, ProcessIntegrity::Level(MEDIUM_IL)),
+        (true, false)
+    );
+    // Medium-IL Seamora Key inspecting High-IL HTKK/Admin PowerShell -> OpenProcess returns AccessDenied
+    assert_eq!(
+        classify_windows_target_elevation(MEDIUM_IL, ProcessIntegrity::AccessDenied),
+        (false, true)
+    );
+    assert_eq!(
+        classify_windows_target_elevation(MEDIUM_IL, ProcessIntegrity::Level(HIGH_IL)),
+        (false, true)
+    );
+    // Already-elevated High-IL Seamora Key inspecting High-IL HTKK -> allowed, no elevation banner
+    assert_eq!(
+        classify_windows_target_elevation(HIGH_IL, ProcessIntegrity::Level(HIGH_IL)),
+        (true, false)
+    );
+    // Already-elevated High-IL Seamora Key hitting SYSTEM/PPL AccessDenied -> blocked by UIPI,
+    // but must NOT falsely tell an Admin user to "Restart as Admin"
+    assert_eq!(
+        classify_windows_target_elevation(HIGH_IL, ProcessIntegrity::AccessDenied),
+        (false, false)
+    );
+    assert_eq!(
+        classify_windows_target_elevation(HIGH_IL, ProcessIntegrity::Level(SYSTEM_IL)),
+        (false, false)
+    );
+    // Unknown PID failure -> blocked safely, no false banner
+    assert_eq!(
+        classify_windows_target_elevation(MEDIUM_IL, ProcessIntegrity::Unknown),
+        (false, false)
+    );
+
+    // Task Scheduler XML properly escapes paths with spaces & special characters, disables battery kills
+    // and removes the default 72-hour execution timeout.
+    let xml = build_elevated_task_xml(
+        r#"C:\Program Files\Seamora & Key\seamora-key.exe"#,
+        "--tray",
+    );
+    assert!(
+        xml.contains("<Command>C:\\Program Files\\Seamora &amp; Key\\seamora-key.exe</Command>")
+    );
+    assert!(xml.contains("<Arguments>--tray</Arguments>"));
+    assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+    assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+    assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+}
+
+#[test]
+fn windows_rich_clipboard_roundtrip_and_running_apps_api() {
+    use seamora_platform::apps::list_running_apps;
+    use seamora_platform::clipboard::{
+        RichClipboardData, read_rich_clipboard, write_rich_clipboard,
+    };
+    use seamora_platform::conflicts::is_system_taskbar_dark;
+
+    // Taskbar dark/light theme query and running-app enumeration must execute safely on Windows.
+    let _taskbar_dark = is_system_taskbar_dark();
+    let _apps = list_running_apps();
+
+    // Snapshot existing clipboard (if any) so the test leaves the user's clipboard intact.
+    let previous = read_rich_clipboard().ok();
+
+    let payload = RichClipboardData {
+        plain: Some("Tiếng Việt chuẩn Unicode".to_string()),
+        rtf: Some(r"{\rtf1\ansi {\b Ti\u7871?ng Vi\u7879?t}}".to_string()),
+        html: Some("<table><tr><td><b>Tiếng Việt</b></td></tr></table>".to_string()),
+    };
+    if write_rich_clipboard(&payload).is_ok() {
+        let read_back = read_rich_clipboard().expect("read back rich clipboard on Windows");
+        assert_eq!(read_back.plain.as_deref(), Some("Tiếng Việt chuẩn Unicode"));
+        assert!(
+            read_back
+                .rtf
+                .as_deref()
+                .is_some_and(|s| s.contains(r"\u7871?ng"))
+        );
+        assert!(
+            read_back
+                .html
+                .as_deref()
+                .is_some_and(|s| s.contains("<b>Tiếng Việt</b>"))
+        );
+    }
+
+    if let Some(prev) = previous {
+        let _ = write_rich_clipboard(&prev);
+    }
+}
+
+#[test]
+fn windows_tray_menu_hidpi_bitmap_creates_cleanly() {
+    use seamora_platform::windows::tray_menu::{WinMenuBitmap, small_icon_size};
+
+    let size = small_icon_size();
+    assert!((16..=64).contains(&size));
+    let rgba = vec![0xFFu8; (size * size * 4) as usize];
+    let bmp = WinMenuBitmap::from_rgba(&rgba, size, size).expect("create PARGB32 HBITMAP");
+    assert!(!bmp.as_raw().is_null());
+}

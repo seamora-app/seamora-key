@@ -459,12 +459,18 @@ impl App {
         let edition = config.edition;
         let voice = config.voice;
 
-        let startup = platform_startup_for(
-            edition.bundle_id(),
-            edition.sibling_bundle_id(),
-            edition.binary_slug(),
-            edition.sibling_binary_slug(),
-        );
+        let startup: Arc<dyn seamora_core::settings::StartupAdapter> = if paths::is_portable_mode()
+        {
+            // True Portable Mode (P2.1): keep OS Registry / Task Scheduler / LaunchAgents untouched.
+            Arc::new(seamora_core::settings::MemoryStartupAdapter::new(false))
+        } else {
+            platform_startup_for(
+                edition.bundle_id(),
+                edition.sibling_bundle_id(),
+                edition.binary_slug(),
+                edition.sibling_binary_slug(),
+            )
+        };
         let store = Arc::new(SettingsStore::open(paths::config_dir(), startup));
         let cur = store.current();
         sync_theme_palette(cur.theme_mode);
@@ -857,15 +863,15 @@ impl App {
                 Task::none()
             }
             Message::RestartAsAdmin => {
-                // Release single-instance lock before relaunching elevated so the elevated process acquires it cleanly.
+                // Explicitly drop the single-instance lock BEFORE relaunching elevated so the
+                // elevated process never races against our still-open Win32 mutex handle.
                 self.voice.shutdown();
                 self.hotkey_manager.take();
                 self.hook.take();
-                let mut released = None;
                 if let Some(m) = INSTANCE_GUARD.get()
                     && let Ok(mut g) = m.lock()
                 {
-                    released = g.take();
+                    drop(g.take());
                 }
                 let start_tray = self.store.current().start_to_tray
                     && !self.windows.values().any(|k| *k == WindowKind::Main);
@@ -879,7 +885,7 @@ impl App {
                         if let Some(m) = INSTANCE_GUARD.get()
                             && let Ok(mut g) = m.lock()
                         {
-                            *g = released.or_else(|| SingleInstanceGuard::acquire().ok().flatten());
+                            *g = SingleInstanceGuard::acquire().ok().flatten();
                         }
                         if let Some(tx) = bridge_tx() {
                             let sink: seamora_platform::traits::HookEventSink =
@@ -1532,6 +1538,27 @@ impl App {
         if self.windows.values().any(|k| *k == WindowKind::ModeHud) {
             return Task::none();
         }
+        #[cfg(target_os = "windows")]
+        let settings = window::Settings {
+            size: Size::new(172.0, 44.0),
+            // Create hidden on Windows so winit never steals focus or flashes the taskbar;
+            // `configure_hud_window_on_main_thread` applies WS_EX_LAYERED|TRANSPARENT|NOACTIVATE
+            // and displays it with SW_SHOWNOACTIVATE.
+            visible: false,
+            resizable: false,
+            decorations: false,
+            level: window::Level::AlwaysOnTop,
+            position: window::Position::Centered,
+            exit_on_close_request: false,
+            platform_specific: window::settings::PlatformSpecific {
+                drag_and_drop: false,
+                skip_taskbar: true,
+                undecorated_shadow: false,
+                corner_preference: window::settings::platform::CornerPreference::RoundSmall,
+            },
+            ..Default::default()
+        };
+        #[cfg(not(target_os = "windows"))]
         let settings = window::Settings {
             size: Size::new(172.0, 44.0),
             resizable: false,

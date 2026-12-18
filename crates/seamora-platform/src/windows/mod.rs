@@ -5,4 +5,5 @@ pub mod hook;
 pub mod input;
 pub mod instance;
 pub mod startup;
+pub mod tray_menu;
 pub mod window;

@@ -104,7 +104,47 @@ fn detect_competing_imes_windows() -> Vec<String> {
     found
 }
 
-/// Detect whether the OS currently uses Dark Mode (for `ThemeMode::System`, P2.2).
+#[cfg(target_os = "windows")]
+fn read_personalize_dword(value_name: &str) -> Option<u32> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return None;
+    }
+    let mut value: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            (&mut value as *mut u32).cast::<u8>(),
+            &mut size,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    (rc == ERROR_SUCCESS).then_some(value)
+}
+
+/// Detect whether the OS currently uses Dark Mode for application windows (`ThemeMode::System`, P2.2).
 pub fn is_system_dark_mode() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -117,45 +157,25 @@ pub fn is_system_dark_mode() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::ptr;
-        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-        use windows_sys::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-        };
-        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let val_name: Vec<u16> = "AppsUseLightTheme"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut hkey: HKEY = ptr::null_mut();
-        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) }
-            != ERROR_SUCCESS
-            || hkey.is_null()
-        {
-            return false;
-        }
-        let mut value: u32 = 1;
-        let mut size: u32 = std::mem::size_of::<u32>() as u32;
-        let rc = unsafe {
-            RegQueryValueExW(
-                hkey,
-                val_name.as_ptr(),
-                ptr::null(),
-                ptr::null_mut(),
-                (&mut value as *mut u32).cast::<u8>(),
-                &mut size,
-            )
-        };
-        unsafe {
-            RegCloseKey(hkey);
-        }
-        rc == ERROR_SUCCESS && value == 0
+        read_personalize_dword("AppsUseLightTheme") == Some(0)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         false
+    }
+}
+
+/// Detect whether the OS taskbar / shell chrome uses a dark background so monochrome system-tray
+/// icons stay high-contrast on Windows (where `AppsUseLightTheme=1` often coexists with a dark
+/// `SystemUsesLightTheme=0` taskbar).
+pub fn is_system_taskbar_dark() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 10/11 default to a dark taskbar when `SystemUsesLightTheme` is 0 or absent.
+        read_personalize_dword("SystemUsesLightTheme").unwrap_or(0) == 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        is_system_dark_mode()
     }
 }

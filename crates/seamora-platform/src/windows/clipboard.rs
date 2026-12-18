@@ -17,7 +17,7 @@ use crate::clipboard::RichClipboardData;
 const CF_UNICODETEXT: u32 = 13;
 const MAX_CLIPBOARD_BACKUP_BYTES: usize = 128 * 1024;
 const MAX_RICH_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024;
-const CLIPBOARD_RESTORE_DELAY_MS: u64 = 70;
+const CLIPBOARD_RESTORE_DELAY_MS: u64 = 150;
 
 struct ClipboardRestoreReq {
     expected_seq: u32,
@@ -59,7 +59,47 @@ fn read_clipboard_utf16_locked() -> Option<Vec<u16>> {
     Some(out)
 }
 
-fn write_clipboard_utf16_locked(wide_nul: &[u16]) -> bool {
+fn write_clipboard_dword_locked(format: u32, value: u32) {
+    if format == 0 {
+        return;
+    }
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) };
+    if hmem.is_null() {
+        return;
+    }
+    let dst = unsafe { GlobalLock(hmem) } as *mut u32;
+    if dst.is_null() {
+        unsafe {
+            GlobalFree(hmem);
+        }
+        return;
+    }
+    unsafe {
+        *dst = value;
+        GlobalUnlock(hmem);
+        if SetClipboardData(format, hmem).is_null() {
+            GlobalFree(hmem);
+        }
+    }
+}
+
+/// Mark a temporary typing-paste clipboard payload as excluded from Windows 10/11 Clipboard
+/// History (`Win+V`), Cloud Clipboard sync, and third-party clipboard monitors.
+fn mark_clipboard_private_locked() {
+    static FORMATS: OnceLock<(u32, u32, u32)> = OnceLock::new();
+    let &(exclude_monitor, allow_history, allow_cloud) = FORMATS.get_or_init(|| {
+        (
+            register_format("ExcludeClipboardContentFromMonitorProcessing"),
+            register_format("CanIncludeInClipboardHistory"),
+            register_format("CanUploadToCloudClipboard"),
+        )
+    });
+    write_clipboard_dword_locked(exclude_monitor, 1);
+    write_clipboard_dword_locked(allow_history, 0);
+    write_clipboard_dword_locked(allow_cloud, 0);
+}
+
+fn write_clipboard_utf16_locked(wide_nul: &[u16], private_transient: bool) -> bool {
     let byte_len = wide_nul.len().saturating_mul(2);
     if byte_len == 0 {
         return false;
@@ -83,6 +123,9 @@ fn write_clipboard_utf16_locked(wide_nul: &[u16]) -> bool {
             GlobalFree(hmem);
             return false;
         }
+    }
+    if private_transient {
+        mark_clipboard_private_locked();
     }
     true
 }
@@ -114,7 +157,7 @@ fn schedule_restore(expected_seq: u32, previous_utf16: Option<Vec<u16>>) {
                                     if unsafe { GetClipboardSequenceNumber() }
                                         == pending.expected_seq
                                     {
-                                        let _ = write_clipboard_utf16_locked(&prev);
+                                        let _ = write_clipboard_utf16_locked(&prev, true);
                                     }
                                     unsafe {
                                         CloseClipboard();
@@ -144,7 +187,7 @@ pub fn stage_clipboard_for_paste(text: &str) -> bool {
     }
     let prev = read_clipboard_utf16_locked();
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let ok = write_clipboard_utf16_locked(&wide);
+    let ok = write_clipboard_utf16_locked(&wide, true);
     let seq_after = unsafe { GetClipboardSequenceNumber() };
     unsafe {
         CloseClipboard();
