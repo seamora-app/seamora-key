@@ -15,14 +15,34 @@ fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Manages Current-User Windows Startup via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-#[derive(Debug, Default)]
-pub struct WindowsStartup;
+/// Manages Current-User Windows Startup via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
+/// optionally removing the sibling edition's Run value when enabling so Lite & Pro never both autostart.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowsStartup {
+    value_name: &'static str,
+    sibling_value_name: Option<&'static str>,
+}
+
+impl Default for WindowsStartup {
+    fn default() -> Self {
+        Self {
+            value_name: PRODUCT_NAME,
+            sibling_value_name: None,
+        }
+    }
+}
 
 impl WindowsStartup {
-    fn read_value() -> Option<String> {
+    pub const fn for_edition(value_name: &'static str, sibling_value_name: &'static str) -> Self {
+        Self {
+            value_name,
+            sibling_value_name: Some(sibling_value_name),
+        }
+    }
+
+    fn read_value(name: &str) -> Option<String> {
         let subkey = to_wide_z(RUN_SUBKEY);
-        let value_name = to_wide_z(PRODUCT_NAME);
+        let value_name = to_wide_z(name);
         let mut hkey: HKEY = ptr::null_mut();
         let rc =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
@@ -68,12 +88,12 @@ impl WindowsStartup {
 
 impl StartupAdapter for WindowsStartup {
     fn is_enabled(&self) -> bool {
-        Self::read_value().is_some()
+        Self::read_value(self.value_name).is_some()
     }
 
     fn set_enabled(&self, enabled: bool) -> io::Result<()> {
         let subkey = to_wide_z(RUN_SUBKEY);
-        let value_name = to_wide_z(PRODUCT_NAME);
+        let value_name = to_wide_z(self.value_name);
         let mut hkey: HKEY = ptr::null_mut();
         let rc = unsafe {
             RegCreateKeyExW(
@@ -95,9 +115,9 @@ impl StartupAdapter for WindowsStartup {
         let result = if enabled {
             let exe = std::env::current_exe()?;
             let command = format!("\"{}\" --tray", exe.to_string_lossy());
-            let already_matches =
-                Self::read_value().is_some_and(|existing| existing.eq_ignore_ascii_case(&command));
-            if already_matches {
+            let already_matches = Self::read_value(self.value_name)
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(&command));
+            let write_res = if already_matches {
                 Ok(())
             } else {
                 let wide = to_wide_z(&command);
@@ -117,7 +137,14 @@ impl StartupAdapter for WindowsStartup {
                 } else {
                     Err(io::Error::from_raw_os_error(set_rc as i32))
                 }
+            };
+            if write_res.is_ok()
+                && let Some(sibling) = self.sibling_value_name
+            {
+                let sibling_wide = to_wide_z(sibling);
+                let _ = unsafe { RegDeleteValueW(hkey, sibling_wide.as_ptr()) };
             }
+            write_res
         } else {
             let del_rc = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
             // Ignore ERROR_FILE_NOT_FOUND (2) when already absent.

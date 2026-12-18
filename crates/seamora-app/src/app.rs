@@ -13,7 +13,7 @@ use iced::{Element, Size, Subscription, Task, Theme, window};
 use seamora_core::app_rules::ExcludedApps;
 use seamora_core::converter::{self, Charset};
 use seamora_core::hotkey::{HotkeySpec, TargetOs};
-use seamora_core::i18n::{app_name, injection_failed_notice, t};
+use seamora_core::i18n::{injection_failed_notice, t};
 use seamora_core::os_hotkeys::HotkeyText;
 use seamora_core::settings::{Options, SettingsStore, format_shortcuts_text, parse_shortcuts_text};
 use seamora_core::viet::InputMethod;
@@ -22,10 +22,15 @@ use seamora_platform::traits::{HookEvent, HotkeyRegisterError, PermissionStatus}
 use seamora_platform::{
     PlatformInputHook, SingleInstanceGuard, activate_app_on_main_thread, check_hotkey_conflicts,
     check_permissions, configure_background_app_on_main_thread, open_accessibility_settings,
-    open_external_url, paths, platform_startup, prompt_accessibility_permission,
+    open_external_url, paths, platform_startup_for, prompt_accessibility_permission,
+};
+use seamora_voice_api::{
+    Edition, NoopVoiceController, VoiceController, VoiceEvent, VoicePermissionStatus, VoiceStatus,
 };
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+
+use crate::AppConfig;
 
 use crate::icons;
 use crate::tray::{TrayController, TrayMenuIds};
@@ -45,6 +50,7 @@ pub enum PlatformBridgeEvent {
     Menu(MenuEvent),
     HotKey(GlobalHotKeyEvent),
     Hook(HookEvent),
+    Voice(VoiceEvent),
     TrayClickTimeout(u64),
     #[cfg(target_os = "macos")]
     RefreshMacContext,
@@ -58,10 +64,12 @@ struct BridgeChannel {
 static BRIDGE: OnceLock<BridgeChannel> = OnceLock::new();
 static START_SILENT: OnceLock<bool> = OnceLock::new();
 static INSTANCE_GUARD: OnceLock<Mutex<Option<SingleInstanceGuard>>> = OnceLock::new();
+static APP_CONFIG: OnceLock<Mutex<Option<AppConfig>>> = OnceLock::new();
 
-pub fn init_globals(silent: bool, guard: SingleInstanceGuard) {
+pub fn init_globals(silent: bool, guard: SingleInstanceGuard, config: AppConfig) {
     let _ = START_SILENT.set(silent);
     let _ = INSTANCE_GUARD.set(Mutex::new(Some(guard)));
+    let _ = APP_CONFIG.set(Mutex::new(Some(config)));
 
     let (tx, rx) = futures_channel::mpsc::unbounded();
     let _ = BRIDGE.set(BridgeChannel {
@@ -279,6 +287,10 @@ impl TrayClickTracker {
 }
 
 pub struct App {
+    edition: Edition,
+    voice: Arc<dyn VoiceController>,
+    voice_status: VoiceStatus,
+    voice_permission: VoicePermissionStatus,
     store: Arc<SettingsStore>,
     cached_opts: Options,
     cached_save_enabled: bool,
@@ -305,15 +317,31 @@ pub struct App {
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
-        let startup = platform_startup();
+        let config = APP_CONFIG
+            .get()
+            .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
+            .unwrap_or_else(|| AppConfig {
+                edition: Edition::Lite,
+                voice: Arc::new(NoopVoiceController),
+            });
+        let edition = config.edition;
+        let voice = config.voice;
+
+        let startup = platform_startup_for(
+            edition.bundle_id(),
+            edition.sibling_bundle_id(),
+            edition.binary_slug(),
+            edition.sibling_binary_slug(),
+        );
         let store = Arc::new(SettingsStore::open(paths::config_dir(), startup));
         let initial_shortcuts = format_shortcuts_text(&store.current().shortcut_map);
         let initial_excluded = store.current().excluded_apps.format_text();
         let permission = check_permissions();
 
         let tx_opt = bridge_tx();
+        let tx_hook = tx_opt.clone();
         let sink: seamora_platform::traits::HookEventSink = Arc::new(move |ev| {
-            if let Some(tx) = &tx_opt {
+            if let Some(tx) = &tx_hook {
                 let _ = tx.unbounded_send(PlatformBridgeEvent::Hook(ev));
             }
         });
@@ -323,8 +351,24 @@ impl App {
             Err(e) => (None, false, Some(e)),
         };
 
+        if voice.is_available() {
+            let tx_voice = tx_opt;
+            let voice_sink: seamora_voice_api::VoiceEventSink = Arc::new(move |ev| {
+                if let Some(tx) = &tx_voice {
+                    let _ = tx.unbounded_send(PlatformBridgeEvent::Voice(ev));
+                }
+            });
+            let _ = voice.start(voice_sink);
+        }
+        let voice_status = voice.status();
+        let voice_permission = voice.permission_status();
+
         let cached_opts = (*store.current()).clone();
         let app = Self {
+            edition,
+            voice,
+            voice_status,
+            voice_permission,
             store,
             cached_opts,
             cached_save_enabled: false,
@@ -354,7 +398,7 @@ impl App {
 
     pub fn title(&self, id: window::Id) -> String {
         let en = self.store.current().english_ui;
-        let name = app_name(en);
+        let name = self.edition.display_name(en);
         match self.windows.get(&id) {
             Some(WindowKind::Main) => name.to_string(),
             Some(WindowKind::Converter) => format!(
@@ -399,7 +443,13 @@ impl App {
             Message::InitPlatformOnMainThread => {
                 configure_background_app_on_main_thread();
                 let opts = self.store.current();
-                match TrayController::create(&opts, self.hook_ok, self.permission) {
+                match TrayController::create(
+                    self.edition,
+                    &opts,
+                    self.hook_ok,
+                    self.permission,
+                    self.voice_status,
+                ) {
                     Ok((tray, ids)) => {
                         self.tray = Some(tray);
                         self.menu_ids = Some(ids);
@@ -640,6 +690,7 @@ impl App {
             Message::CloseConverter => self.close_kind(WindowKind::Converter),
             Message::HideToTray => self.close_kind(WindowKind::Main),
             Message::ExitApp => {
+                self.voice.shutdown();
                 self.tray.take();
                 self.hotkey_manager.take();
                 self.hook.take();
@@ -879,11 +930,14 @@ impl App {
     pub fn view(&self, id: window::Id) -> Element<'_, Message> {
         match self.windows.get(&id) {
             Some(WindowKind::Main) => main_window::view(
+                self.edition,
                 &self.cached_opts,
                 self.cached_save_enabled,
                 self.startup_saved_notice,
                 self.main_tab,
                 self.permission,
+                self.voice_status,
+                self.voice_permission,
                 self.hook_error.as_deref(),
             ),
             Some(WindowKind::Converter) => {
@@ -897,7 +951,9 @@ impl App {
                 self.last_external_app_id.as_deref(),
                 self.cached_opts.english_ui,
             ),
-            Some(WindowKind::About) => about::view(self.about_tab, self.cached_opts.english_ui),
+            Some(WindowKind::About) => {
+                about::view(self.edition, self.about_tab, self.cached_opts.english_ui)
+            }
             Some(WindowKind::Dialog) => match &self.dialog_state {
                 Some(d) => ui_dialog::view(d),
                 None => iced::widget::text("").into(),
@@ -929,6 +985,7 @@ impl App {
                 self.hook_ok,
                 self.permission,
                 self.active_app_excluded.as_deref(),
+                self.voice_status,
             );
         }
     }
@@ -967,6 +1024,34 @@ impl App {
                 }
                 Task::none()
             }
+            PlatformBridgeEvent::Voice(voice_ev) => match voice_ev {
+                VoiceEvent::StatusChanged(status) => {
+                    self.voice_status = status;
+                    self.refresh_tray();
+                    Task::none()
+                }
+                VoiceEvent::PermissionChanged(perm) => {
+                    self.voice_permission = perm;
+                    self.refresh_tray();
+                    Task::none()
+                }
+                VoiceEvent::TextReady(text) => {
+                    if let Some(hook) = &self.hook
+                        && hook.inject_text(&text).is_err()
+                    {
+                        let en = self.store.current().english_ui;
+                        self.hook_error =
+                            Some(injection_failed_notice(TargetOs::current(), en).to_string());
+                    }
+                    Task::none()
+                }
+                VoiceEvent::Error(err) => {
+                    self.voice_status = VoiceStatus::Error;
+                    self.hook_error = Some(err);
+                    self.refresh_tray();
+                    Task::none()
+                }
+            },
             PlatformBridgeEvent::Hook(hook_ev) => match hook_ev {
                 HookEvent::ModeToggled => {
                     self.tray_clicks.on_external_mode_change();
@@ -1039,6 +1124,11 @@ impl App {
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
                     Task::none()
+                } else if ids.voice.as_ref().is_some_and(|id| *id == menu_ev.id) {
+                    if self.edition.is_pro() {
+                        self.main_tab = MainTab::Voice;
+                    }
+                    self.open_or_focus(WindowKind::Main)
                 } else if menu_ev.id == ids.show {
                     self.open_or_focus(WindowKind::Main)
                 } else if menu_ev.id == ids.convert {

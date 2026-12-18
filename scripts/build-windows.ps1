@@ -1,4 +1,6 @@
 param(
+    [ValidateSet("Lite", "Pro", "Both")]
+    [string]$Edition = "Lite",
     [switch]$SkipTests,
     [switch]$Clean
 )
@@ -6,8 +8,30 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Dist = Join-Path $Root "dist"
-$OutExe = Join-Path $Dist "seamora-key.exe"
-$HashFile = Join-Path $Dist "seamora-key.exe@Hash.txt"
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+
+function Build-OneEdition {
+    param(
+        [string]$PkgName,
+        [string]$Profile
+    )
+
+    $OutExe = Join-Path $Dist "$PkgName.exe"
+    $HashFile = Join-Path $Dist "$PkgName.exe@Hash.txt"
+
+    Write-Host "==> Building $PkgName.exe (profile: $Profile)..."
+    cargo build -p $PkgName --profile $Profile
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+    Copy-Item -Force (Join-Path $TargetDir "$Profile\$PkgName.exe") $OutExe
+    Copy-Item -Force (Join-Path $Root "LICENSE") (Join-Path $Dist "LICENSE")
+
+    $hash = (Get-FileHash -Algorithm SHA256 $OutExe).Hash
+    "$hash  $PkgName.exe" | Set-Content -Encoding UTF8 $HashFile
+    Write-Host "==> Built: $OutExe"
+    Write-Host "==> SHA256: $hash"
+}
 
 Push-Location $Root
 try {
@@ -21,18 +45,12 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
-    Write-Host "==> Building seamora-key.exe (release)..."
-    cargo build -p seamora-key --release
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-    Copy-Item -Force (Join-Path $Root "target\release\seamora-key.exe") $OutExe
-    Copy-Item -Force (Join-Path $Root "LICENSE") (Join-Path $Dist "LICENSE")
-
-    $hash = (Get-FileHash -Algorithm SHA256 $OutExe).Hash
-    "$hash  seamora-key.exe" | Set-Content -Encoding UTF8 $HashFile
-    Write-Host "==> Built: $OutExe"
-    Write-Host "==> SHA256: $hash"
+    if ($Edition -eq "Lite" -or $Edition -eq "Both") {
+        Build-OneEdition -PkgName "seamora-key" -Profile "release-lite"
+    }
+    if ($Edition -eq "Pro" -or $Edition -eq "Both") {
+        Build-OneEdition -PkgName "seamora-key-pro" -Profile "release-pro"
+    }
 } finally {
     Pop-Location
 }

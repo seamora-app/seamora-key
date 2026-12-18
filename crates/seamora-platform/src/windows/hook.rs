@@ -47,7 +47,7 @@ use crate::hook::processor::{
     HookAction, HookProcessor, KeyInput, LogicalKey, PunctKey, TrailingAction,
 };
 use crate::logger::log_hook;
-use crate::traits::{DeliveryMode, HookEvent, HookEventSink, INJECTION_MARKER};
+use crate::traits::{DeliveryMode, HookEvent, HookEventSink, INJECTION_MARKER, TextInjectError};
 use crate::windows::input::{build_edit_inputs, make_key_input};
 
 const WATCHDOG_TIMER_ID: usize = 1;
@@ -117,10 +117,17 @@ pub fn is_shell_chrome_class(cls: &str) -> bool {
     )
 }
 
+fn is_own_family_exe(exe: &str, own_exe: Option<&str>) -> bool {
+    exe.eq_ignore_ascii_case("seamora-key.exe")
+        || exe.eq_ignore_ascii_case("seamora-key-pro.exe")
+        || own_exe.is_some_and(|own| exe.eq_ignore_ascii_case(own))
+}
+
 struct WinHookState {
     settings: Arc<SettingsStore>,
     sink: HookEventSink,
     processor: HookProcessor,
+    reset_requested: Arc<AtomicBool>,
     last_external_app_id: Arc<RwLock<Option<String>>>,
     keyboard_hook: HHOOK,
     mouse_hook: HHOOK,
@@ -155,6 +162,11 @@ thread_local! {
 pub struct WindowsInputHook {
     thread_id: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    reset_requested: Arc<AtomicBool>,
+    settings: Arc<SettingsStore>,
+    own_pid: u32,
+    own_exe_name: Option<String>,
+    own_integrity: i32,
     last_external_app_id: Arc<RwLock<Option<String>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -163,15 +175,25 @@ impl WindowsInputHook {
     pub fn start(settings: Arc<SettingsStore>, sink: HookEventSink) -> Result<Self, String> {
         let thread_id = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let reset_requested = Arc::new(AtomicBool::new(false));
         let last_external_app_id = Arc::new(RwLock::new(None));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
+        let own_pid = std::process::id();
+        let own_exe_name = process_exe_name_pid(own_pid);
+        let own_integrity = process_integrity_handle(unsafe { GetCurrentProcess() });
+        if own_integrity < 0 {
+            return Err("Cannot determine process integrity.".to_string());
+        }
+
         let tid_bg = Arc::clone(&thread_id);
+        let reset_bg = Arc::clone(&reset_requested);
+        let settings_bg = Arc::clone(&settings);
         let app_id_bg = Arc::clone(&last_external_app_id);
         let worker = thread::Builder::new()
             .name("seamora-key input hook".to_string())
             .spawn(move || {
-                run_win_hook_thread(tid_bg, settings, sink, app_id_bg, ready_tx);
+                run_win_hook_thread(tid_bg, reset_bg, settings_bg, sink, app_id_bg, ready_tx);
             })
             .map_err(|e| format!("Failed to spawn hook thread: {e}"))?;
 
@@ -179,6 +201,11 @@ impl WindowsInputHook {
             Ok(Ok(())) => Ok(Self {
                 thread_id,
                 stop,
+                reset_requested,
+                settings,
+                own_pid,
+                own_exe_name,
+                own_integrity,
                 last_external_app_id,
                 worker: Some(worker),
             }),
@@ -192,6 +219,68 @@ impl WindowsInputHook {
 
     pub fn last_external_app_id(&self) -> Option<String> {
         self.last_external_app_id.read().unwrap().clone()
+    }
+
+    /// Inject finalized Unicode text into the active window while enforcing UIPI integrity,
+    /// `ES_PASSWORD`, own-app, shell-chrome, and Excluded Apps guards and resetting the word buffer.
+    pub fn inject_text(&self, text: &str) -> Result<(), TextInjectError> {
+        if text.is_empty() {
+            return Err(TextInjectError::Empty);
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return Err(TextInjectError::NotRunning);
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+        let fg_cls = window_class_name(fg);
+        if is_shell_chrome_class(&fg_cls) {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+        let mut pid = 0u32;
+        let thread = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+        if thread == 0 || pid == 0 {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+        let f = focus_hwnd(thread, fg);
+        let mut fp = 0u32;
+        unsafe { GetWindowThreadProcessId(f, &mut fp) };
+        if fp == 0 {
+            fp = pid;
+        }
+        if fp == self.own_pid {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+        let app_id = resolve_target_app_id(fg, fp);
+        if app_id
+            .as_deref()
+            .is_some_and(|id| is_own_family_exe(id, self.own_exe_name.as_deref()))
+        {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+        if app_id
+            .as_deref()
+            .is_some_and(|id| self.settings.is_app_excluded(id))
+        {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+        let il = process_integrity_pid(fp);
+        if il < 0 || il > self.own_integrity || is_classic_password(f) {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+
+        self.reset_requested.store(true, Ordering::Release);
+        let seq = build_edit_inputs(
+            &Edit::new(0, text),
+            TrailingAction::None,
+            DeliveryMode::Direct,
+            0,
+        );
+        if !seq.is_empty() && send_inputs(&seq) != seq.len() as u32 {
+            return Err(TextInjectError::OsFailed);
+        }
+        Ok(())
     }
 }
 
@@ -212,6 +301,7 @@ impl Drop for WindowsInputHook {
 
 fn run_win_hook_thread(
     tid_slot: Arc<AtomicU32>,
+    reset_requested: Arc<AtomicBool>,
     settings: Arc<SettingsStore>,
     sink: HookEventSink,
     last_external_app_id: Arc<RwLock<Option<String>>>,
@@ -239,6 +329,7 @@ fn run_win_hook_thread(
             settings,
             sink,
             processor: HookProcessor::new(),
+            reset_requested,
             last_external_app_id,
             keyboard_hook: ptr::null_mut(),
             mouse_hook: ptr::null_mut(),
@@ -639,6 +730,10 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
         return false;
     }
 
+    if st.reset_requested.swap(false, Ordering::AcqRel) {
+        st.processor.reset_word();
+    }
+
     let vk = kb.vkCode;
     drop_stale_keys(st, vk as u16);
 
@@ -771,11 +866,8 @@ fn validate_target(st: &mut WinHookState) -> bool {
             st.target_app_id = if fp == st.own_pid {
                 None
             } else {
-                resolve_target_app_id(fg, fp).filter(|id| {
-                    st.own_exe_name
-                        .as_deref()
-                        .is_none_or(|own| !id.eq_ignore_ascii_case(own))
-                })
+                resolve_target_app_id(fg, fp)
+                    .filter(|id| !is_own_family_exe(id, st.own_exe_name.as_deref()))
             };
         }
         let app_changed = st.target_app_id != prev_app_id;

@@ -1,0 +1,10 @@
+[package]
+name = "seamora-voice-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency edition and voice-typing contract traits for Seamora Key Lite & Pro"
+
+[dependencies]

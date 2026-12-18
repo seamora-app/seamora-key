@@ -8,6 +8,12 @@ use seamora_core::settings::SettingsStore;
 
 use crate::traits::DeliveryMode;
 
+const BUNDLE_ID_PRO: &str = "vn.key.seamora.pro";
+
+fn is_own_family_bundle(bundle_id: Option<&str>) -> bool {
+    matches!(bundle_id, Some(id) if id == BUNDLE_ID || id == BUNDLE_ID_PRO)
+}
+
 /// Lowercased bundle ID prefixes of inline-autocomplete / async-buffer hosts where
 /// `GuardChar` (`U+202F`) + `Delete x (N + 1)` prevents autocomplete suffixes from
 /// swallowing Backspace.
@@ -139,7 +145,7 @@ impl MacOsContextCache {
             let pid = app.processIdentifier();
             self.frontmost_pid.store(pid, Ordering::Release);
             let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
-            let own = pid == self.own_pid || bundle_id.as_deref() == Some(BUNDLE_ID);
+            let own = pid == self.own_pid || is_own_family_bundle(bundle_id.as_deref());
             self.is_own_app.store(own, Ordering::Release);
             let mode = match delivery_mode_for_bundle(bundle_id.as_deref()) {
                 DeliveryMode::GuardChar => 1u8,
@@ -215,13 +221,22 @@ impl MacOsContextCache {
 
     /// Safe to call from the `CGEventTap` background thread.
     pub fn is_target_allowed(&self) -> bool {
+        if !self.is_text_injection_allowed() {
+            return false;
+        }
+        if !self.latin_input_source.load(Ordering::Acquire) {
+            return false;
+        }
+        true
+    }
+
+    /// Checks OS security & app guards for non-keyboard text injection (e.g. Pro voice typing):
+    /// blocks own app, excluded apps, and macOS Secure Event Input (password fields / Keychain).
+    pub fn is_text_injection_allowed(&self) -> bool {
         if self.is_own_app.load(Ordering::Acquire) {
             return false;
         }
         if self.is_excluded_app.load(Ordering::Acquire) {
-            return false;
-        }
-        if !self.latin_input_source.load(Ordering::Acquire) {
             return false;
         }
         if is_secure_event_input_enabled() {

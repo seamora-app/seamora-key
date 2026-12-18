@@ -7,13 +7,13 @@ use iced::{Alignment, Color, Element, Length, Padding};
 use seamora_core::converter::Charset;
 use seamora_core::hotkey::TargetOs;
 use seamora_core::i18n::{
-    APP_VERSION, accessibility_banner, alt_modifier_label, app_name, hide_to_tray_label,
-    hotkey_hint_label, open_system_settings_label, recheck_permission_label, start_to_tray_label,
-    startup_label, t,
+    APP_VERSION, accessibility_banner, alt_modifier_label, hide_to_tray_label, hotkey_hint_label,
+    open_system_settings_label, recheck_permission_label, start_to_tray_label, startup_label, t,
 };
 use seamora_core::settings::Options;
 use seamora_core::viet::InputMethod;
 use seamora_platform::traits::PermissionStatus;
+use seamora_voice_api::{Edition, VoicePermissionStatus, VoiceStatus};
 
 use crate::app::Message;
 use crate::ui::theme::{
@@ -26,6 +26,8 @@ pub enum MainTab {
     #[default]
     General,
     Advanced,
+    /// Shown only in the Pro edition (`Edition::Pro`).
+    Voice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,19 +73,23 @@ fn count_active_advanced(opts: &Options) -> usize {
     .count()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
+    edition: Edition,
     opts: &'a Options,
     save_enabled: bool,
     startup_saved_notice: bool,
     active_tab: MainTab,
     permission: PermissionStatus,
+    voice_status: VoiceStatus,
+    voice_permission: VoicePermissionStatus,
     error_text: Option<&'a str>,
 ) -> Element<'a, Message> {
     let en = opts.english_ui;
     let os = TargetOs::current();
 
     // -------------------------------------------------------------------------
-    // Header Bar: Brand + Version | Segmented Tabs (Cơ bản / Nâng cao) | Tools + VI/EN + About
+    // Header Bar: Brand + Version | Segmented Tabs (Cơ bản / Nâng cao [/ Giọng nói]) | Tools + VI/EN + About
     // -------------------------------------------------------------------------
     let version_pill = container(text(format!("v{APP_VERSION}")).size(11).color(TEXT_MUTED))
         .padding([2, 8])
@@ -91,7 +97,7 @@ pub fn view<'a>(
 
     let identity = row![
         theme::app_mark(28.0),
-        text(app_name(en))
+        text(edition.display_name(en))
             .size(16.5)
             .font(FONT_BOLD)
             .color(TEXT_PRIMARY),
@@ -101,6 +107,8 @@ pub fn view<'a>(
     .align_y(Alignment::Center);
 
     let is_general = active_tab == MainTab::General;
+    let is_advanced = active_tab == MainTab::Advanced;
+    let is_voice = active_tab == MainTab::Voice;
     let adv_active_count = count_active_advanced(opts);
     let adv_tab_label = if adv_active_count > 0 {
         format!("{} ({adv_active_count})", t(en, "Nâng cao", "Advanced"))
@@ -117,18 +125,29 @@ pub fn view<'a>(
     .style(theme::btn_segment(is_general))
     .on_press(Message::SetMainTab(MainTab::General));
 
-    let tab_advanced_btn = button(text(adv_tab_label).size(12).font(if !is_general {
+    let tab_advanced_btn = button(text(adv_tab_label).size(12).font(if is_advanced {
         FONT_BOLD
     } else {
         FONT_REGULAR
     }))
     .padding([4, 14])
-    .style(theme::btn_segment(!is_general))
+    .style(theme::btn_segment(is_advanced))
     .on_press(Message::SetMainTab(MainTab::Advanced));
 
-    let nav_tabs = container(row![tab_general_btn, tab_advanced_btn].spacing(2))
-        .padding(2)
-        .style(theme::pill_track_style);
+    let mut nav_row = row![tab_general_btn, tab_advanced_btn].spacing(2);
+    if edition.is_pro() {
+        let tab_voice_btn = button(
+            text(t(en, "Giọng nói", "Voice"))
+                .size(12)
+                .font(if is_voice { FONT_BOLD } else { FONT_REGULAR }),
+        )
+        .padding([4, 14])
+        .style(theme::btn_segment(is_voice))
+        .on_press(Message::SetMainTab(MainTab::Voice));
+        nav_row = nav_row.push(tab_voice_btn);
+    }
+
+    let nav_tabs = container(nav_row).padding(2).style(theme::pill_track_style);
 
     let convert_btn = button(text(t(en, "Chuyển mã →", "Convert →")).size(12))
         .padding([5, 11])
@@ -231,6 +250,8 @@ pub fn view<'a>(
     let tab_content: Element<'a, Message> = match active_tab {
         MainTab::General => general_tab(opts, os, en),
         MainTab::Advanced => advanced_tab(opts, en),
+        MainTab::Voice if edition.is_pro() => voice_tab(voice_status, voice_permission, en),
+        MainTab::Voice => general_tab(opts, os, en),
     };
     body_col = body_col.push(tab_content);
 
@@ -1014,6 +1035,111 @@ fn advanced_tab<'a>(opts: &'a Options, en: bool) -> Element<'a, Message> {
         .spacing(10)
         .width(Length::Fill)
         .into()
+}
+
+// =============================================================================
+// Tab 3: Voice (Pro edition extension slot)
+// =============================================================================
+
+fn voice_tab<'a>(
+    status: VoiceStatus,
+    permission: VoicePermissionStatus,
+    en: bool,
+) -> Element<'a, Message> {
+    let status_text = match status {
+        VoiceStatus::Unavailable => t(en, "Chưa kích hoạt", "Unavailable"),
+        VoiceStatus::Idle => t(
+            en,
+            "Sẵn sàng (khung kiến trúc Pro)",
+            "Ready (Pro extension slot)",
+        ),
+        VoiceStatus::Listening => t(en, "Đang lắng nghe…", "Listening…"),
+        VoiceStatus::Processing => t(en, "Đang xử lý…", "Processing…"),
+        VoiceStatus::Error => t(en, "Lỗi tạm thời", "Temporary error"),
+    };
+    let perm_text = match permission {
+        VoicePermissionStatus::NotRequired => t(en, "Chưa yêu cầu", "Not required yet"),
+        VoicePermissionStatus::Granted => t(en, "Đã cấp quyền Micro", "Microphone granted"),
+        VoicePermissionStatus::NeedsMicrophone => {
+            t(en, "Cần cấp quyền Micro", "Microphone permission required")
+        }
+        VoicePermissionStatus::Denied => t(en, "Đã từ chối quyền Micro", "Microphone denied"),
+    };
+
+    let header = container(
+        text(t(
+            en,
+            "NHẬP LIỆU BẰNG GIỌNG NÓI (PRO)",
+            "VOICE TYPING (PRO)",
+        ))
+        .size(10.5)
+        .font(FONT_BOLD)
+        .color(TEXT_MUTED),
+    )
+    .padding([7, 13]);
+
+    let status_row = container(
+        row![
+            text(t(en, "Trạng thái mô-đun", "Module status"))
+                .size(12.5)
+                .color(TEXT_PRIMARY),
+            space::horizontal(),
+            text(status_text).size(12).color(TEXT_MUTED),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([9, 13]);
+
+    let perm_row = container(
+        row![
+            text(t(en, "Quyền Micro", "Microphone permission"))
+                .size(12.5)
+                .color(TEXT_PRIMARY),
+            space::horizontal(),
+            text(perm_text).size(12).color(TEXT_MUTED),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([9, 13]);
+
+    let cfg_row = container(
+        row![
+            text(t(en, "Tệp cấu hình riêng", "Dedicated config file"))
+                .size(12.5)
+                .color(TEXT_PRIMARY),
+            space::horizontal(),
+            text("voice.ini").size(12).color(TEXT_MUTED),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([9, 13]);
+
+    let note_row = container(
+        text(t(
+            en,
+            "Phiên bản Pro đã tách biệt hoàn toàn không gian cấu hình (voice.ini), quyền hệ điều hành và cổng chèn văn bản an toàn để sẵn sàng tích hợp bộ máy nhập liệu bằng giọng nói mà không ảnh hưởng tới bản Lite.",
+            "The Pro edition isolates its configuration (voice.ini), OS permissions, and secure text-injection port so the voice typing engine can plug in cleanly without impacting Lite.",
+        ))
+        .size(12)
+        .color(TEXT_MUTED),
+    )
+    .padding([10, 13]);
+
+    let voice_card = container(column![
+        header,
+        rule::horizontal(1).style(theme::flat_divider),
+        status_row,
+        rule::horizontal(1).style(theme::flat_divider),
+        perm_row,
+        rule::horizontal(1).style(theme::flat_divider),
+        cfg_row,
+        rule::horizontal(1).style(theme::flat_divider),
+        note_row,
+    ])
+    .width(Length::Fill)
+    .style(theme::card_style);
+
+    column![voice_card].spacing(10).width(Length::Fill).into()
 }
 
 fn setting_toggle_row<'a>(

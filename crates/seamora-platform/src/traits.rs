@@ -42,3 +42,24 @@ pub enum HotkeyRegisterError {
     AlreadyRegistered,
     OsError(i32),
 }
+
+/// Failure reason returned by `TextInjector::inject_text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInjectError {
+    /// Input text was empty; nothing injected.
+    Empty,
+    /// Focused application/field is blocked by OS security guards (password field, Secure Input,
+    /// UIPI elevation, missing Accessibility permission, own app, or Excluded Apps).
+    TargetNotAllowed,
+    /// Platform input hook is not running.
+    NotRunning,
+    /// OS event posting failed or dropped events.
+    OsFailed,
+}
+
+/// Thread-safe port for injecting finalized Unicode text (e.g. from Pro voice typing) into the
+/// active application while reusing `INJECTION_MARKER`, OS security guards, and resetting any
+/// active keyboard typing buffer.
+pub trait TextInjector: Send + Sync {
+    fn inject_text(&self, text: &str) -> Result<(), TextInjectError>;
+}

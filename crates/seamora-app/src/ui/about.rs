@@ -2,8 +2,9 @@ use iced::widget::{button, column, container, row, rule, scrollable, space, text
 use iced::{Alignment, Element, Length};
 use seamora_core::i18n::{
     APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_VERSION, APP_WEBSITE,
-    about_description, app_name, t,
+    about_description, t,
 };
+use seamora_voice_api::Edition;
 
 use crate::app::Message;
 use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR, TEXT_MUTED, TEXT_PRIMARY};
@@ -18,13 +19,17 @@ pub enum AboutTab {
 
 const MAILTO_EMAIL: &str = "mailto:connect@seamora.app";
 
-pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
-    let version_pill = container(text(format!("v{APP_VERSION}")).size(11).color(TEXT_MUTED))
-        .padding([2, 8])
-        .style(theme::version_pill_style);
+pub fn view(edition: Edition, tab: AboutTab, english: bool) -> Element<'static, Message> {
+    let version_pill = container(
+        text(format!("v{APP_VERSION} · {}", edition.badge_label()))
+            .size(11)
+            .color(TEXT_MUTED),
+    )
+    .padding([2, 8])
+    .style(theme::version_pill_style);
 
     let title_row = row![
-        text(app_name(english))
+        text(edition.display_name(english))
             .size(18)
             .font(FONT_BOLD)
             .color(TEXT_PRIMARY),

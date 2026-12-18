@@ -11,7 +11,7 @@ defaults:
 
 jobs:
   check:
-    name: Format & Clippy
+    name: Format, Clippy & Lite Dependency Firewall
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +20,10 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify Lite dependency firewall
+        run: |
+          TREE="$(cargo tree -p seamora-key)"
+          echo "$TREE" | grep -E "seamora-voice v|wgpu|naga" && { echo "ERROR: Forbidden crate found in Lite dependency graph!"; exit 1; } || true
 
   test-core:
     name: Core Typing & Corpus Tests (~886k assertions)
@@ -27,10 +31,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p seamora-core --release
+      - run: cargo test -p seamora-core -p seamora-voice-api -p seamora-voice --release
 
   build-macos:
-    name: macOS Universal (.app)
+    name: macOS Universal Lite & Pro (.app)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,26 +42,37 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - run: cargo test --workspace --release
-      - run: ./scripts/build-macos-app.sh --universal
+      - run: ./scripts/build-macos-app.sh --universal --edition both
       - run: |
           cd dist
           zip -ry seamora-key-macos-universal.app.zip seamora-key.app
+          zip -ry seamora-key-pro-macos-universal.app.zip seamora-key-pro.app
       - uses: actions/upload-artifact@v4
         with:
-          name: seamora-key-macos-universal
+          name: seamora-key-macos-universal-lite
           path: seamora-key/dist/seamora-key-macos-universal.app.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seamora-key-macos-universal-pro
+          path: seamora-key/dist/seamora-key-pro-macos-universal.app.zip
 
   build-windows:
-    name: Windows x86_64 (.exe)
+    name: Windows x86_64 Lite & Pro (.exe)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - shell: pwsh
-        run: .\scripts\build-windows.ps1
+        run: .\scripts\build-windows.ps1 -Edition Both
       - uses: actions/upload-artifact@v4
         with:
-          name: seamora-key-windows-x64
+          name: seamora-key-windows-x64-lite
           path: |
             seamora-key/dist/seamora-key.exe
             seamora-key/dist/seamora-key.exe@Hash.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seamora-key-windows-x64-pro
+          path: |
+            seamora-key/dist/seamora-key-pro.exe
+            seamora-key/dist/seamora-key-pro.exe@Hash.txt

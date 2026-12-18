@@ -69,3 +69,14 @@ pub fn hook_log_path() -> PathBuf {
 pub fn lock_file_path() -> PathBuf {
     config_dir().join(format!("{PRODUCT_NAME}.lock"))
 }
+
+/// Separate INI configuration file owned exclusively by the Pro voice module so Lite
+/// never reads, parses, or overwrites Pro voice settings when saving `settings.ini`.
+pub fn voice_config_path() -> PathBuf {
+    config_dir().join("voice.ini")
+}
+
+/// Dedicated subdirectory under the shared config directory for Pro voice runtime data/cache.
+pub fn voice_data_dir() -> PathBuf {
+    config_dir().join("voice")
+}

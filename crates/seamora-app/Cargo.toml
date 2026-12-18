@@ -1,0 +1,21 @@
+[package]
+name = "seamora-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared desktop GUI and tray daemon library for Seamora Key Lite and Pro"
+
+[dependencies]
+seamora-core.workspace = true
+seamora-platform.workspace = true
+seamora-voice-api.workspace = true
+iced.workspace = true
+tray-icon.workspace = true
+global-hotkey.workspace = true
+arboard.workspace = true
+rfd.workspace = true
+png.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true

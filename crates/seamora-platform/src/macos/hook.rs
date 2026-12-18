@@ -23,6 +23,7 @@ use crate::macos::keymap::{
 use crate::macos::permissions;
 use crate::traits::{
     DeliveryMode, GUARD_CHAR, HookEvent, HookEventSink, INJECTION_MARKER, PermissionStatus,
+    TextInjectError,
 };
 
 /// Short pacing delay (microseconds) after delete burst in GuardChar mode so Chromium/Firefox/Safari
@@ -37,6 +38,7 @@ struct TapContext {
     app_ctx: Arc<MacOsContextCache>,
     sink: HookEventSink,
     processor: HookProcessor,
+    reset_requested: Arc<AtomicBool>,
     last_frontmost_pid: i32,
     tap_port: Option<CFRetained<CFMachPort>>,
     event_source: Option<CFRetained<CGEventSource>>,
@@ -48,6 +50,7 @@ struct TapContext {
 /// macOS global keyboard & mouse hook using `CGEventTap` on a dedicated `CFRunLoop` thread.
 pub struct MacOsInputHook {
     stop: Arc<AtomicBool>,
+    reset_requested: Arc<AtomicBool>,
     run_loop: Arc<Mutex<Option<SendableRunLoop>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -59,22 +62,56 @@ impl MacOsInputHook {
         sink: HookEventSink,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let reset_requested = Arc::new(AtomicBool::new(false));
         let run_loop: Arc<Mutex<Option<SendableRunLoop>>> = Arc::new(Mutex::new(None));
 
         let stop_bg = Arc::clone(&stop);
+        let reset_bg = Arc::clone(&reset_requested);
         let run_loop_bg = Arc::clone(&run_loop);
         let worker = thread::Builder::new()
             .name("seamora-key macOS event tap".to_string())
             .spawn(move || {
-                run_tap_thread(stop_bg, run_loop_bg, settings, app_ctx, sink);
+                run_tap_thread(stop_bg, reset_bg, run_loop_bg, settings, app_ctx, sink);
             })
             .ok();
 
         Self {
             stop,
+            reset_requested,
             run_loop,
             worker,
         }
+    }
+
+    /// Inject finalized Unicode text into the active app while enforcing Accessibility,
+    /// `IsSecureEventInputEnabled`, own-app, and Excluded Apps guards and resetting the word buffer.
+    pub fn inject_text(
+        &self,
+        app_ctx: &MacOsContextCache,
+        text: &str,
+    ) -> Result<(), TextInjectError> {
+        if text.is_empty() {
+            return Err(TextInjectError::Empty);
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return Err(TextInjectError::NotRunning);
+        }
+        if !permissions::is_accessibility_trusted() || !app_ctx.is_text_injection_allowed() {
+            return Err(TextInjectError::TargetNotAllowed);
+        }
+        self.reset_requested.store(true, Ordering::Release);
+        let source = CGEventSource::new(CGEventSourceStateID::Private);
+        let carrier = keymap::TEXT_CARRIER_POOL[0];
+        let mut utf16_buf = [0u16; 2];
+        for ch in text.chars() {
+            let units = ch.encode_utf16(&mut utf16_buf);
+            if !post_standalone_unicode(source.as_deref(), carrier, units, true)
+                || !post_standalone_unicode(source.as_deref(), carrier, units, false)
+            {
+                return Err(TextInjectError::OsFailed);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +129,7 @@ impl Drop for MacOsInputHook {
 
 fn run_tap_thread(
     stop: Arc<AtomicBool>,
+    reset_requested: Arc<AtomicBool>,
     run_loop_slot: Arc<Mutex<Option<SendableRunLoop>>>,
     settings: Arc<SettingsStore>,
     app_ctx: Arc<MacOsContextCache>,
@@ -133,6 +171,7 @@ fn run_tap_thread(
         app_ctx,
         sink: Arc::clone(&sink),
         processor: HookProcessor::new(),
+        reset_requested,
         last_frontmost_pid: 0,
         tap_port: None,
         event_source,
@@ -246,7 +285,10 @@ unsafe extern "C-unwind" fn tap_callback(
             return event_ptr.as_ptr();
         }
 
-        // Reset active word if frontmost application changed.
+        // Reset active word if frontmost application changed or external text injection ran.
+        if ctx.reset_requested.swap(false, Ordering::AcqRel) {
+            ctx.processor.reset_word();
+        }
         let pid = ctx.app_ctx.frontmost_pid();
         if pid != ctx.last_frontmost_pid {
             ctx.last_frontmost_pid = pid;
@@ -333,6 +375,32 @@ unsafe extern "C-unwind" fn tap_callback(
             event_ptr.as_ptr()
         }
     }
+}
+
+fn post_standalone_unicode(
+    source: Option<&CGEventSource>,
+    keycode: u16,
+    unicode_units: &[u16],
+    key_down: bool,
+) -> bool {
+    let Some(ev) = CGEvent::new_keyboard_event(source, keycode, key_down) else {
+        return false;
+    };
+    CGEvent::set_flags(Some(&ev), CGEventFlags::empty());
+    CGEvent::set_integer_value_field(
+        Some(&ev),
+        CGEventField::EventSourceUserData,
+        INJECTION_MARKER as i64,
+    );
+    unsafe {
+        CGEvent::keyboard_set_unicode_string(
+            Some(&ev),
+            unicode_units.len() as _,
+            unicode_units.as_ptr(),
+        );
+    }
+    CGEvent::post(CGEventTapLocation::AnnotatedSessionEventTap, Some(&ev));
+    true
 }
 
 fn post_key_event(
