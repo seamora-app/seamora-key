@@ -1,4 +1,6 @@
 use std::io;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr;
 
 use seamora_core::i18n::PRODUCT_NAME;
@@ -10,9 +12,65 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn task_name_for(slug: &str) -> String {
+    if slug.eq_ignore_ascii_case("seamora-key-pro") {
+        "SeamoraKeyProAutostart".to_string()
+    } else {
+        "SeamoraKeyAutostart".to_string()
+    }
+}
+
+fn query_scheduled_task_exists(task_name: &str) -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", task_name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn delete_scheduled_task(task_name: &str) {
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", task_name, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+fn create_elevated_scheduled_task(task_name: &str, exe_command: &str) -> io::Result<()> {
+    let output = Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/TN",
+            task_name,
+            "/TR",
+            exe_command,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+            "/F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            if stderr.is_empty() {
+                "Failed to register elevated Task Scheduler startup (Administrator privileges required)."
+                    .to_string()
+            } else {
+                stderr
+            },
+        ))
+    }
 }
 
 /// Manages Current-User Windows Startup via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
@@ -89,6 +147,7 @@ impl WindowsStartup {
 impl StartupAdapter for WindowsStartup {
     fn is_enabled(&self) -> bool {
         Self::read_value(self.value_name).is_some()
+            || query_scheduled_task_exists(&task_name_for(self.value_name))
     }
 
     fn set_enabled(&self, enabled: bool) -> io::Result<()> {
@@ -157,5 +216,23 @@ impl StartupAdapter for WindowsStartup {
 
         unsafe { RegCloseKey(hkey) };
         result
+    }
+
+    fn set_enabled_with_elevation(&self, enabled: bool, run_as_admin: bool) -> io::Result<()> {
+        let own_task = task_name_for(self.value_name);
+        if enabled && run_as_admin {
+            let exe = std::env::current_exe()?;
+            let command = format!("\"{}\" --tray", exe.to_string_lossy());
+            create_elevated_scheduled_task(&own_task, &command)?;
+            if let Some(sibling) = self.sibling_value_name {
+                delete_scheduled_task(&task_name_for(sibling));
+            }
+            // Remove HKCU Run entry so Windows does not launch a second non-elevated instance.
+            let _ = self.set_enabled(false);
+            Ok(())
+        } else {
+            delete_scheduled_task(&own_task);
+            self.set_enabled(enabled)
+        }
     }
 }

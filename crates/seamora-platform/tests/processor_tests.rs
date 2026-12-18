@@ -1128,3 +1128,435 @@ fn esc_restore_processor_edge_cases() {
     );
     assert_eq!(p.engine().word(), "");
 }
+
+fn simulate_stream(opts: &Options, opts_gen: u64, seq: &[char]) -> String {
+    let mut p = HookProcessor::new();
+    let mut screen = String::new();
+    for &ch in seq {
+        let (lk, raw, shift) = match ch {
+            ' ' => (LogicalKey::Space, 0x31, false),
+            '\x08' => (LogicalKey::Backspace, 0x33, false),
+            '\x1B' => (LogicalKey::Escape, 0x35, false),
+            c if c.is_ascii_alphabetic() => (
+                LogicalKey::Letter(c.to_ascii_uppercase() as u8),
+                c.to_ascii_uppercase() as u32,
+                c.is_ascii_uppercase(),
+            ),
+            _ => panic!("unsupported test char {ch:?}"),
+        };
+        let action = p.handle_key(
+            key(lk, raw, true, shift, false, false, false, false),
+            opts,
+            opts_gen,
+            true,
+        );
+        match action {
+            HookAction::PassThrough => match lk {
+                LogicalKey::Backspace => {
+                    screen.pop();
+                }
+                LogicalKey::Escape => {}
+                LogicalKey::Space => screen.push(' '),
+                LogicalKey::Letter(_) => screen.push(ch),
+                _ => {}
+            },
+            HookAction::Swallow | HookAction::ToggleMode | HookAction::ToggleCapsLock => {}
+            HookAction::Inject { edit, trailing } => {
+                for _ in 0..edit.delete {
+                    screen.pop();
+                }
+                screen.push_str(&edit.insert);
+                if let TrailingAction::Char(t) = trailing {
+                    screen.push(t);
+                }
+            }
+        }
+    }
+    screen
+}
+
+#[test]
+fn p0_live_encoding_tcvn3_vni_nfd_viqr_with_backspace_esc_and_shortcuts() {
+    use seamora_core::converter::{self, Charset};
+
+    // 1. TCVN3 live typing: "tiếng việt" -> "tiÕng viÖt"
+    let mut tcvn = Options::defaults();
+    tcvn.encoding = Charset::Tcvn3;
+    let out_tcvn = simulate_stream(&tcvn, 1, &"tieengs vieetj".chars().collect::<Vec<_>>());
+    assert_eq!(
+        out_tcvn,
+        converter::encode("tiếng việt", Charset::Tcvn3).unwrap()
+    );
+
+    // 2. VNI Windows live typing (multi-char vowels): "tiếng việt" -> "tieáng vieät"
+    let mut vni = Options::defaults();
+    vni.encoding = Charset::VniWindows;
+    let out_vni = simulate_stream(&vni, 2, &"tieengs vieetj".chars().collect::<Vec<_>>());
+    assert_eq!(
+        out_vni,
+        converter::encode("tiếng việt", Charset::VniWindows).unwrap()
+    );
+
+    // 3. VNI Windows Backspace on 2-char encoded letter `aø` ("là" -> "laø") deletes BOTH chars cleanly
+    let out_vni_bs = simulate_stream(&vni, 3, &['l', 'a', 'f', '\x08']);
+    assert_eq!(out_vni_bs, "l");
+
+    // 4. VNI Windows Esc restore on "là" ("laø") restores raw "laf" cleanly
+    let out_vni_esc = simulate_stream(&vni, 4, &['l', 'a', 'f', '\x1B']);
+    assert_eq!(out_vni_esc, "laf");
+
+    // 5. Unicode NFD live typing + Backspace on 3-codepoint vowel `e\u{0302}\u{0301}` ("tiế" -> "ti")
+    let mut nfd = Options::defaults();
+    nfd.encoding = Charset::UnicodeNfd;
+    let out_nfd = simulate_stream(&nfd, 5, &"tieengs".chars().collect::<Vec<_>>());
+    assert_eq!(
+        out_nfd,
+        converter::encode("tiếng", Charset::UnicodeNfd).unwrap()
+    );
+    let out_nfd_bs = simulate_stream(&nfd, 6, &['t', 'i', 'e', 'e', 's', '\x08']);
+    assert_eq!(out_nfd_bs, "ti");
+
+    // 6. Shortcuts under TCVN3: "vn " expands directly into TCVN3 "ViÖt Nam "
+    let mut sc_tcvn = Options::defaults();
+    sc_tcvn.encoding = Charset::Tcvn3;
+    sc_tcvn.shortcuts_enabled = true;
+    let out_sc = simulate_stream(&sc_tcvn, 7, &['v', 'n', ' ']);
+    assert_eq!(
+        out_sc,
+        format!(
+            "{} ",
+            converter::encode("Việt Nam", Charset::Tcvn3).unwrap()
+        )
+    );
+}
+
+#[test]
+fn p1_caps_lock_tap_vs_hold_and_shift_passthrough() {
+    let mut p = HookProcessor::new();
+    let mut opts = Options::defaults();
+    opts.caps_lock_toggle = true;
+
+    // 1. Quick tap (120ms < 280ms) -> ToggleMode
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::CapsLock,
+                0x14,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            1_000,
+            None,
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::CapsLock,
+                0x14,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            1_120,
+            None,
+        ),
+        HookAction::ToggleMode
+    );
+
+    // 2. Long hold (350ms >= 280ms) -> ToggleCapsLock (real OS Caps Lock)
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::CapsLock,
+                0x14,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            2_000,
+            None,
+        ),
+        HookAction::Swallow
+    );
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::CapsLock,
+                0x14,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            2_350,
+            None,
+        ),
+        HookAction::ToggleCapsLock
+    );
+
+    // 3. Shift + CapsLock always passes through untouched
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::CapsLock,
+                0x14,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            3_000,
+            None,
+        ),
+        HookAction::PassThrough
+    );
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::CapsLock,
+                0x14,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            3_050,
+            None,
+        ),
+        HookAction::PassThrough
+    );
+
+    // 4. Disabled option passes CapsLock straight through
+    opts.caps_lock_toggle = false;
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::CapsLock,
+                0x14,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            2,
+            true,
+            4_000,
+            None,
+        ),
+        HookAction::PassThrough
+    );
+}
+
+#[test]
+fn p1_shortcuts_in_english_mode_and_esc_restored_capture() {
+    use seamora_core::model::DateTimeSnapshot;
+
+    let mut p = HookProcessor::new();
+    let mut opts = Options::defaults();
+    opts.vietnamese = false;
+    opts.shortcuts_enabled = true;
+    opts.shortcuts_in_english = true;
+    opts.shortcut_map
+        .insert("dt", "Date: {date_iso}\\nTime: {HH}:{mm}");
+    let dt = DateTimeSnapshot {
+        year: 2026,
+        month: 12,
+        day: 18,
+        hour: 14,
+        minute: 5,
+    };
+
+    // Typing "dt " in English mode expands dynamic multi-line shortcut
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::Letter(b'D'),
+                1,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            10,
+            Some(dt),
+        ),
+        HookAction::PassThrough
+    );
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::Letter(b'T'),
+                2,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            20,
+            Some(dt),
+        ),
+        HookAction::PassThrough
+    );
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::Space,
+                3,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            1,
+            true,
+            30,
+            Some(dt),
+        ),
+        HookAction::Inject {
+            edit: Edit::new(2, "Date: 2026-12-18\nTime: 14:05"),
+            trailing: TrailingAction::Char(' '),
+        }
+    );
+
+    // When shortcuts_in_english is false, "vn " does NOT expand in English mode
+    opts.shortcuts_in_english = false;
+    for (c, code) in [(b'V', 10), (b'N', 11)] {
+        p.handle_key_at(
+            key(
+                LogicalKey::Letter(c),
+                code,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            &opts,
+            2,
+            true,
+            40,
+            Some(dt),
+        );
+    }
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::Space,
+                12,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            2,
+            true,
+            50,
+            Some(dt),
+        ),
+        HookAction::PassThrough
+    );
+
+    // Esc restore records restored raw word for Personal Ignore Dictionary quick-add (P1.5)
+    opts.vietnamese = true;
+    for (c, code) in [(b'L', 20), (b'A', 21), (b'F', 22)] {
+        p.handle_key_at(
+            key(
+                LogicalKey::Letter(c),
+                code,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            &opts,
+            3,
+            true,
+            60,
+            None,
+        );
+    }
+    assert_eq!(p.engine().word(), "là");
+    assert_eq!(
+        p.handle_key_at(
+            key(
+                LogicalKey::Escape,
+                23,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            &opts,
+            3,
+            true,
+            70,
+            None,
+        ),
+        HookAction::Inject {
+            edit: Edit::new(1, "af"),
+            trailing: TrailingAction::None,
+        }
+    );
+    assert_eq!(p.take_last_esc_restored().as_deref(), Some("laf"));
+    assert_eq!(p.take_last_esc_restored(), None);
+}

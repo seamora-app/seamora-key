@@ -219,3 +219,148 @@ fn utf8_bom_files_from_windows_notepad_parse_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p0_app_profiles_clipboard_admin_and_converter_hotkeys_roundtrip() {
+    use seamora_core::app_rules::{AppDeliveryOverride, AppProfileMap};
+    use seamora_core::hotkey::ActionHotkeySpec;
+
+    let mut profiles = AppProfileMap::new();
+    assert!(profiles.set("HTKK.exe", AppDeliveryOverride::Clipboard));
+    assert!(profiles.set("acad.exe", AppDeliveryOverride::Direct));
+    assert!(profiles.set("com.jetbrains.*", AppDeliveryOverride::GuardChar));
+    assert!(profiles.set("com.jetbrains.goland", AppDeliveryOverride::Direct));
+
+    // Exact match wins over wildcard prefix
+    assert_eq!(
+        profiles.get("COM.JETBRAINS.GOLAND"),
+        Some(AppDeliveryOverride::Direct)
+    );
+    assert_eq!(
+        profiles.get("com.jetbrains.rustrover"),
+        Some(AppDeliveryOverride::GuardChar)
+    );
+    assert_eq!(
+        profiles.get("htkk.exe"),
+        Some(AppDeliveryOverride::Clipboard)
+    );
+    assert_eq!(profiles.get("unknown.exe"), None);
+
+    let reparsed = AppProfileMap::parse_ini(&profiles.format_file());
+    assert!(reparsed.semantic_eq(&profiles));
+
+    let dir = temp_dir("p0-roundtrip");
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup.clone());
+
+    let mut edited = (*store.current()).clone();
+    edited.always_use_clipboard = true;
+    edited.run_as_admin = true;
+    edited.app_profiles = profiles;
+    edited.convert_hotkey_enabled = true;
+    edited.convert_hotkey = ActionHotkeySpec::try_parse("Ctrl+Shift+F6").unwrap();
+    edited.quick_convert_hotkey_enabled = true;
+    edited.quick_convert_hotkey = ActionHotkeySpec::try_parse("Alt+Shift+F9").unwrap();
+    store.set(edited);
+    store.save().unwrap();
+
+    let store2 = SettingsStore::open(dir.clone(), startup);
+    let cur = store2.current();
+    assert!(cur.always_use_clipboard);
+    assert!(cur.run_as_admin);
+    assert!(cur.convert_hotkey_enabled);
+    assert_eq!(cur.convert_hotkey.to_ini(), "Ctrl+Shift+F6");
+    assert!(cur.quick_convert_hotkey_enabled);
+    assert_eq!(cur.quick_convert_hotkey.to_ini(), "Alt+Shift+F9");
+    assert_eq!(
+        store2.lookup_app_profile("HTKK.exe"),
+        Some(AppDeliveryOverride::Clipboard)
+    );
+    assert_eq!(
+        store2.lookup_app_profile("acad.exe"),
+        Some(AppDeliveryOverride::Direct)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_p2_user_dict_external_macros_dynamic_tokens_and_settings_roundtrip() {
+    use seamora_core::english::UserDictionary;
+    use seamora_core::model::{DateTimeSnapshot, expand_shortcut_value};
+    use seamora_core::settings::{ThemeMode, format_unikey_macros, parse_external_macros};
+
+    // 1. UserDictionary parsing, case-insensitive lookup, insert/remove, formatting
+    let mut dict = UserDictionary::parse_text("# domain terms\nHTKK\r\nmisa\n  k8s  \nhtkk\n");
+    assert_eq!(dict.len(), 3);
+    assert!(dict.contains("htkk"));
+    assert!(dict.contains("HTKK"));
+    assert!(dict.contains("MISA"));
+    assert!(dict.insert("VRAM"));
+    assert!(!dict.insert("vram"));
+    assert!(dict.remove("k8s"));
+    assert!(!dict.contains("k8s"));
+    let reparsed = UserDictionary::parse_text(&dict.format_text());
+    assert!(reparsed.semantic_eq(&dict));
+
+    // 2. External UniKey / EVKey / OpenKey macro import & export
+    let unikey_txt = "\u{FEFF};DO NOT DELETE THIS LINE*** version=1 ***\r\n\
+                      vn:Việt Nam\r\n\
+                      tphcm : TP. Hồ Chí Minh\r\n\
+                      sig=Trân trọng,\\nPhòng Kế toán\r\n\
+                      # comment line\r\n";
+    let imported = parse_external_macros(unikey_txt);
+    assert_eq!(imported.get("vn"), Some("Việt Nam"));
+    assert_eq!(imported.get("tphcm"), Some("TP. Hồ Chí Minh"));
+    assert_eq!(imported.get("sig"), Some("Trân trọng,\\nPhòng Kế toán"));
+    let exported = format_unikey_macros(&imported);
+    assert!(exported.starts_with(";DO NOT DELETE THIS LINE"));
+    assert!(exported.contains("vn:Việt Nam"));
+    let reimported = parse_external_macros(&exported);
+    assert!(reimported.semantic_eq(&imported));
+
+    // 3. DateTimeSnapshot & dynamic / multi-line shortcut expansion
+    let dt = DateTimeSnapshot::from_unix_secs_offset(1_766_055_000, 7 * 3600);
+    // 2025-12-18 17:50 UTC+7
+    assert_eq!(dt.year, 2025);
+    assert_eq!(dt.month, 12);
+    assert_eq!(dt.day, 18);
+    assert_eq!(dt.hour, 17);
+    assert_eq!(dt.minute, 50);
+
+    let expanded_date = expand_shortcut_value("hnay", "Hà Nội, {date_vi} ({HH}:{mm})", Some(dt));
+    assert_eq!(expanded_date, "Hà Nội, ngày 18 tháng 12 năm 2025 (17:50)");
+    let expanded_multi =
+        expand_shortcut_value("sig", "Trân trọng,\\nNgày {date_iso}\\nSeamora", Some(dt));
+    assert_eq!(expanded_multi, "Trân trọng,\nNgày 2025-12-18\nSeamora");
+
+    // 4. Full SettingsStore persistence roundtrip for P1/P2 options & user_english.txt
+    let dir = temp_dir("p1-p2-roundtrip");
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup.clone());
+
+    let mut edited = (*store.current()).clone();
+    edited.caps_lock_toggle = true;
+    edited.shortcuts_in_english = true;
+    edited.multiline_shift_enter = true;
+    edited.theme_mode = ThemeMode::Dark;
+    edited.monochrome_tray_icon = true;
+    edited.mode_hud = true;
+    edited.user_english = dict.clone();
+    store.set(edited);
+    store.save().unwrap();
+
+    let store2 = SettingsStore::open(dir.clone(), startup);
+    let cur = store2.current();
+    assert!(cur.caps_lock_toggle);
+    assert!(cur.shortcuts_in_english);
+    assert!(cur.multiline_shift_enter);
+    assert_eq!(cur.theme_mode, ThemeMode::Dark);
+    assert!(cur.monochrome_tray_icon);
+    assert!(cur.mode_hud);
+    assert!(cur.user_english.contains("htkk"));
+    assert!(cur.user_english.contains("vram"));
+    assert!(cur.user_english.semantic_eq(&dict));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

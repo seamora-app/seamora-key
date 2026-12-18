@@ -5,17 +5,59 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::app_rules::{ExcludedApps, SmartSwitchMap};
+use crate::app_rules::{AppDeliveryOverride, AppProfileMap, ExcludedApps, SmartSwitchMap};
 use crate::converter::Charset;
-use crate::hotkey::{HotkeyIni, HotkeySpec};
+use crate::english::UserDictionary;
+use crate::hotkey::{ActionHotkeySpec, HotkeyIni, HotkeySpec, TargetOs};
 use crate::i18n::PRODUCT_NAME;
 use crate::model::{ShortcutMap, TypingOptions};
 use crate::viet::InputMethod;
 
-/// Platform startup registration hook (Windows Registry Run / macOS LaunchAgent).
+/// UI color theme preference (P2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System];
+
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::System => "System",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("Light") {
+            Some(ThemeMode::Light)
+        } else if t.eq_ignore_ascii_case("Dark") {
+            Some(ThemeMode::Dark)
+        } else if t.eq_ignore_ascii_case("System") {
+            Some(ThemeMode::System)
+        } else {
+            None
+        }
+    }
+}
+
+/// Platform startup registration hook (Windows Registry Run / Task Scheduler / macOS LaunchAgent).
 pub trait StartupAdapter: Send + Sync {
     fn is_enabled(&self) -> bool;
     fn set_enabled(&self, enabled: bool) -> io::Result<()>;
+
+    /// Configure startup taking elevated-autostart preference (`run_as_admin`) into account.
+    /// Platforms that do not distinguish elevated autostart default to `set_enabled`.
+    fn set_enabled_with_elevation(&self, enabled: bool, run_as_admin: bool) -> io::Result<()> {
+        let _ = run_as_admin;
+        self.set_enabled(enabled)
+    }
 }
 
 /// No-op startup adapter useful for tests and headless environments.
@@ -71,10 +113,27 @@ pub struct Options {
     pub allow_consonant_zfwj: bool,
     pub esc_restore: bool,
     pub auto_capitalize: bool,
+    // Community P0 options (per-app delivery profiles, clipboard fallback, admin elevation, converter hotkeys)
+    pub always_use_clipboard: bool,
+    pub app_profiles: AppProfileMap,
+    pub run_as_admin: bool,
+    pub convert_hotkey_enabled: bool,
+    pub convert_hotkey: ActionHotkeySpec,
+    pub quick_convert_hotkey_enabled: bool,
+    pub quick_convert_hotkey: ActionHotkeySpec,
+    // Community P1 & P2 options (CapsLock toggle, EN macros, multi-line Shift+Enter, personal dictionary, theme, monochrome tray, HUD)
+    pub caps_lock_toggle: bool,
+    pub shortcuts_in_english: bool,
+    pub multiline_shift_enter: bool,
+    pub user_english: UserDictionary,
+    pub theme_mode: ThemeMode,
+    pub monochrome_tray_icon: bool,
+    pub mode_hud: bool,
 }
 
 impl Options {
     pub fn defaults() -> Self {
+        let os = TargetOs::current();
         Self {
             english_ui: false,
             vietnamese: true,
@@ -101,6 +160,20 @@ impl Options {
             allow_consonant_zfwj: false,
             esc_restore: true,
             auto_capitalize: false,
+            always_use_clipboard: false,
+            app_profiles: AppProfileMap::new(),
+            run_as_admin: false,
+            convert_hotkey_enabled: false,
+            convert_hotkey: ActionHotkeySpec::default_open_converter_for(os),
+            quick_convert_hotkey_enabled: false,
+            quick_convert_hotkey: ActionHotkeySpec::default_quick_convert_for(os),
+            caps_lock_toggle: false,
+            shortcuts_in_english: false,
+            multiline_shift_enter: false,
+            user_english: UserDictionary::new(),
+            theme_mode: ThemeMode::Light,
+            monochrome_tray_icon: false,
+            mode_hud: false,
         }
     }
 
@@ -134,9 +207,27 @@ impl Options {
         next
     }
 
+    pub fn with_app_profiles(&self, profiles: AppProfileMap) -> Self {
+        let mut next = self.clone();
+        next.app_profiles = profiles;
+        next
+    }
+
+    pub fn with_user_english(&self, dict: UserDictionary) -> Self {
+        let mut next = self.clone();
+        next.user_english = dict;
+        next
+    }
+
     pub fn with_startup(&self, startup: bool) -> Self {
         let mut next = self.clone();
         next.startup = startup;
+        next
+    }
+
+    pub fn with_run_as_admin(&self, run_as_admin: bool) -> Self {
+        let mut next = self.clone();
+        next.run_as_admin = run_as_admin;
         next
     }
 
@@ -151,6 +242,7 @@ impl Options {
             self.shortcuts_enabled,
             Some(&self.shortcut_map),
         )
+        .with_user_english((!self.user_english.is_empty()).then_some(&self.user_english))
         .with_advanced(
             self.quick_telex,
             self.quick_start_consonant,
@@ -185,6 +277,20 @@ impl Options {
             && self.allow_consonant_zfwj == other.allow_consonant_zfwj
             && self.esc_restore == other.esc_restore
             && self.auto_capitalize == other.auto_capitalize
+            && self.always_use_clipboard == other.always_use_clipboard
+            && self.app_profiles.semantic_eq(&other.app_profiles)
+            && self.run_as_admin == other.run_as_admin
+            && self.convert_hotkey_enabled == other.convert_hotkey_enabled
+            && self.convert_hotkey == other.convert_hotkey
+            && self.quick_convert_hotkey_enabled == other.quick_convert_hotkey_enabled
+            && self.quick_convert_hotkey == other.quick_convert_hotkey
+            && self.caps_lock_toggle == other.caps_lock_toggle
+            && self.shortcuts_in_english == other.shortcuts_in_english
+            && self.multiline_shift_enter == other.multiline_shift_enter
+            && self.user_english.semantic_eq(&other.user_english)
+            && self.theme_mode == other.theme_mode
+            && self.monochrome_tray_icon == other.monochrome_tray_icon
+            && self.mode_hud == other.mode_hud
     }
 }
 
@@ -223,6 +329,53 @@ pub fn format_shortcuts_text(map: &ShortcutMap) -> String {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Parse macro files exported from Seamora Key (`key=value`), UniKey, EVKey, or OpenKey
+/// (`;DO NOT DELETE THIS LINE...` + `key:value`, P1.4).
+pub fn parse_external_macros(text: &str) -> ShortcutMap {
+    let mut map = ShortcutMap::new();
+    for raw_line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        // Prefer `=` if present before any `:`, otherwise split on first `:` (UniKey/EVKey/OpenKey).
+        let eq_pos = line.find('=');
+        let colon_pos = line.find(':');
+        let sep = match (eq_pos, colon_pos) {
+            (Some(e), Some(c)) if e < c => Some(e),
+            (Some(e), None) => Some(e),
+            (_, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        if let Some(pos) = sep
+            && pos > 0
+        {
+            let key = line[..pos].trim();
+            let val = line[pos + 1..].trim();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
+/// Format shortcuts in UniKey/EVKey/OpenKey-compatible macro format (`key:value`, P1.4).
+pub fn format_unikey_macros(map: &ShortcutMap) -> String {
+    let mut lines = Vec::with_capacity(map.len() + 1);
+    lines.push(";DO NOT DELETE THIS LINE*** version=1 ***".to_string());
+    for (k, v) in map.iter() {
+        let k = k.trim();
+        let v = v.trim();
+        if !k.is_empty() && !v.is_empty() {
+            lines.push(format!("{k}:{v}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 fn format_bool(b: bool) -> &'static str {
@@ -278,6 +431,8 @@ pub struct SettingsStore {
     shortcuts_file: PathBuf,
     app_modes_file: PathBuf,
     excluded_apps_file: PathBuf,
+    app_profiles_file: PathBuf,
+    user_english_file: PathBuf,
     startup: Arc<dyn StartupAdapter>,
 }
 
@@ -287,6 +442,8 @@ impl SettingsStore {
         let shortcuts_file = config_dir.join("shortcuts.ini");
         let app_modes_file = config_dir.join("app_modes.ini");
         let excluded_apps_file = config_dir.join("excluded_apps.ini");
+        let app_profiles_file = config_dir.join("app_profiles.ini");
+        let user_english_file = config_dir.join("user_english.txt");
         let loaded_modes = fs::read_to_string(&app_modes_file)
             .map(|t| SmartSwitchMap::parse_ini(&t))
             .unwrap_or_default();
@@ -301,6 +458,8 @@ impl SettingsStore {
             shortcuts_file,
             app_modes_file,
             excluded_apps_file,
+            app_profiles_file,
+            user_english_file,
             startup,
         };
         let loaded = Arc::new(store.load_internal(true));
@@ -335,6 +494,14 @@ impl SettingsStore {
 
     pub fn excluded_apps_path(&self) -> &Path {
         &self.excluded_apps_file
+    }
+
+    pub fn app_profiles_path(&self) -> &Path {
+        &self.app_profiles_file
+    }
+
+    pub fn user_english_path(&self) -> &Path {
+        &self.user_english_file
     }
 
     pub fn app_modes_path(&self) -> &Path {
@@ -377,6 +544,10 @@ impl SettingsStore {
             .contains(app_id)
     }
 
+    pub fn lookup_app_profile(&self, app_id: &str) -> Option<AppDeliveryOverride> {
+        self.inner.read().unwrap().current.app_profiles.get(app_id)
+    }
+
     pub fn lookup_app_mode(&self, app_id: &str) -> Option<bool> {
         self.smart_switch_map.read().unwrap().get(app_id)
     }
@@ -402,6 +573,26 @@ impl SettingsStore {
         Ok(next)
     }
 
+    pub fn save_app_profiles_only(&self, profiles: AppProfileMap) -> io::Result<Arc<Options>> {
+        self.save_app_profiles_file(&profiles)?;
+        let mut g = self.inner.write().unwrap();
+        let next = Arc::new(g.current.with_app_profiles(profiles.clone()));
+        g.current = Arc::clone(&next);
+        g.persisted = Arc::new(g.persisted.with_app_profiles(profiles));
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(next)
+    }
+
+    pub fn save_user_english_only(&self, dict: UserDictionary) -> io::Result<Arc<Options>> {
+        self.save_user_english_file(&dict)?;
+        let mut g = self.inner.write().unwrap();
+        let next = Arc::new(g.current.with_user_english(dict.clone()));
+        g.current = Arc::clone(&next);
+        g.persisted = Arc::new(g.persisted.with_user_english(dict));
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(next)
+    }
+
     pub fn restore_saved(&self) -> Arc<Options> {
         let reloaded = Arc::new(self.load_internal(false));
         {
@@ -415,9 +606,12 @@ impl SettingsStore {
 
     pub fn save(&self) -> io::Result<()> {
         let s = self.current();
-        self.startup.set_enabled(s.startup)?;
+        self.startup
+            .set_enabled_with_elevation(s.startup, s.run_as_admin)?;
         self.save_shortcuts_file(&s.shortcut_map)?;
         self.save_excluded_apps_file(&s.excluded_apps)?;
+        self.save_app_profiles_file(&s.app_profiles)?;
+        self.save_user_english_file(&s.user_english)?;
         self.write_ini(&s)?;
         self.inner.write().unwrap().persisted = s;
         Ok(())
@@ -436,15 +630,42 @@ impl SettingsStore {
     /// Apply Startup immediately to OS + `Startup=` line in `settings.ini`, with rollback on disk error.
     pub fn apply_startup(&self, enabled: bool) -> io::Result<()> {
         let previous = self.startup.is_enabled();
-        self.startup.set_enabled(enabled)?;
+        let run_as_admin = self.current().run_as_admin;
+        self.startup
+            .set_enabled_with_elevation(enabled, run_as_admin)?;
         if let Err(e) = self.persist_startup(enabled) {
-            let _ = self.startup.set_enabled(previous);
+            let _ = self
+                .startup
+                .set_enabled_with_elevation(previous, run_as_admin);
             return Err(e);
         }
         {
             let mut g = self.inner.write().unwrap();
             g.current = Arc::new(g.current.with_startup(enabled));
             g.persisted = Arc::new(g.persisted.with_startup(enabled));
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Apply `RunAsAdmin` preference immediately to startup adapter (when Startup is enabled)
+    /// and persist `RunAsAdmin=` in `settings.ini`, with rollback on failure.
+    pub fn apply_run_as_admin(&self, enabled: bool) -> io::Result<()> {
+        let cur = self.current();
+        let previous = cur.run_as_admin;
+        if cur.startup {
+            self.startup.set_enabled_with_elevation(true, enabled)?;
+        }
+        if let Err(e) = self.persist_key_bool("RunAsAdmin", enabled) {
+            if cur.startup {
+                let _ = self.startup.set_enabled_with_elevation(true, previous);
+            }
+            return Err(e);
+        }
+        {
+            let mut g = self.inner.write().unwrap();
+            g.current = Arc::new(g.current.with_run_as_admin(enabled));
+            g.persisted = Arc::new(g.persisted.with_run_as_admin(enabled));
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -493,6 +714,34 @@ impl SettingsStore {
         write_atomic(&self.excluded_apps_file, &excluded.format_file())
     }
 
+    fn load_app_profiles_file(&self) -> AppProfileMap {
+        if !self.app_profiles_file.exists() {
+            return AppProfileMap::new();
+        }
+        match fs::read_to_string(&self.app_profiles_file) {
+            Ok(text) => AppProfileMap::parse_ini(&text),
+            Err(_) => AppProfileMap::new(),
+        }
+    }
+
+    pub fn save_app_profiles_file(&self, profiles: &AppProfileMap) -> io::Result<()> {
+        write_atomic(&self.app_profiles_file, &profiles.format_file())
+    }
+
+    fn load_user_english_file(&self) -> UserDictionary {
+        if !self.user_english_file.exists() {
+            return UserDictionary::new();
+        }
+        match fs::read_to_string(&self.user_english_file) {
+            Ok(text) => UserDictionary::parse_text(&text),
+            Err(_) => UserDictionary::new(),
+        }
+    }
+
+    pub fn save_user_english_file(&self, dict: &UserDictionary) -> io::Result<()> {
+        write_atomic(&self.user_english_file, &dict.format_file())
+    }
+
     fn load_internal(&self, launch: bool) -> Options {
         let ini_exists = self.settings_file.exists();
         let first_run = !ini_exists && !self.shortcuts_file.exists();
@@ -517,6 +766,11 @@ impl SettingsStore {
             .unwrap_or(Charset::UnicodeNfc);
         let shortcuts = self.load_shortcuts_file();
         let excluded_apps = self.load_excluded_apps_file();
+        let app_profiles = self.load_app_profiles_file();
+        let user_english = self.load_user_english_file();
+        let theme_mode = get_ci(&d, "ThemeMode")
+            .and_then(ThemeMode::from_ini)
+            .unwrap_or(ThemeMode::Light);
 
         let startup = if !launch {
             self.inner.read().unwrap().current.startup
@@ -528,7 +782,21 @@ impl SettingsStore {
             self.startup.is_enabled()
         };
 
+        let os = TargetOs::current();
         let (hotkey_enabled, hotkey) = HotkeyIni::read(&d);
+        let (convert_hotkey_enabled, convert_hotkey) = HotkeyIni::read_action(
+            &d,
+            HotkeyIni::CONVERT_ENABLED_NAME,
+            HotkeyIni::CONVERT_KEYS_NAME,
+            ActionHotkeySpec::default_open_converter_for(os),
+        );
+        let (quick_convert_hotkey_enabled, quick_convert_hotkey) = HotkeyIni::read_action(
+            &d,
+            HotkeyIni::QUICK_CONVERT_ENABLED_NAME,
+            HotkeyIni::QUICK_CONVERT_KEYS_NAME,
+            ActionHotkeySpec::default_quick_convert_for(os),
+        );
+        let run_as_admin = parse_bool(&d, "RunAsAdmin", false);
         let loaded = Options {
             english_ui: parse_bool(&d, "EnglishUi", false),
             vietnamese: parse_bool(&d, "Vietnamese", true),
@@ -555,11 +823,27 @@ impl SettingsStore {
             allow_consonant_zfwj: parse_bool(&d, "AllowConsonantZfwj", false),
             esc_restore: parse_bool(&d, "EscRestore", true),
             auto_capitalize: parse_bool(&d, "AutoCapitalize", false),
+            always_use_clipboard: parse_bool(&d, "AlwaysUseClipboard", false),
+            app_profiles,
+            run_as_admin,
+            convert_hotkey_enabled,
+            convert_hotkey,
+            quick_convert_hotkey_enabled,
+            quick_convert_hotkey,
+            caps_lock_toggle: parse_bool(&d, "CapsLockToggle", false),
+            shortcuts_in_english: parse_bool(&d, "ShortcutsInEnglish", false),
+            multiline_shift_enter: parse_bool(&d, "MultilineShiftEnter", false),
+            user_english,
+            theme_mode,
+            monochrome_tray_icon: parse_bool(&d, "MonochromeTrayIcon", false),
+            mode_hud: parse_bool(&d, "ModeHud", false),
         };
 
         if launch {
             if ini_exists || first_run {
-                let _ = self.startup.set_enabled(startup);
+                let _ = self
+                    .startup
+                    .set_enabled_with_elevation(startup, run_as_admin);
             }
             if !ini_exists {
                 let _ = self.write_ini(&loaded);
@@ -600,6 +884,37 @@ impl SettingsStore {
             format!("AllowConsonantZfwj={}", format_bool(s.allow_consonant_zfwj)),
             format!("EscRestore={}", format_bool(s.esc_restore)),
             format!("AutoCapitalize={}", format_bool(s.auto_capitalize)),
+            format!("AlwaysUseClipboard={}", format_bool(s.always_use_clipboard)),
+            format!("RunAsAdmin={}", format_bool(s.run_as_admin)),
+            format!(
+                "{}={}",
+                HotkeyIni::CONVERT_ENABLED_NAME,
+                format_bool(s.convert_hotkey_enabled)
+            ),
+            format!(
+                "{}={}",
+                HotkeyIni::CONVERT_KEYS_NAME,
+                s.convert_hotkey.to_ini()
+            ),
+            format!(
+                "{}={}",
+                HotkeyIni::QUICK_CONVERT_ENABLED_NAME,
+                format_bool(s.quick_convert_hotkey_enabled)
+            ),
+            format!(
+                "{}={}",
+                HotkeyIni::QUICK_CONVERT_KEYS_NAME,
+                s.quick_convert_hotkey.to_ini()
+            ),
+            format!("CapsLockToggle={}", format_bool(s.caps_lock_toggle)),
+            format!("ShortcutsInEnglish={}", format_bool(s.shortcuts_in_english)),
+            format!(
+                "MultilineShiftEnter={}",
+                format_bool(s.multiline_shift_enter)
+            ),
+            format!("ThemeMode={}", s.theme_mode.as_ini()),
+            format!("MonochromeTrayIcon={}", format_bool(s.monochrome_tray_icon)),
+            format!("ModeHud={}", format_bool(s.mode_hud)),
         ];
         let mut content = lines.join("\n");
         content.push('\n');
@@ -607,17 +922,27 @@ impl SettingsStore {
     }
 
     fn persist_startup(&self, enabled: bool) -> io::Result<()> {
+        self.persist_key_bool("Startup", enabled)
+    }
+
+    fn persist_key_bool(&self, key_name: &str, enabled: bool) -> io::Result<()> {
         if !self.settings_file.exists() {
-            let persisted = self.persisted();
-            return self.write_ini(&persisted.with_startup(enabled));
+            let mut persisted = (*self.persisted()).clone();
+            if key_name.eq_ignore_ascii_case("Startup") {
+                persisted.startup = enabled;
+            } else if key_name.eq_ignore_ascii_case("RunAsAdmin") {
+                persisted.run_as_admin = enabled;
+            }
+            return self.write_ini(&persisted);
         }
         let text = fs::read_to_string(&self.settings_file)?;
+        let prefix = format!("{key_name}=");
         let mut out_lines = Vec::new();
         let mut found = false;
         for line in text.lines() {
-            if line.len() >= 8 && line[..8].eq_ignore_ascii_case("Startup=") {
+            if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(&prefix) {
                 if !found {
-                    out_lines.push(format!("Startup={}", format_bool(enabled)));
+                    out_lines.push(format!("{key_name}={}", format_bool(enabled)));
                     found = true;
                 }
             } else {
@@ -625,7 +950,7 @@ impl SettingsStore {
             }
         }
         if !found {
-            out_lines.push(format!("Startup={}", format_bool(enabled)));
+            out_lines.push(format!("{key_name}={}", format_bool(enabled)));
         }
         let mut content = out_lines.join("\n");
         content.push('\n');

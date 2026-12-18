@@ -7,7 +7,7 @@ use seamora_core::i18n::{
 use seamora_voice_api::Edition;
 
 use crate::app::Message;
-use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AboutTab {
@@ -20,25 +20,41 @@ pub enum AboutTab {
 const MAILTO_EMAIL: &str = "mailto:connect@seamora.app";
 
 pub fn view(edition: Edition, tab: AboutTab, english: bool) -> Element<'static, Message> {
+    let pal = theme::p();
     let version_pill = container(
         text(format!("v{APP_VERSION} · {}", edition.badge_label()))
             .size(11)
-            .color(TEXT_MUTED),
+            .color(pal.text_muted),
     )
     .padding([2, 8])
     .style(theme::version_pill_style);
 
-    let title_row = row![
+    let mut title_row = row![
         text(edition.display_name(english))
             .size(18)
             .font(FONT_BOLD)
-            .color(TEXT_PRIMARY),
+            .color(pal.text_primary),
         version_pill,
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let desc = text(about_description(english)).size(12).color(TEXT_MUTED);
+    if seamora_platform::paths::is_portable_mode() {
+        title_row = title_row.push(
+            container(
+                text("Portable")
+                    .size(10.5)
+                    .font(FONT_BOLD)
+                    .color(pal.ok_text),
+            )
+            .padding([2, 7])
+            .style(theme::auto_saved_pill_style),
+        );
+    }
+
+    let desc = text(about_description(english))
+        .size(12)
+        .color(pal.text_muted);
 
     let is_overview = tab == AboutTab::Overview;
     let is_intro = tab == AboutTab::Introduction;
@@ -101,7 +117,10 @@ pub fn view(edition: Edition, tab: AboutTab, english: bool) -> Element<'static, 
 
     let footer = container(
         row![
-            text(APP_COPYRIGHT).size(11.5).color(TEXT_MUTED),
+            button(text(t(english, "Kiểm tra bản mới…", "Check for updates…")).size(12))
+                .padding([6, 12])
+                .style(theme::btn_secondary)
+                .on_press(Message::CheckUpdatesManual),
             space::horizontal(),
             button(text(t(english, "Đóng", "Close")).size(12.5).font(FONT_BOLD))
                 .padding([6, 18])
@@ -164,7 +183,7 @@ fn overview_content(english: bool) -> Element<'static, Message> {
         "Built with compatible open-source libraries (MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0, MPL-2.0, Unicode-3.0) and native system fonts.",
     ))
     .size(11)
-    .color(TEXT_MUTED);
+    .color(theme::p().text_muted);
 
     container(column![meta_card, note].spacing(10))
         .width(Length::Fill)
@@ -241,7 +260,7 @@ fn introduction_content(english: bool) -> Element<'static, Message> {
 fn intro_paragraphs(paragraphs: Vec<&'static str>) -> Element<'static, Message> {
     let mut col = column![].spacing(6);
     for p in paragraphs {
-        col = col.push(text(p).size(12).color(TEXT_PRIMARY));
+        col = col.push(text(p).size(12).color(theme::p().text_primary));
     }
     container(col).padding([9, 13]).into()
 }
@@ -356,17 +375,23 @@ fn open_source_content(english: bool) -> Element<'static, Message> {
 }
 
 fn section_header(title: &'static str) -> Element<'static, Message> {
-    container(text(title).size(10.5).font(FONT_BOLD).color(TEXT_MUTED))
-        .padding([6, 12])
-        .into()
+    container(
+        text(title)
+            .size(10.5)
+            .font(FONT_BOLD)
+            .color(theme::p().text_muted),
+    )
+    .padding([6, 12])
+    .into()
 }
 
 fn meta_row(label: &'static str, value: &'static str) -> Element<'static, Message> {
+    let pal = theme::p();
     container(
         row![
-            text(label).size(12).color(TEXT_MUTED),
+            text(label).size(12).color(pal.text_muted),
             space::horizontal(),
-            text(value).size(12).color(TEXT_PRIMARY),
+            text(value).size(12).color(pal.text_primary),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
@@ -382,7 +407,7 @@ fn link_row(
 ) -> Element<'static, Message> {
     container(
         row![
-            text(label).size(12).color(TEXT_MUTED),
+            text(label).size(12).color(theme::p().text_muted),
             space::horizontal(),
             button(text(display).size(12))
                 .padding(0)
@@ -401,15 +426,16 @@ fn credit_row(
     desc: &'static str,
     license: &'static str,
 ) -> Element<'static, Message> {
-    let badge = container(text(license).size(10).color(TEXT_MUTED))
+    let pal = theme::p();
+    let badge = container(text(license).size(10).color(pal.text_muted))
         .padding([2, 6])
         .style(theme::version_pill_style);
 
     container(
         row![
             column![
-                text(name).size(12).font(FONT_BOLD).color(TEXT_PRIMARY),
-                text(desc).size(11).color(TEXT_MUTED),
+                text(name).size(12).font(FONT_BOLD).color(pal.text_primary),
+                text(desc).size(11).color(pal.text_muted),
             ]
             .spacing(1)
             .width(Length::Fill),

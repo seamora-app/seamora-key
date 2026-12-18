@@ -2,11 +2,11 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use seamora_core::i18n::BUNDLE_ID;
-use seamora_core::settings::SettingsStore;
+use seamora_core::settings::{Options, SettingsStore};
 
-use crate::traits::DeliveryMode;
+use crate::traits::{DeliveryMode, SecureInputInfo};
 
 const BUNDLE_ID_PRO: &str = "vn.key.seamora.pro";
 
@@ -38,9 +38,17 @@ const GUARD_CHAR_BUNDLE_PREFIXES: &[&str] = &[
     "com.microsoft.word",
     "com.microsoft.excel",
     "com.microsoft.powerpoint",
+    "com.microsoft.outlook",
+    "com.vng.zalo",
+    "notion.id",
+    "com.figma.desktop",
+    "md.obsidian",
+    "com.jetbrains.",
+    "dev.zed.zed",
+    "ru.keepcoder.telegram",
 ];
 
-/// Determine delivery mode for a macOS frontmost application bundle identifier.
+/// Determine built-in default delivery mode for a macOS frontmost application bundle identifier.
 pub fn delivery_mode_for_bundle(bundle_id: Option<&str>) -> DeliveryMode {
     let Some(id) = bundle_id else {
         return DeliveryMode::Direct;
@@ -59,6 +67,20 @@ pub fn delivery_mode_for_bundle(bundle_id: Option<&str>) -> DeliveryMode {
     } else {
         DeliveryMode::Direct
     }
+}
+
+/// Resolve effective macOS delivery mode honoring per-app overrides (`app_profiles.ini`),
+/// global `always_use_clipboard`, and built-in bundle defaults (P0.2).
+pub fn resolve_delivery_mode(bundle_id: Option<&str>, opts: &Options) -> DeliveryMode {
+    if let Some(id) = bundle_id
+        && let Some(ov) = opts.app_profiles.get(id)
+    {
+        return DeliveryMode::from_override(ov);
+    }
+    if opts.always_use_clipboard {
+        return DeliveryMode::Clipboard;
+    }
+    delivery_mode_for_bundle(bundle_id)
 }
 
 /// macOS keyboard input source IDs that represent standard Latin/US layouts.
@@ -94,18 +116,41 @@ unsafe extern "C" {
         buffer_size: isize,
         encoding: u32,
     ) -> u8;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
     fn CFRelease(cf: *const c_void);
 }
 
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IORegistryGetRootEntry(main_port: u32) -> u32;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: *const c_void,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *const c_void;
+    fn IOObjectRelease(object: u32) -> i32;
+}
+
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 
 /// Result returned by `MacOsContextCache::refresh_on_main_thread` when frontmost external app or
-/// its exclusion / Smart Switch mode changes.
+/// its exclusion / Smart Switch / Secure Input blocker state changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacOsAppSwitch {
     pub app_id: String,
     pub excluded: bool,
     pub mode_changed: bool,
+    pub secure_input_blocker: Option<SecureInputInfo>,
 }
 
 /// Thread-safe cache of macOS frontmost application & keyboard input source state.
@@ -116,10 +161,11 @@ pub struct MacOsContextCache {
     frontmost_pid: AtomicI32,
     is_own_app: AtomicBool,
     is_excluded_app: AtomicBool,
-    delivery_mode: AtomicU8, // 0 = Direct, 1 = GuardChar
+    delivery_mode: AtomicU8, // 0 = Direct, 1 = GuardChar, 2 = Clipboard
     latin_input_source: AtomicBool,
     frontmost_app_id: RwLock<Option<String>>,
     last_external_app_id: RwLock<Option<String>>,
+    secure_input_blocker: RwLock<Option<SecureInputInfo>>,
 }
 
 impl MacOsContextCache {
@@ -133,6 +179,7 @@ impl MacOsContextCache {
             latin_input_source: AtomicBool::new(true),
             frontmost_app_id: RwLock::new(None),
             last_external_app_id: RwLock::new(None),
+            secure_input_blocker: RwLock::new(None),
         }
     }
 
@@ -147,9 +194,11 @@ impl MacOsContextCache {
             let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
             let own = pid == self.own_pid || is_own_family_bundle(bundle_id.as_deref());
             self.is_own_app.store(own, Ordering::Release);
-            let mode = match delivery_mode_for_bundle(bundle_id.as_deref()) {
-                DeliveryMode::GuardChar => 1u8,
+            let opts = settings.current();
+            let mode = match resolve_delivery_mode(bundle_id.as_deref(), &opts) {
                 DeliveryMode::Direct => 0u8,
+                DeliveryMode::GuardChar => 1u8,
+                DeliveryMode::Clipboard => 2u8,
             };
             self.delivery_mode.store(mode, Ordering::Release);
 
@@ -192,6 +241,7 @@ impl MacOsContextCache {
                         app_id: id,
                         excluded,
                         mode_changed,
+                        secure_input_blocker: None,
                     });
                 }
             }
@@ -199,7 +249,40 @@ impl MacOsContextCache {
 
         let is_latin = query_current_input_source_is_latin_on_main_thread();
         self.latin_input_source.store(is_latin, Ordering::Release);
+
+        // P1.3: Identify which app holds macOS Secure Input when active (including background stuck locks).
+        let current_blocker = query_secure_input_blocker_app_on_main_thread(
+            self.frontmost_pid.load(Ordering::Acquire),
+        );
+        let blocker_changed = {
+            let mut guard = self.secure_input_blocker.write().unwrap();
+            let changed = *guard != current_blocker;
+            if changed {
+                *guard = current_blocker.clone();
+            }
+            changed
+        };
+        if let Some(ref mut sw) = switch_event {
+            sw.secure_input_blocker = current_blocker;
+        } else if blocker_changed {
+            let app_id = self
+                .last_external_app_id
+                .read()
+                .unwrap()
+                .clone()
+                .unwrap_or_default();
+            switch_event = Some(MacOsAppSwitch {
+                app_id,
+                excluded: self.is_excluded_app.load(Ordering::Acquire),
+                mode_changed: false,
+                secure_input_blocker: current_blocker,
+            });
+        }
         switch_event
+    }
+
+    pub fn secure_input_blocker(&self) -> Option<SecureInputInfo> {
+        self.secure_input_blocker.read().unwrap().clone()
     }
 
     pub fn frontmost_pid(&self) -> i32 {
@@ -212,10 +295,10 @@ impl MacOsContextCache {
     }
 
     pub fn delivery_mode(&self) -> DeliveryMode {
-        if self.delivery_mode.load(Ordering::Acquire) == 1 {
-            DeliveryMode::GuardChar
-        } else {
-            DeliveryMode::Direct
+        match self.delivery_mode.load(Ordering::Acquire) {
+            1 => DeliveryMode::GuardChar,
+            2 => DeliveryMode::Clipboard,
+            _ => DeliveryMode::Direct,
         }
     }
 
@@ -258,14 +341,14 @@ pub fn is_secure_event_input_enabled() -> bool {
 }
 
 /// Must only be invoked on the macOS main thread.
-fn query_current_input_source_is_latin_on_main_thread() -> bool {
+fn current_input_source_id_on_main_thread() -> Option<String> {
     unsafe {
         let src = TISCopyCurrentKeyboardInputSource();
         if src.is_null() {
-            return true;
+            return None;
         }
         let prop = TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
-        let mut allowed = true;
+        let mut out = None;
         if !prop.is_null() {
             let mut buf = [0i8; 256];
             if CFStringGetCString(
@@ -276,10 +359,111 @@ fn query_current_input_source_is_latin_on_main_thread() -> bool {
             ) != 0
                 && let Ok(id) = CStr::from_ptr(buf.as_ptr()).to_str()
             {
-                allowed = LATIN_INPUT_SOURCES.contains(&id);
+                out = Some(id.to_string());
             }
         }
         CFRelease(src);
-        allowed
+        out
+    }
+}
+
+fn query_current_input_source_is_latin_on_main_thread() -> bool {
+    match current_input_source_id_on_main_thread() {
+        Some(id) => LATIN_INPUT_SOURCES.contains(&id.as_str()),
+        None => true,
+    }
+}
+
+/// Returns `true` when Apple's built-in Vietnamese Telex/VNI input method is currently selected (P1.3).
+pub fn is_apple_vietnamese_ime_active_on_main_thread() -> bool {
+    current_input_source_id_on_main_thread()
+        .is_some_and(|id| id.starts_with("com.apple.inputmethod.VietnameseIM"))
+}
+
+/// Query IORegistry `IOConsoleUsers` → `kCGSSessionSecureInputPID` when Secure Input is enabled,
+/// resolving the locking process name via `NSRunningApplication` and classifying whether the lock
+/// is held by a background application other than the current frontmost window (P1.3).
+fn query_secure_input_blocker_app_on_main_thread(frontmost_pid: i32) -> Option<SecureInputInfo> {
+    if !is_secure_event_input_enabled() {
+        return None;
+    }
+    let pid = query_secure_input_pid()?;
+    if pid <= 0 {
+        return None;
+    }
+    let is_background_stuck = frontmost_pid > 0 && pid != frontmost_pid;
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    let app_name = if let Some(app) = app {
+        if let Some(name) = app.localizedName()
+            && !name.to_string().trim().is_empty()
+        {
+            format!("{} (PID {pid})", name)
+        } else if let Some(bundle) = app.bundleIdentifier() {
+            format!("{bundle} (PID {pid})")
+        } else {
+            format!("PID {pid}")
+        }
+    } else {
+        format!("PID {pid}")
+    };
+    Some(SecureInputInfo {
+        app_name,
+        pid,
+        is_background_stuck,
+    })
+}
+
+fn query_secure_input_pid() -> Option<i32> {
+    unsafe {
+        let root = IORegistryGetRootEntry(0);
+        if root == 0 {
+            return None;
+        }
+        let users_key = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"IOConsoleUsers".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let pid_key = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"kCGSSessionSecureInputPID".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let mut found_pid = None;
+        if !users_key.is_null() && !pid_key.is_null() {
+            let users_val = IORegistryEntryCreateCFProperty(root, users_key, std::ptr::null(), 0);
+            if !users_val.is_null() {
+                let count = CFArrayGetCount(users_val);
+                for idx in 0..count {
+                    let dict = CFArrayGetValueAtIndex(users_val, idx);
+                    if dict.is_null() {
+                        continue;
+                    }
+                    let num = CFDictionaryGetValue(dict, pid_key);
+                    if !num.is_null() {
+                        let mut pid: i32 = 0;
+                        if CFNumberGetValue(
+                            num,
+                            K_CF_NUMBER_SINT32_TYPE,
+                            (&mut pid as *mut i32).cast::<c_void>(),
+                        ) != 0
+                            && pid > 0
+                        {
+                            found_pid = Some(pid);
+                            break;
+                        }
+                    }
+                }
+                CFRelease(users_val);
+            }
+        }
+        if !users_key.is_null() {
+            CFRelease(users_key);
+        }
+        if !pid_key.is_null() {
+            CFRelease(pid_key);
+        }
+        IOObjectRelease(root);
+        found_pid
     }
 }

@@ -185,3 +185,161 @@ impl ExcludedApps {
 pub fn normalize_app_id(app_id: &str) -> String {
     app_id.trim().to_ascii_lowercase()
 }
+
+/// Per-application text-injection strategy override (`app_profiles.ini`, P0.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppDeliveryOverride {
+    /// Plain Backspace x N + Unicode characters (best for terminals, AutoCAD, native Edit controls).
+    Direct,
+    /// GuardChar (`U+202F`) + Backspace x (N + 1) + Unicode characters (best for browsers, Excel, Electron, Zalo).
+    GuardChar,
+    /// Clipboard-assisted paste fallback (best for legacy Win32/Java/VB6 apps such as HTKK, MISA, Citrix).
+    Clipboard,
+}
+
+impl AppDeliveryOverride {
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            AppDeliveryOverride::Direct => "Direct",
+            AppDeliveryOverride::GuardChar => "GuardChar",
+            AppDeliveryOverride::Clipboard => "Clipboard",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("Direct") {
+            Some(AppDeliveryOverride::Direct)
+        } else if t.eq_ignore_ascii_case("GuardChar") || t.eq_ignore_ascii_case("Guard") {
+            Some(AppDeliveryOverride::GuardChar)
+        } else if t.eq_ignore_ascii_case("Clipboard") {
+            Some(AppDeliveryOverride::Clipboard)
+        } else {
+            None
+        }
+    }
+}
+
+/// Ordered, case-insensitive per-application delivery-mode overrides (`app_profiles.ini`).
+/// Supports exact matches and trailing `*` prefix wildcards (exact matches take precedence,
+/// followed by the longest matching `*` prefix).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppProfileMap {
+    entries: Vec<(String, AppDeliveryOverride)>,
+    lower_map: HashMap<String, AppDeliveryOverride>,
+}
+
+impl AppProfileMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&mut self, app_id: impl Into<String>, mode: AppDeliveryOverride) -> bool {
+        let trimmed = app_id.into().trim().to_string();
+        let lower = normalize_app_id(&trimmed);
+        if lower.is_empty() {
+            return false;
+        }
+        if self.lower_map.get(&lower) == Some(&mode) {
+            return false;
+        }
+        if self.lower_map.insert(lower.clone(), mode).is_some() {
+            if let Some(slot) = self
+                .entries
+                .iter_mut()
+                .find(|(k, _)| normalize_app_id(k) == lower)
+            {
+                slot.1 = mode;
+            }
+        } else {
+            self.entries.push((trimmed, mode));
+        }
+        true
+    }
+
+    pub fn remove(&mut self, app_id: &str) -> bool {
+        let lower = normalize_app_id(app_id);
+        if self.lower_map.remove(&lower).is_none() {
+            return false;
+        }
+        self.entries.retain(|(k, _)| normalize_app_id(k) != lower);
+        true
+    }
+
+    pub fn get(&self, app_id: &str) -> Option<AppDeliveryOverride> {
+        let lower = normalize_app_id(app_id);
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(&exact) = self.lower_map.get(&lower) {
+            return Some(exact);
+        }
+        let mut best: Option<(usize, AppDeliveryOverride)> = None;
+        for (pattern, mode) in &self.entries {
+            let p_low = normalize_app_id(pattern);
+            if let Some(prefix) = p_low.strip_suffix('*')
+                && !prefix.is_empty()
+                && lower.starts_with(prefix)
+                && best.is_none_or(|(best_len, _)| prefix.len() > best_len)
+            {
+                best = Some((prefix.len(), *mode));
+            }
+        }
+        best.map(|(_, m)| m)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, AppDeliveryOverride)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), *v))
+    }
+
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.lower_map == other.lower_map
+    }
+
+    pub fn parse_ini(text: &str) -> Self {
+        let mut map = Self::new();
+        for raw in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some(eq) = line.find('=')
+                && eq > 0
+                && let Some(mode) = AppDeliveryOverride::from_ini(&line[eq + 1..])
+            {
+                map.set(&line[..eq], mode);
+            }
+        }
+        map
+    }
+
+    pub fn format_text(&self) -> String {
+        self.entries
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_ini()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn format_file(&self) -> String {
+        let mut lines = Vec::with_capacity(self.entries.len() + 1);
+        lines.push(
+            "# seamora-key per-application delivery overrides (app_id=Direct|GuardChar|Clipboard; trailing * allowed)"
+                .to_string(),
+        );
+        for (k, v) in &self.entries {
+            lines.push(format!("{k}={}", v.as_ini()));
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    }
+}

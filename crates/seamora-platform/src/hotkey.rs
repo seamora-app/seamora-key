@@ -1,11 +1,26 @@
+use std::collections::HashMap;
+
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{Error, GlobalHotKeyManager};
-use seamora_core::hotkey::HotkeySpec;
+use seamora_core::hotkey::{ActionHotkeySpec, HotkeyKey, HotkeySpec};
 
 use crate::traits::HotkeyRegisterError;
 
+/// Named global hotkey slots managed by `PlatformHotkeyManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeySlot {
+    ToggleMode,
+    OpenConverter,
+    QuickConvert,
+}
+
 /// Convert a valid `HotkeySpec` into a `global-hotkey` `HotKey`.
 pub fn spec_to_hotkey(spec: HotkeySpec) -> Option<HotKey> {
+    action_spec_to_hotkey(ActionHotkeySpec::from_letter_spec(spec))
+}
+
+/// Convert a valid `ActionHotkeySpec` (letters `A..=Z` or `F1..=F12`) into a `global-hotkey` `HotKey`.
+pub fn action_spec_to_hotkey(spec: ActionHotkeySpec) -> Option<HotKey> {
     if !spec.is_valid() {
         return None;
     }
@@ -19,8 +34,33 @@ pub fn spec_to_hotkey(spec: HotkeySpec) -> Option<HotKey> {
     if spec.shift {
         mods |= Modifiers::SHIFT;
     }
-    let code = letter_to_code(spec.key)?;
+    let code = key_to_code(spec.key)?;
     Some(HotKey::new(Some(mods), code))
+}
+
+fn key_to_code(key: HotkeyKey) -> Option<Code> {
+    match key {
+        HotkeyKey::Letter(c) => letter_to_code(c),
+        HotkeyKey::Function(n) => function_to_code(n),
+    }
+}
+
+fn function_to_code(n: u8) -> Option<Code> {
+    Some(match n {
+        1 => Code::F1,
+        2 => Code::F2,
+        3 => Code::F3,
+        4 => Code::F4,
+        5 => Code::F5,
+        6 => Code::F6,
+        7 => Code::F7,
+        8 => Code::F8,
+        9 => Code::F9,
+        10 => Code::F10,
+        11 => Code::F11,
+        12 => Code::F12,
+        _ => return None,
+    })
 }
 
 fn letter_to_code(c: char) -> Option<Code> {
@@ -55,11 +95,11 @@ fn letter_to_code(c: char) -> Option<Code> {
     })
 }
 
-/// Manages a single OS-registered custom toggle hotkey with atomic rollback on registration failure.
-/// Must be constructed and used on the main UI thread (required by macOS Carbon and Windows message loop).
+/// Manages OS-registered global hotkeys (toggle mode + converter shortcuts) with atomic rollback
+/// on registration failure. Must be constructed and used on the main UI thread.
 pub struct PlatformHotkeyManager {
     manager: GlobalHotKeyManager,
-    active: Option<(HotkeySpec, HotKey)>,
+    slots: HashMap<HotkeySlot, (ActionHotkeySpec, HotKey)>,
 }
 
 impl PlatformHotkeyManager {
@@ -67,40 +107,75 @@ impl PlatformHotkeyManager {
         let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
         Ok(Self {
             manager,
-            active: None,
+            slots: HashMap::new(),
         })
     }
 
     pub fn active(&self) -> Option<HotkeySpec> {
-        self.active.map(|(spec, _)| spec)
+        self.slots
+            .get(&HotkeySlot::ToggleMode)
+            .and_then(|(spec, _)| spec.as_letter_spec())
     }
 
     pub fn active_id(&self) -> Option<u32> {
-        self.active.map(|(_, hk)| hk.id())
+        self.slots
+            .get(&HotkeySlot::ToggleMode)
+            .map(|(_, hk)| hk.id())
     }
 
-    /// Register `spec`, releasing any previous hotkey. On failure, restores the previous hotkey.
+    pub fn slot_for_id(&self, id: u32) -> Option<HotkeySlot> {
+        self.slots
+            .iter()
+            .find(|(_, (_, hk))| hk.id() == id)
+            .map(|(&slot, _)| slot)
+    }
+
+    /// Register the custom mode-toggle shortcut (`HotkeySlot::ToggleMode`).
     pub fn register(&mut self, spec: HotkeySpec) -> Result<(), HotkeyRegisterError> {
-        if self.active.is_some_and(|(cur, _)| cur == spec) {
+        self.register_slot(
+            HotkeySlot::ToggleMode,
+            ActionHotkeySpec::from_letter_spec(spec),
+        )
+    }
+
+    /// Unregister the custom mode-toggle shortcut (`HotkeySlot::ToggleMode`).
+    pub fn unregister(&mut self) {
+        self.unregister_slot(HotkeySlot::ToggleMode);
+    }
+
+    /// Register `spec` in `slot`, releasing any previous hotkey in that slot with rollback on failure.
+    pub fn register_slot(
+        &mut self,
+        slot: HotkeySlot,
+        spec: ActionHotkeySpec,
+    ) -> Result<(), HotkeyRegisterError> {
+        if self.slots.get(&slot).is_some_and(|(cur, _)| *cur == spec) {
             return Ok(());
         }
-        let Some(new_hk) = spec_to_hotkey(spec) else {
+        if self
+            .slots
+            .iter()
+            .any(|(&other, (other_spec, _))| other != slot && *other_spec == spec)
+        {
+            return Err(HotkeyRegisterError::AlreadyRegistered);
+        }
+        let Some(new_hk) = action_spec_to_hotkey(spec) else {
             return Err(HotkeyRegisterError::OsError(-1));
         };
-        let previous = self.active.take();
+        let previous = self.slots.remove(&slot);
         if let Some((_, prev_hk)) = previous {
             let _ = self.manager.unregister(prev_hk);
         }
         match self.manager.register(new_hk) {
             Ok(()) => {
-                self.active = Some((spec, new_hk));
+                self.slots.insert(slot, (spec, new_hk));
                 Ok(())
             }
             Err(err) => {
                 if let Some((prev_spec, prev_hk)) = previous
                     && self.manager.register(prev_hk).is_ok()
                 {
-                    self.active = Some((prev_spec, prev_hk));
+                    self.slots.insert(slot, (prev_spec, prev_hk));
                 }
                 match err {
                     Error::AlreadyRegistered(_) => Err(HotkeyRegisterError::AlreadyRegistered),
@@ -113,8 +188,14 @@ impl PlatformHotkeyManager {
         }
     }
 
-    pub fn unregister(&mut self) {
-        if let Some((_, hk)) = self.active.take() {
+    pub fn unregister_slot(&mut self, slot: HotkeySlot) {
+        if let Some((_, hk)) = self.slots.remove(&slot) {
+            let _ = self.manager.unregister(hk);
+        }
+    }
+
+    pub fn unregister_all(&mut self) {
+        for (_, (_, hk)) in self.slots.drain() {
             let _ = self.manager.unregister(hk);
         }
     }
@@ -122,6 +203,6 @@ impl PlatformHotkeyManager {
 
 impl Drop for PlatformHotkeyManager {
     fn drop(&mut self) {
-        self.unregister();
+        self.unregister_all();
     }
 }

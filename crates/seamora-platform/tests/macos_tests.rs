@@ -104,7 +104,41 @@ fn delivery_mode_matches_browsers_and_keeps_safari_webapps_direct() {
         delivery_mode_for_bundle(Some("com.apple.Terminal")),
         DeliveryMode::Direct
     );
+    assert_eq!(
+        delivery_mode_for_bundle(Some("com.vng.zalo")),
+        DeliveryMode::GuardChar
+    );
+    assert_eq!(
+        delivery_mode_for_bundle(Some("notion.id")),
+        DeliveryMode::GuardChar
+    );
+    assert_eq!(
+        delivery_mode_for_bundle(Some("com.figma.Desktop")),
+        DeliveryMode::GuardChar
+    );
+    assert_eq!(
+        delivery_mode_for_bundle(Some("com.jetbrains.intellij")),
+        DeliveryMode::GuardChar
+    );
     assert_eq!(delivery_mode_for_bundle(None), DeliveryMode::Direct);
+
+    // Per-app profile override and global always_use_clipboard priority
+    use seamora_core::app_rules::AppDeliveryOverride;
+    use seamora_core::settings::Options;
+    use seamora_platform::macos::context::resolve_delivery_mode;
+
+    let mut opts = Options::defaults();
+    opts.always_use_clipboard = true;
+    opts.app_profiles
+        .set("com.apple.Terminal", AppDeliveryOverride::Direct);
+    assert_eq!(
+        resolve_delivery_mode(Some("com.apple.Terminal"), &opts),
+        DeliveryMode::Direct
+    );
+    assert_eq!(
+        resolve_delivery_mode(Some("com.google.Chrome"), &opts),
+        DeliveryMode::Clipboard
+    );
 }
 
 #[test]

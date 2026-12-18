@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::legacy_tables::{CP1258_HIGH, TCVN, TCVN_UPPER_BASE, VISCII};
+use crate::orthography;
 use crate::viet::{self, ROWS};
 
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -408,6 +409,471 @@ pub fn encode(unicode: &str, target: Charset) -> Result<String, ConvertError> {
 
 pub fn convert_text(text: &str, source: Charset, target: Charset) -> Result<String, ConvertError> {
     encode(&decode(text, source)?, target)
+}
+
+/// Lossless-fallback encoder for live keystroke injection (P0.1): never fails mid-word even if
+/// an unusual character cannot be represented in legacy `CP1258`.
+pub fn encode_for_typing(unicode: &str, target: Charset) -> String {
+    if target == Charset::UnicodeNfc {
+        return unicode.to_string();
+    }
+    match encode(unicode, target) {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            let mut out = String::with_capacity(unicode.len() * 2);
+            let mut buf = [0u8; 4];
+            for ch in unicode.chars() {
+                let slice = ch.encode_utf8(&mut buf);
+                match encode(slice, target) {
+                    Ok(part) => out.push_str(&part),
+                    Err(_) => out.push(ch),
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Case transformation applied during text/clipboard/file conversion (P0.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CaseTransform {
+    #[default]
+    Keep,
+    Uppercase,
+    Lowercase,
+    SentenceCase,
+    TitleCase,
+}
+
+impl CaseTransform {
+    pub const ALL: [CaseTransform; 5] = [
+        CaseTransform::Keep,
+        CaseTransform::Uppercase,
+        CaseTransform::Lowercase,
+        CaseTransform::SentenceCase,
+        CaseTransform::TitleCase,
+    ];
+}
+
+/// Transform Vietnamese Unicode letter casing according to `mode`.
+pub fn transform_case(text: &str, mode: CaseTransform) -> String {
+    if mode == CaseTransform::Keep || text.is_empty() {
+        return text.to_string();
+    }
+    let normalized: String = text.nfc().collect();
+    match mode {
+        CaseTransform::Keep => normalized,
+        CaseTransform::Uppercase => normalized.to_uppercase(),
+        CaseTransform::Lowercase => normalized.to_lowercase(),
+        CaseTransform::SentenceCase => {
+            let mut out = String::with_capacity(normalized.len());
+            let mut at_sentence_start = true;
+            for ch in normalized.chars() {
+                if ch.is_alphabetic() {
+                    if at_sentence_start {
+                        for uc in ch.to_uppercase() {
+                            out.push(uc);
+                        }
+                        at_sentence_start = false;
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                    if matches!(ch, '.' | '!' | '?' | '\n' | '\r') {
+                        at_sentence_start = true;
+                    } else if !ch.is_whitespace()
+                        && !matches!(
+                            ch,
+                            '"' | '\'' | '(' | '[' | '{' | '“' | '‘' | '«' | '-' | '—'
+                        )
+                    {
+                        at_sentence_start = false;
+                    }
+                }
+            }
+            out
+        }
+        CaseTransform::TitleCase => {
+            let mut out = String::with_capacity(normalized.len());
+            let mut at_word_start = true;
+            for ch in normalized.chars() {
+                if ch.is_alphabetic() {
+                    if at_word_start {
+                        for uc in ch.to_uppercase() {
+                            out.push(uc);
+                        }
+                        at_word_start = false;
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                    at_word_start = ch.is_whitespace()
+                        || matches!(
+                            ch,
+                            '-' | '/'
+                                | '\\'
+                                | '('
+                                | '['
+                                | '{'
+                                | '"'
+                                | '\''
+                                | '“'
+                                | '‘'
+                                | '.'
+                                | ','
+                                | ':'
+                                | ';'
+                        );
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Strip all Vietnamese diacritics, vowel marks, and `đ`/`Đ` → `d`/`D`.
+pub fn strip_diacritics(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.nfc() {
+        match ch {
+            'đ' => out.push('d'),
+            'Đ' => out.push('D'),
+            '\u{0300}'..='\u{036F}' => {}
+            _ => {
+                if let Some((row, _)) = viet::info(ch) {
+                    let base = match row {
+                        0..=2 => 'a',
+                        3..=4 => 'e',
+                        5 => 'i',
+                        6..=8 => 'o',
+                        9..=10 => 'u',
+                        11 => 'y',
+                        _ => ch,
+                    };
+                    if ch.is_uppercase() {
+                        out.push(base.to_ascii_uppercase());
+                    } else {
+                        out.push(base);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_vietnamese_letter(c: char) -> bool {
+    matches!(c, 'đ' | 'Đ') || viet::info(c).is_some()
+}
+
+fn is_common_non_ascii_punct(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}'
+            | '–'
+            | '—'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '…'
+            | '•'
+            | '«'
+            | '»'
+            | '°'
+            | '±'
+            | '×'
+            | '÷'
+            | '²'
+            | '³'
+            | '₫'
+            | '€'
+    )
+}
+
+fn trim_outer_ascii_punct(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        c.is_ascii_punctuation() || matches!(c, '“' | '”' | '‘' | '’' | '«' | '»' | '…' | '–' | '—')
+    })
+}
+
+fn score_decoded_vietnamese(
+    raw: &str,
+    decoded: &str,
+    candidate: Charset,
+) -> (i32, usize, usize, usize) {
+    let mut valid_marked_words = 0usize;
+    let mut invalid_marked_words = 0usize;
+    let mut high_viet_produced = 0usize;
+    let mut leftover_high_non_viet = 0usize;
+
+    for ch in decoded.chars() {
+        let code = ch as u32;
+        if code >= 0x80 {
+            if is_vietnamese_letter(ch) {
+                if code > 0xFF {
+                    high_viet_produced += 1;
+                }
+            } else if !is_common_non_ascii_punct(ch) {
+                leftover_high_non_viet += 1;
+            }
+        }
+    }
+
+    for raw_tok in decoded.split_whitespace() {
+        let word = trim_outer_ascii_punct(raw_tok);
+        if word.is_empty() {
+            continue;
+        }
+        if word.is_ascii() {
+            continue;
+        }
+        if orthography::has_vietnamese_mark(word) && orthography::can_be_vietnamese_syllable(word) {
+            valid_marked_words += 1;
+        } else if word
+            .chars()
+            .any(|c| !c.is_ascii() && !is_common_non_ascii_punct(c))
+        {
+            invalid_marked_words += 1;
+        }
+    }
+
+    let mut score = (valid_marked_words as i32) * 14
+        - (invalid_marked_words as i32) * 12
+        - (leftover_high_non_viet as i32) * 16;
+
+    if matches!(candidate, Charset::VniWindows | Charset::Cp1258) {
+        let shrunk = raw.chars().count().saturating_sub(decoded.chars().count());
+        if shrunk > 0 && valid_marked_words > 0 {
+            score += (shrunk as i32) * 5;
+        }
+    }
+    if candidate != Charset::UnicodeNfc && high_viet_produced > 0 && valid_marked_words > 0 {
+        score += (high_viet_produced as i32) * 2;
+    }
+
+    (
+        score,
+        valid_marked_words,
+        invalid_marked_words,
+        leftover_high_non_viet,
+    )
+}
+
+fn looks_like_viqr(text: &str) -> bool {
+    let Ok(decoded) = decode(text, Charset::Viqr) else {
+        return false;
+    };
+    if decoded == text {
+        return false;
+    }
+    let mut strong_viqr_words = 0usize;
+    let mut valid_marked = 0usize;
+    let mut invalid_marked = 0usize;
+    for (raw_tok, dec_tok) in text.split_whitespace().zip(decoded.split_whitespace()) {
+        if raw_tok == dec_tok {
+            continue;
+        }
+        let word = trim_outer_ascii_punct(dec_tok);
+        if word.is_empty() {
+            continue;
+        }
+        if orthography::has_vietnamese_mark(word) && orthography::can_be_vietnamese_syllable(word) {
+            valid_marked += 1;
+            let raw_lower = raw_tok.to_ascii_lowercase();
+            let has_strong_marker = raw_lower.contains("a^")
+                || raw_lower.contains("e^")
+                || raw_lower.contains("o^")
+                || raw_lower.contains("a(")
+                || raw_lower.contains("o+")
+                || raw_lower.contains("u+")
+                || raw_lower.starts_with("dd")
+                || raw_lower.contains('~')
+                || raw_lower.contains('`');
+            if has_strong_marker {
+                strong_viqr_words += 1;
+            }
+        } else {
+            invalid_marked += 1;
+        }
+    }
+    (strong_viqr_words >= 1 && valid_marked >= invalid_marked)
+        || (valid_marked >= 2 && invalid_marked == 0)
+}
+
+/// Auto-detect the most likely Vietnamese encoding among the 7 supported charsets.
+/// Returns `None` when the text is plain ASCII with no Vietnamese encoding markers.
+pub fn detect_charset(text: &str) -> Option<Charset> {
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0300}'..='\u{0303}' | '\u{0306}' | '\u{0309}' | '\u{031B}' | '\u{0323}'
+        )
+    }) {
+        return Some(Charset::UnicodeNfd);
+    }
+    if text
+        .chars()
+        .any(|c| (c as u32) > 0xFF && is_vietnamese_letter(c))
+    {
+        return Some(Charset::UnicodeNfc);
+    }
+    let has_non_ascii_non_punct = text
+        .chars()
+        .any(|c| !c.is_ascii() && !is_common_non_ascii_punct(c));
+    if !has_non_ascii_non_punct {
+        return looks_like_viqr(text).then_some(Charset::Viqr);
+    }
+
+    // Latin-1 range non-ASCII text: if already clean Unicode NFC (zero invalid/leftover chars),
+    // prefer Unicode NFC unless a multi-char legacy encoding (VNI/CP1258) or TCVN3 scores higher.
+    let (_, nfc_valid, nfc_invalid, nfc_leftover) =
+        score_decoded_vietnamese(text, text, Charset::UnicodeNfc);
+    if nfc_valid > 0 && nfc_invalid == 0 && nfc_leftover == 0 {
+        return Some(Charset::UnicodeNfc);
+    }
+
+    // Tie-break priority reflects real-world Vietnamese legacy document prevalence.
+    const CANDIDATES: [Charset; 5] = [
+        Charset::Tcvn3,
+        Charset::VniWindows,
+        Charset::Cp1258,
+        Charset::Viscii,
+        Charset::UnicodeNfc,
+    ];
+    let mut best: Option<(Charset, i32)> = None;
+    for candidate in CANDIDATES {
+        let Ok(decoded) = decode(text, candidate) else {
+            continue;
+        };
+        let (score, valid, _, _) = score_decoded_vietnamese(text, &decoded, candidate);
+        if valid == 0 {
+            continue;
+        }
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((candidate, score));
+        }
+    }
+    best.map(|(cs, _)| cs)
+}
+
+/// Full conversion pipeline options for text, clipboard, and batch file conversion (P0.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvertOptions {
+    /// `None` enables automatic source charset detection (fallback `UnicodeNfc` for plain ASCII).
+    pub source: Option<Charset>,
+    pub target: Charset,
+    pub strip_diacritics: bool,
+    pub case_transform: CaseTransform,
+}
+
+impl Default for ConvertOptions {
+    fn default() -> Self {
+        Self {
+            source: None,
+            target: Charset::UnicodeNfc,
+            strip_diacritics: false,
+            case_transform: CaseTransform::Keep,
+        }
+    }
+}
+
+/// Conversion output alongside the resolved source charset (useful when `source` was `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertResult {
+    pub text: String,
+    pub resolved_source: Charset,
+}
+
+pub fn convert_text_with_options(
+    text: &str,
+    opts: ConvertOptions,
+) -> Result<ConvertResult, ConvertError> {
+    let resolved_source = opts
+        .source
+        .or_else(|| detect_charset(text))
+        .unwrap_or(Charset::UnicodeNfc);
+    let mut unicode = decode(text, resolved_source)?;
+    if opts.strip_diacritics {
+        unicode = strip_diacritics(&unicode);
+    }
+    if opts.case_transform != CaseTransform::Keep {
+        unicode = transform_case(&unicode, opts.case_transform);
+    }
+    let out = encode(&unicode, opts.target)?;
+    Ok(ConvertResult {
+        text: out,
+        resolved_source,
+    })
+}
+
+pub fn convert_bytes_with_options(
+    bytes: &[u8],
+    opts: ConvertOptions,
+) -> Result<(Vec<u8>, Charset), ConvertError> {
+    let text = match opts.source {
+        Some(src) if src.is_unicode() || has_bom(bytes) => read_unicode(bytes)?,
+        Some(_) => latin1_to_string(bytes),
+        None => {
+            if has_bom(bytes) {
+                read_unicode(bytes)?
+            } else {
+                match std::str::from_utf8(bytes) {
+                    Ok(utf8) => utf8.to_string(),
+                    Err(_) => latin1_to_string(bytes),
+                }
+            }
+        }
+    };
+    let res = convert_text_with_options(&text, opts)?;
+    let out = if opts.target.is_unicode() {
+        res.text.into_bytes()
+    } else {
+        string_to_latin1(&res.text)?
+    };
+    Ok((out, res.resolved_source))
+}
+
+pub fn convert_file_with_options(
+    input: &Path,
+    output: &Path,
+    opts: ConvertOptions,
+) -> Result<Charset, ConvertError> {
+    if same_path(input, output) {
+        return Err(ConvertError::SameSourceAndDestination);
+    }
+    let meta = fs::metadata(input)?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(ConvertError::FileTooLarge(meta.len()));
+    }
+    let raw = fs::read(input)?;
+    let (data, resolved) = convert_bytes_with_options(&raw, opts)?;
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".seamora-convert-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+    let write_res = fs::write(&tmp, &data).and_then(|()| fs::rename(&tmp, output));
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res?;
+    Ok(resolved)
 }
 
 fn has_bom(b: &[u8]) -> bool {

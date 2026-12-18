@@ -1155,3 +1155,90 @@ pub fn is_english_word_token_ext(
     }
     false
 }
+
+/// User-maintained personal exception / English / technical word dictionary (`user_english.txt`, P1.5).
+/// Words in this list are treated as English/non-Vietnamese and never receive Vietnamese diacritics.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserDictionary {
+    entries: Vec<String>,
+    lower_set: HashSet<String>,
+}
+
+impl UserDictionary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, word: impl Into<String>) -> bool {
+        let trimmed = word.into().trim().to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.is_empty() || !self.lower_set.insert(lower) {
+            return false;
+        }
+        self.entries.push(trimmed);
+        true
+    }
+
+    pub fn remove(&mut self, word: &str) -> bool {
+        let lower = word.trim().to_ascii_lowercase();
+        if !self.lower_set.remove(&lower) {
+            return false;
+        }
+        self.entries.retain(|w| w.to_ascii_lowercase() != lower);
+        true
+    }
+
+    pub fn contains(&self, word: &str) -> bool {
+        if self.lower_set.is_empty() {
+            return false;
+        }
+        let lower = word.trim().to_ascii_lowercase();
+        !lower.is_empty() && self.lower_set.contains(&lower)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(String::as_str)
+    }
+
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.lower_set == other.lower_set
+    }
+
+    pub fn parse_text(text: &str) -> Self {
+        let mut dict = Self::new();
+        for raw in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            dict.insert(line);
+        }
+        dict
+    }
+
+    pub fn format_text(&self) -> String {
+        self.entries.join("\n")
+    }
+
+    pub fn format_file(&self) -> String {
+        let mut lines = Vec::with_capacity(self.entries.len() + 1);
+        lines.push(
+            "# seamora-key personal exception dictionary (one word per line; kept literal without Vietnamese accents)"
+                .to_string(),
+        );
+        for w in &self.entries {
+            lines.push(w.clone());
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    }
+}

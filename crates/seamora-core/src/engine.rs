@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use crate::english;
 use crate::model::{
     OwnedTypingOptions, RawKeyMeta, ShortcutMap, TypingContext, TypingOptions, WordState,
-    apply_shortcut_case,
+    expand_shortcut_value,
 };
 use crate::orthography;
 use crate::rules::{RuleBook, RuleStage};
@@ -225,7 +225,25 @@ impl Engine {
                             .map(|exp| (self.st.word.as_str(), exp))
                     }) {
                 expanded_shortcut = true;
-                apply_shortcut_case(trigger, expansion)
+                expand_shortcut_value(trigger, expansion, options.now)
+            } else if options.auto_english
+                && !self.st.english_word
+                && !self.st.shortcut_applied
+                && options.user_english.is_some_and(|dict| {
+                    dict.contains(&self.st.raw)
+                        || (self.st.had_repeat_undo && dict.contains(&self.st.full_raw))
+                })
+            {
+                restored_english = true;
+                if self.st.had_repeat_undo
+                    && options
+                        .user_english
+                        .is_some_and(|d| d.contains(&self.st.full_raw))
+                {
+                    self.st.full_raw.clone()
+                } else {
+                    self.st.raw.clone()
+                }
             } else if self.st.pending_deferred_english
                 && self
                     .st
@@ -568,7 +586,17 @@ impl Engine {
         self.st.full_raw = remaining_full;
         self.st.full_raw_meta = remaining_full_meta;
         self.st.had_repeat_undo = had_undo;
-        if english::is_english_word_token(&remaining_raw, &self.st.word, self.last_options.method) {
+        if self
+            .last_options
+            .user_english
+            .as_ref()
+            .is_some_and(|d| d.contains(&remaining_raw))
+            || english::is_english_word_token(
+                &remaining_raw,
+                &self.st.word,
+                self.last_options.method,
+            )
+        {
             self.st.pending_deferred_english = true;
             let restored = if had_undo {
                 english::choose_english_restore(&remaining_raw, &self.st.full_raw).to_string()

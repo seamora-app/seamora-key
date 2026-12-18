@@ -1,7 +1,11 @@
+pub mod apps;
+pub mod clipboard;
+pub mod conflicts;
 pub mod hook;
 pub mod hotkey;
 pub mod logger;
 pub mod paths;
+pub mod time;
 pub mod traits;
 
 #[cfg(target_os = "macos")]
@@ -17,7 +21,9 @@ use seamora_core::hotkey::{HotkeySpec, TargetOs};
 use seamora_core::os_hotkeys::{HotkeyAdvice, MacOsHotkeys, WindowsHotkeys};
 use seamora_core::settings::{SettingsStore, StartupAdapter};
 
-use crate::traits::{HookEventSink, PermissionStatus, TextInjectError, TextInjector};
+use crate::traits::{
+    HookEventSink, PermissionStatus, SecureInputInfo, TextInjectError, TextInjector,
+};
 
 /// Cross-platform single-instance lock guard.
 pub struct SingleInstanceGuard {
@@ -164,11 +170,58 @@ pub fn prompt_accessibility_permission() -> bool {
     }
 }
 
-/// Configure platform dock/background behavior on the main UI thread.
+/// Returns `true` when the current process runs with Administrator privileges (Windows only;
+/// returns `false` on macOS/other platforms).
+pub fn is_process_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::elevation::is_process_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Relaunch the current binary with Windows UAC Administrator elevation (`ShellExecuteW` `"runas"`).
+/// Returns an unsupported error on non-Windows platforms.
+pub fn restart_as_admin(tray_mode: bool) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::elevation::restart_as_admin(tray_mode)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tray_mode;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Administrator relaunch is only supported on Windows.",
+        ))
+    }
+}
+
+/// Configure platform dock/background behavior and sleep/wake observers on the main UI thread.
 pub fn configure_background_app_on_main_thread() {
     #[cfg(target_os = "macos")]
     {
         macos::dock::set_activation_policy_accessory();
+        macos::hook::register_wake_observers_on_main_thread();
+    }
+}
+
+/// Configure a transient V/E mode HUD window to be click-through and non-activating (P2.2).
+pub fn configure_hud_window_on_main_thread(title: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::dock::configure_hud_window(title);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::window::configure_hud_window(title);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = title;
     }
 }
 
@@ -225,15 +278,24 @@ impl PlatformInputHook {
         }
     }
 
-    /// Refresh frontmost app / input source cache on the main UI thread (required on macOS).
-    /// Returns `Some((app_id, excluded, mode_changed))` whenever the active external app or its
-    /// Smart Switch / exclusion state changed.
-    pub fn refresh_context_on_main_thread(&self) -> Option<(String, bool, bool)> {
+    /// Refresh frontmost app / input source / Secure Input cache and verify tap health on the main UI thread (macOS).
+    /// Returns `Some((app_id, excluded, mode_changed, secure_input_blocker))` whenever state changes.
+    pub fn refresh_context_on_main_thread(
+        &self,
+    ) -> Option<(String, bool, bool, Option<SecureInputInfo>)> {
         #[cfg(target_os = "macos")]
         {
+            self.hook.verify_tap_alive();
             self.app_ctx
                 .refresh_on_main_thread(&self.settings)
-                .map(|sw| (sw.app_id, sw.excluded, sw.mode_changed))
+                .map(|sw| {
+                    (
+                        sw.app_id,
+                        sw.excluded,
+                        sw.mode_changed,
+                        sw.secure_input_blocker,
+                    )
+                })
         }
         #[cfg(not(target_os = "macos"))]
         {

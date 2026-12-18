@@ -254,3 +254,33 @@ fn windows_and_macos_conflict_tables() {
         HotkeyText::turned_off(hk("Ctrl+C"), TargetOs::Windows, true, true).contains("essential")
     );
 }
+
+#[test]
+fn p0_action_hotkey_spec_supports_letters_and_function_keys() {
+    use seamora_core::hotkey::{ActionHotkeySpec, HotkeyKey};
+
+    let f6 = ActionHotkeySpec::DEFAULT_OPEN_CONVERTER;
+    assert_eq!(f6.to_ini(), "Ctrl+Shift+F6");
+    assert_eq!(f6.display_for(TargetOs::Windows), "Ctrl + Shift + F6");
+    assert_eq!(ActionHotkeySpec::try_parse("ctrl + shift + f6"), Some(f6));
+    assert!(f6.as_letter_spec().is_none());
+
+    let f9_mac = ActionHotkeySpec::default_quick_convert_for(TargetOs::MacOs);
+    assert_eq!(f9_mac.display_for(TargetOs::MacOs), "Option + Shift + F9");
+    assert_eq!(f9_mac.to_ini(), "Alt+Shift+F9");
+    assert_eq!(
+        ActionHotkeySpec::try_parse("Option + Shift + F9"),
+        Some(f9_mac)
+    );
+
+    let letter = ActionHotkeySpec::try_parse("Ctrl+Alt+C").unwrap();
+    assert_eq!(letter.key, HotkeyKey::Letter('C'));
+    assert_eq!(letter.as_letter_spec(), Some(hk("Ctrl+Alt+C")));
+
+    for bad in ["F6", "Shift+F6", "Ctrl+F0", "Ctrl+F13", "Alt+F9+F6", ""] {
+        assert!(
+            ActionHotkeySpec::try_parse(bad).is_none(),
+            "should reject [{bad}]"
+        );
+    }
+}

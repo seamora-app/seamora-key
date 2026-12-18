@@ -14,6 +14,18 @@ pub enum DeliveryMode {
     Direct,
     /// Browsers, Electron, Spotlight, Office: GuardChar (`U+202F`) + Backspace x (N + 1) + Unicode characters.
     GuardChar,
+    /// Clipboard-assisted paste fallback for legacy Win32/Java/VB6 apps (HTKK, MISA, Citrix, etc.).
+    Clipboard,
+}
+
+impl DeliveryMode {
+    pub fn from_override(ov: seamora_core::app_rules::AppDeliveryOverride) -> Self {
+        match ov {
+            seamora_core::app_rules::AppDeliveryOverride::Direct => DeliveryMode::Direct,
+            seamora_core::app_rules::AppDeliveryOverride::GuardChar => DeliveryMode::GuardChar,
+            seamora_core::app_rules::AppDeliveryOverride::Clipboard => DeliveryMode::Clipboard,
+        }
+    }
 }
 
 /// OS input interception permission state (primarily relevant on macOS).
@@ -24,11 +36,26 @@ pub enum PermissionStatus {
     NeedsInputMonitoring,
 }
 
+/// Diagnostic details for macOS Secure Event Input locks (P1.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecureInputInfo {
+    /// Human-readable name (or bundle ID / PID) of the process holding Secure Input.
+    pub app_name: String,
+    /// Process identifier (`kCGSSessionSecureInputPID`).
+    pub pid: i32,
+    /// `true` when the locking process is NOT the current frontmost application (stuck background lock).
+    pub is_background_stuck: bool,
+}
+
 /// Events pushed from the background platform hook thread to the UI / application controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookEvent {
     ModeToggled,
     FrontmostAppChanged { app_id: String, excluded: bool },
+    ElevationRequired { app_id: String },
+    ElevationCleared,
+    SecureInputBlocked(Option<SecureInputInfo>),
+    EscRestoredWord(String),
     InjectionFailed,
     PermissionChanged(PermissionStatus),
     HookError(String),

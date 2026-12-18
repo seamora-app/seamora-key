@@ -38,6 +38,8 @@ impl AppConfig {
 /// Enforces a single active keyboard-hook instance across both editions on the same OS session.
 pub fn run(config: AppConfig) -> iced::Result {
     let silent = std::env::args().any(|a| a == "--tray");
+    let cli_portable = std::env::args().any(|a| a == "--portable");
+    seamora_platform::paths::init_portable_mode(cli_portable);
     let dialog_title = format!(
         "{} / {}",
         config.edition.display_name(false),

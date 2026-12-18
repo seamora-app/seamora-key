@@ -10,16 +10,13 @@ use seamora_core::i18n::{
     APP_VERSION, accessibility_banner, alt_modifier_label, hide_to_tray_label, hotkey_hint_label,
     open_system_settings_label, recheck_permission_label, start_to_tray_label, startup_label, t,
 };
-use seamora_core::settings::Options;
+use seamora_core::settings::{Options, ThemeMode};
 use seamora_core::viet::InputMethod;
-use seamora_platform::traits::PermissionStatus;
+use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
 use seamora_voice_api::{Edition, VoicePermissionStatus, VoiceStatus};
 
 use crate::app::Message;
-use crate::ui::theme::{
-    self, ACCENT_BLUE, DANGER_TEXT, FONT_BOLD, FONT_REGULAR, MODE_VI_RED, OK_TEXT, TEXT_DISABLED,
-    TEXT_MUTED, TEXT_PRIMARY, WARN_TEXT,
-};
+use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MainTab {
@@ -53,13 +50,30 @@ impl fmt::Display for MethodItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThemeItem {
+    mode: ThemeMode,
+    english: bool,
+}
+
+impl fmt::Display for ThemeItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self.mode {
+            ThemeMode::Light => t(self.english, "Sáng", "Light"),
+            ThemeMode::Dark => t(self.english, "Tối", "Dark"),
+            ThemeMode::System => t(self.english, "Hệ thống", "System"),
+        };
+        f.write_str(label)
+    }
+}
+
 const LETTERS: [char; 26] = [
     'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
     'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
 ];
 
-fn count_active_advanced(opts: &Options) -> usize {
-    [
+fn count_active_advanced(opts: &Options, os: TargetOs) -> usize {
+    let mut count = [
         opts.smart_switch,
         opts.quick_telex,
         opts.quick_start_consonant,
@@ -67,10 +81,49 @@ fn count_active_advanced(opts: &Options) -> usize {
         opts.allow_consonant_zfwj,
         opts.esc_restore,
         opts.auto_capitalize,
+        opts.always_use_clipboard,
+        opts.mode_hud,
+        opts.monochrome_tray_icon,
     ]
     .into_iter()
     .filter(|&v| v)
-    .count()
+    .count();
+    if os == TargetOs::Windows && opts.run_as_admin {
+        count += 1;
+    }
+    count
+}
+
+/// Minimal transient floating pill shown briefly when toggling VN/EN mode (P2.2).
+pub fn hud_view(vietnamese: bool, english: bool) -> Element<'static, Message> {
+    let pal = theme::p();
+    let (dot_color, code, label) = if vietnamese {
+        (
+            pal.mode_vi_red,
+            "VN",
+            t(english, "Tiếng Việt", "Vietnamese"),
+        )
+    } else {
+        (pal.accent_blue, "EN", t(english, "Tiếng Anh", "English"))
+    };
+
+    let content = row![
+        theme::color_dot(dot_color, 9.0),
+        text(code).size(13.5).font(FONT_BOLD).color(dot_color),
+        text("·").size(12.5).color(pal.text_muted),
+        text(label).size(13).font(FONT_BOLD).color(pal.text_primary),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding([6, 14])
+        .style(theme::hud_card_style)
+        .into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,35 +134,57 @@ pub fn view<'a>(
     startup_saved_notice: bool,
     active_tab: MainTab,
     permission: PermissionStatus,
+    elevation_required_app: Option<&'a str>,
+    secure_input_blocker: Option<&'a SecureInputInfo>,
+    competing_imes: &'a [String],
+    is_elevated: bool,
     voice_status: VoiceStatus,
     voice_permission: VoicePermissionStatus,
     error_text: Option<&'a str>,
 ) -> Element<'a, Message> {
+    let pal = theme::p();
     let en = opts.english_ui;
     let os = TargetOs::current();
 
     // -------------------------------------------------------------------------
-    // Header Bar: Brand + Version | Segmented Tabs (Cơ bản / Nâng cao [/ Giọng nói]) | Tools + VI/EN + About
+    // Header Bar: Brand + Version | Segmented Tabs | Tools + Theme + VI/EN + About
     // -------------------------------------------------------------------------
-    let version_pill = container(text(format!("v{APP_VERSION}")).size(11).color(TEXT_MUTED))
-        .padding([2, 8])
-        .style(theme::version_pill_style);
+    let version_pill = container(
+        text(format!("v{APP_VERSION}"))
+            .size(11)
+            .color(pal.text_muted),
+    )
+    .padding([2, 8])
+    .style(theme::version_pill_style);
 
-    let identity = row![
+    let mut identity = row![
         theme::app_mark(28.0),
         text(edition.display_name(en))
             .size(16.5)
             .font(FONT_BOLD)
-            .color(TEXT_PRIMARY),
+            .color(pal.text_primary),
         version_pill,
     ]
-    .spacing(9)
+    .spacing(8)
     .align_y(Alignment::Center);
+
+    if seamora_platform::paths::is_portable_mode() {
+        identity = identity.push(
+            container(
+                text("Portable")
+                    .size(10.5)
+                    .font(FONT_BOLD)
+                    .color(pal.ok_text),
+            )
+            .padding([2, 7])
+            .style(theme::auto_saved_pill_style),
+        );
+    }
 
     let is_general = active_tab == MainTab::General;
     let is_advanced = active_tab == MainTab::Advanced;
     let is_voice = active_tab == MainTab::Voice;
-    let adv_active_count = count_active_advanced(opts);
+    let adv_active_count = count_active_advanced(opts, os);
     let adv_tab_label = if adv_active_count > 0 {
         format!("{} ({adv_active_count})", t(en, "Nâng cao", "Advanced"))
     } else {
@@ -121,7 +196,7 @@ pub fn view<'a>(
             .size(12)
             .font(if is_general { FONT_BOLD } else { FONT_REGULAR }),
     )
-    .padding([4, 14])
+    .padding([4, 13])
     .style(theme::btn_segment(is_general))
     .on_press(Message::SetMainTab(MainTab::General));
 
@@ -130,7 +205,7 @@ pub fn view<'a>(
     } else {
         FONT_REGULAR
     }))
-    .padding([4, 14])
+    .padding([4, 13])
     .style(theme::btn_segment(is_advanced))
     .on_press(Message::SetMainTab(MainTab::Advanced));
 
@@ -141,7 +216,7 @@ pub fn view<'a>(
                 .size(12)
                 .font(if is_voice { FONT_BOLD } else { FONT_REGULAR }),
         )
-        .padding([4, 14])
+        .padding([4, 13])
         .style(theme::btn_segment(is_voice))
         .on_press(Message::SetMainTab(MainTab::Voice));
         nav_row = nav_row.push(tab_voice_btn);
@@ -149,10 +224,37 @@ pub fn view<'a>(
 
     let nav_tabs = container(nav_row).padding(2).style(theme::pill_track_style);
 
-    let convert_btn = button(text(t(en, "Chuyển mã →", "Convert →")).size(12))
-        .padding([5, 11])
+    let convert_btn = button(text(t(en, "Công cụ →", "Tools →")).size(12))
+        .padding([5, 10])
         .style(theme::btn_secondary)
         .on_press(Message::OpenConverter);
+
+    let theme_items = [
+        ThemeItem {
+            mode: ThemeMode::Light,
+            english: en,
+        },
+        ThemeItem {
+            mode: ThemeMode::Dark,
+            english: en,
+        },
+        ThemeItem {
+            mode: ThemeMode::System,
+            english: en,
+        },
+    ];
+    let selected_theme = ThemeItem {
+        mode: opts.theme_mode,
+        english: en,
+    };
+    let theme_picker = pick_list(theme_items, Some(selected_theme), |item| {
+        Message::SetThemeMode(item.mode)
+    })
+    .width(Length::Fixed(80.0))
+    .padding([4, 8])
+    .text_size(11.5)
+    .style(theme::flat_pick_list)
+    .menu_style(theme::flat_menu);
 
     // VI first (Vietnamese is the default interface language)
     let lang_vi_btn =
@@ -161,7 +263,7 @@ pub fn view<'a>(
                 .size(11.5)
                 .font(if !en { FONT_BOLD } else { FONT_REGULAR }),
         )
-        .padding([3, 9])
+        .padding([3, 8])
         .style(theme::btn_segment(!en))
         .on_press(Message::SetEnglishUi(false));
 
@@ -170,7 +272,7 @@ pub fn view<'a>(
             .size(11.5)
             .font(if en { FONT_BOLD } else { FONT_REGULAR }),
     )
-    .padding([3, 9])
+    .padding([3, 8])
     .style(theme::btn_segment(en))
     .on_press(Message::SetEnglishUi(true));
 
@@ -195,8 +297,8 @@ pub fn view<'a>(
             space::horizontal(),
             nav_tabs,
             space::horizontal(),
-            row![convert_btn, lang_pill, info_btn]
-                .spacing(8)
+            row![convert_btn, theme_picker, lang_pill, info_btn]
+                .spacing(6)
                 .align_y(Alignment::Center),
         ]
         .align_y(Alignment::Center),
@@ -215,7 +317,7 @@ pub fn view<'a>(
             row![
                 text(accessibility_banner(en))
                     .size(11.5)
-                    .color(DANGER_TEXT)
+                    .color(pal.danger_text)
                     .width(Length::Fill),
                 row![
                     button(text(open_system_settings_label(en)).size(11.5))
@@ -239,8 +341,113 @@ pub fn view<'a>(
         body_col = body_col.push(perm_box);
     }
 
+    if let Some(app_id) = elevation_required_app {
+        let elev_msg = if en {
+            format!(
+                "{app_id} runs with Administrator privileges. Restart as Administrator to type Vietnamese in elevated apps."
+            )
+        } else {
+            format!(
+                "{app_id} đang chạy quyền Quản trị (Admin). Khởi động lại ở quyền Quản trị để gõ tiếng Việt."
+            )
+        };
+        let elev_box = container(
+            row![
+                text(elev_msg)
+                    .size(11.5)
+                    .color(pal.danger_text)
+                    .width(Length::Fill),
+                button(text(t(en, "Khởi động lại quyền Admin", "Restart as Admin")).size(11.5))
+                    .padding([5, 11])
+                    .style(theme::btn_primary)
+                    .on_press(Message::RestartAsAdmin),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(theme::perm_banner_style);
+        body_col = body_col.push(elev_box);
+    }
+
+    if let Some(blocker) = secure_input_blocker {
+        let sec_msg = if blocker.is_background_stuck {
+            if en {
+                format!(
+                    "Background app {} is holding macOS Secure Input — macOS blocks Vietnamese typing in all apps until it releases the lock.",
+                    blocker.app_name
+                )
+            } else {
+                format!(
+                    "Ứng dụng chạy nền {} đang giữ khóa Secure Input — macOS chặn gõ tiếng Việt ở mọi ứng dụng cho tới khi gỡ kẹt.",
+                    blocker.app_name
+                )
+            }
+        } else if en {
+            format!(
+                "macOS Secure Input is active in {} — Vietnamese typing is safely paused in password fields.",
+                blocker.app_name
+            )
+        } else {
+            format!(
+                "Secure Input đang bật tại {} — bộ gõ tự tạm dừng an toàn cho ô mật khẩu.",
+                blocker.app_name
+            )
+        };
+        let sec_box = container(
+            row![
+                text(sec_msg)
+                    .size(11.5)
+                    .color(pal.warn_text)
+                    .width(Length::Fill),
+                button(text(t(en, "Hướng dẫn gỡ kẹt…", "How to fix…")).size(11))
+                    .padding([4, 9])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::ShowSecureInputHelp),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(theme::warn_banner_style);
+        body_col = body_col.push(sec_box);
+    }
+
+    if !competing_imes.is_empty() {
+        let names = competing_imes.join(", ");
+        let ime_msg = if en {
+            format!(
+                "Competing Vietnamese IME detected ({names}). Disable or exit it to prevent doubled letters or shortcut conflicts."
+            )
+        } else {
+            format!(
+                "Phát hiện bộ gõ tiếng Việt khác đang chạy ({names}). Nên tắt để tránh lặp chữ hoặc xung đột phím tắt."
+            )
+        };
+        let ime_box = container(
+            row![
+                text(ime_msg)
+                    .size(11.5)
+                    .color(pal.warn_text)
+                    .width(Length::Fill),
+                button(text(t(en, "Ẩn", "Dismiss")).size(11))
+                    .padding([4, 9])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::DismissImeConflictBanner),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(theme::warn_banner_style);
+        body_col = body_col.push(ime_box);
+    }
+
     if let Some(err) = error_text {
-        let err_box = container(text(err).size(11.5).color(DANGER_TEXT))
+        let err_box = container(text(err).size(11.5).color(pal.danger_text))
             .padding([7, 12])
             .width(Length::Fill)
             .style(theme::perm_banner_style);
@@ -249,7 +456,7 @@ pub fn view<'a>(
 
     let tab_content: Element<'a, Message> = match active_tab {
         MainTab::General => general_tab(opts, os, en),
-        MainTab::Advanced => advanced_tab(opts, en),
+        MainTab::Advanced => advanced_tab(opts, os, is_elevated, en),
         MainTab::Voice if edition.is_pro() => voice_tab(voice_status, voice_permission, en),
         MainTab::Voice => general_tab(opts, os, en),
     };
@@ -260,20 +467,20 @@ pub fn view<'a>(
     // -------------------------------------------------------------------------
     let (dot_color, status_color, status_label) = if startup_saved_notice {
         (
-            OK_TEXT,
-            OK_TEXT,
+            pal.ok_text,
+            pal.ok_text,
             t(en, "Đã lưu ngay mục khởi động", "Startup saved immediately"),
         )
     } else if save_enabled {
         (
-            WARN_TEXT,
-            WARN_TEXT,
+            pal.warn_text,
+            pal.warn_text,
             t(en, "Chưa lưu · Đang áp dụng", "Unsaved · Applied live"),
         )
     } else {
         (
-            OK_TEXT,
-            TEXT_MUTED,
+            pal.ok_text,
+            pal.text_muted,
             t(
                 en,
                 "Đã lưu · Thay đổi áp dụng ngay",
@@ -376,29 +583,31 @@ pub fn view<'a>(
 // =============================================================================
 
 fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Message> {
+    let pal = theme::p();
+
     // --- Left Column: Card 1 (Input & Encoding) + Card 2 (Switch Hotkeys) ---
     let input_header = container(
         text(t(en, "CẤU HÌNH GÕ", "INPUT"))
             .size(10.5)
             .font(FONT_BOLD)
-            .color(TEXT_MUTED),
+            .color(pal.text_muted),
     )
     .padding([7, 13]);
 
     let vi_dot_color = if opts.vietnamese {
-        MODE_VI_RED
+        pal.mode_vi_red
     } else {
         Color {
             a: 0.35,
-            ..MODE_VI_RED
+            ..pal.mode_vi_red
         }
     };
     let en_dot_color = if !opts.vietnamese {
-        ACCENT_BLUE
+        pal.accent_blue
     } else {
         Color {
             a: 0.35,
-            ..ACCENT_BLUE
+            ..pal.accent_blue
         }
     };
 
@@ -449,7 +658,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         row![
             text(t(en, "Chế độ gõ", "Input mode"))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             space::horizontal(),
             mode_segmented,
         ]
@@ -484,7 +693,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         row![
             text(t(en, "Kiểu gõ", "Input method"))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             space::horizontal(),
             pick_list(methods, Some(selected_method), |item| {
                 Message::SetMethod(item.method)
@@ -503,7 +712,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         row![
             text(t(en, "Bảng mã", "Encoding"))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             space::horizontal(),
             pick_list(
                 Charset::ALL.as_slice(),
@@ -538,46 +747,76 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
             text(t(en, "PHÍM TẮT CHUYỂN CHẾ ĐỘ", "SWITCH INPUT MODE"))
                 .size(10.5)
                 .font(FONT_BOLD)
-                .color(TEXT_MUTED),
+                .color(pal.text_muted),
             space::horizontal(),
-            text(hotkey_hint_label(os, en)).size(11).color(TEXT_MUTED),
+            text(hotkey_hint_label(os, en))
+                .size(11)
+                .color(pal.text_muted),
         ]
         .align_y(Alignment::Center),
     )
     .padding([7, 13]);
 
+    let caps_hint = match os {
+        TargetOs::MacOs => t(en, "Shift+Caps để viết hoa", "Shift+Caps for Caps"),
+        TargetOs::Windows => t(
+            en,
+            "Giữ / Shift+Caps để viết hoa",
+            "Hold / Shift+Caps for Caps",
+        ),
+    };
+
     let preset_hotkeys = container(
-        row![
+        column![
             row![
-                checkbox(opts.both_shift)
-                    .size(16)
-                    .style(theme::flat_checkbox)
-                    .on_toggle(Message::SetBothShift),
-                container(text("L-Shift + R-Shift").size(12).color(TEXT_PRIMARY))
-                    .padding([2, 7])
-                    .style(theme::kbd_pill_style),
+                row![
+                    checkbox(opts.both_shift)
+                        .size(16)
+                        .style(theme::flat_checkbox)
+                        .on_toggle(Message::SetBothShift),
+                    container(text("L-Shift + R-Shift").size(12).color(pal.text_primary))
+                        .padding([2, 7])
+                        .style(theme::kbd_pill_style),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                row![
+                    checkbox(opts.ctrl_shift)
+                        .size(16)
+                        .style(theme::flat_checkbox)
+                        .on_toggle(Message::SetCtrlShift),
+                    container(text("Ctrl + Shift").size(12).color(pal.text_primary))
+                        .padding([2, 7])
+                        .style(theme::kbd_pill_style),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
             ]
-            .spacing(7)
+            .spacing(16)
             .align_y(Alignment::Center),
             row![
-                checkbox(opts.ctrl_shift)
+                checkbox(opts.caps_lock_toggle)
                     .size(16)
                     .style(theme::flat_checkbox)
-                    .on_toggle(Message::SetCtrlShift),
-                container(text("Ctrl + Shift").size(12).color(TEXT_PRIMARY))
+                    .on_toggle(Message::SetCapsLockToggle),
+                container(text("Caps Lock").size(12).color(pal.text_primary))
                     .padding([2, 7])
                     .style(theme::kbd_pill_style),
+                text(caps_hint).size(11).color(pal.text_muted),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
         ]
-        .spacing(16)
-        .align_y(Alignment::Center),
+        .spacing(7),
     )
-    .padding([9, 13]);
+    .padding([8, 13]);
 
     let hk_on = opts.hotkey_enabled;
-    let plus_color = if hk_on { TEXT_MUTED } else { TEXT_DISABLED };
+    let plus_color = if hk_on {
+        pal.text_muted
+    } else {
+        pal.text_disabled
+    };
 
     let mut chip_alt = button(text(alt_modifier_label(os)).size(12))
         .padding([4, 9])
@@ -611,7 +850,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         container(
             text(opts.hotkey.key.to_string())
                 .size(12)
-                .color(TEXT_DISABLED),
+                .color(pal.text_disabled),
         )
         .width(Length::Fixed(54.0))
         .center_x(Length::Fixed(54.0))
@@ -671,7 +910,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         text(t(en, "TÙY CHỌN GÕ", "TYPING OPTIONS"))
             .size(10.5)
             .font(FONT_BOLD)
-            .color(TEXT_MUTED),
+            .color(pal.text_muted),
     )
     .padding([7, 13]);
 
@@ -748,13 +987,23 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         Message::SetRepeatKeyUndo,
     );
 
+    let shortcuts_hint = if opts.shortcuts_in_english {
+        t(
+            en,
+            "vn → Việt Nam · Đang bật cả ở chế độ Tiếng Anh",
+            "vn → Việt Nam · Enabled in English mode too",
+        )
+    } else {
+        "vn → Việt Nam"
+    };
+
     let shortcuts_row = container(
         row![
             column![
                 text(t(en, "Gõ tắt văn bản", "Text shortcuts"))
                     .size(12.5)
-                    .color(TEXT_PRIMARY),
-                text("vn → Việt Nam").size(11).color(TEXT_MUTED),
+                    .color(pal.text_primary),
+                text(shortcuts_hint).size(11).color(pal.text_muted),
             ]
             .spacing(1),
             space::horizontal(),
@@ -802,7 +1051,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         text(t(en, "Tự động lưu", "Auto-saved"))
             .size(10.5)
             .font(FONT_BOLD)
-            .color(OK_TEXT),
+            .color(pal.ok_text),
     )
     .padding([1, 7])
     .style(theme::auto_saved_pill_style);
@@ -811,7 +1060,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         row![
             text(start_to_tray_label(os, en))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             space::horizontal(),
             toggler(opts.start_to_tray)
                 .size(18.0)
@@ -827,7 +1076,9 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
     let startup_cell = container(
         row![
             row![
-                text(startup_label(os, en)).size(12.5).color(TEXT_PRIMARY),
+                text(startup_label(os, en))
+                    .size(12.5)
+                    .color(pal.text_primary),
                 auto_saved_badge,
             ]
             .spacing(8)
@@ -862,26 +1113,37 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
 }
 
 // =============================================================================
-// Tab 2: Advanced — Smart Switch Card + Horizontal 2-Column Speed Telex & Rules
+// Tab 2: Advanced — Smart Switch Card + Speed Telex & Rules + Display Strip
 // =============================================================================
 
-fn advanced_tab<'a>(opts: &'a Options, en: bool) -> Element<'a, Message> {
-    // Top Card: Smart Switch + Excluded Apps
-    let excluded_count = opts.excluded_apps.len();
-    let excluded_btn_label = if excluded_count > 0 {
+fn advanced_tab<'a>(
+    opts: &'a Options,
+    os: TargetOs,
+    is_elevated: bool,
+    en: bool,
+) -> Element<'a, Message> {
+    let pal = theme::p();
+
+    // Top Card: Smart Switch + Excluded Apps & Delivery Profiles & User Dict + Clipboard / Admin
+    let rules_count = opts.excluded_apps.len() + opts.app_profiles.len() + opts.user_english.len();
+    let rules_btn_label = if rules_count > 0 {
         format!(
-            "{} ({excluded_count}) →",
-            t(en, "Loại trừ app", "Excluded apps")
+            "{} ({rules_count}) →",
+            t(en, "Ứng dụng & Từ điển", "Apps & Dict")
         )
     } else {
-        t(en, "Loại trừ app →", "Excluded apps →").to_string()
+        t(en, "Ứng dụng & Từ điển →", "Apps & Dict →").to_string()
     };
 
     let smart_header = container(
-        text(t(en, "SMART SWITCH & ỨNG DỤNG", "SMART SWITCH & APPS"))
-            .size(10.5)
-            .font(FONT_BOLD)
-            .color(TEXT_MUTED),
+        text(t(
+            en,
+            "SMART SWITCH, HỒ SƠ ỨNG DỤNG & TƯƠNG THÍCH",
+            "SMART SWITCH, APP PROFILES & COMPATIBILITY",
+        ))
+        .size(10.5)
+        .font(FONT_BOLD)
+        .color(pal.text_muted),
     )
     .padding([7, 13]);
 
@@ -894,19 +1156,19 @@ fn advanced_tab<'a>(opts: &'a Options, en: bool) -> Element<'a, Message> {
                     "Smart Switch (remember VN/EN per app)",
                 ))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
                 text(t(
                     en,
-                    "Tự đổi chế độ khi chuyển giữa Terminal, IDE, trình duyệt…",
-                    "Automatically switches mode across terminals, IDEs, browsers…",
+                    "Tự đổi chế độ theo app · Cấu hình loại trừ, hồ sơ gõ & từ điển giữ nguyên",
+                    "Auto-switch mode per app · Configure exclusions, profiles & personal ignore dictionary",
                 ))
                 .size(11)
-                .color(TEXT_MUTED),
+                .color(pal.text_muted),
             ]
             .spacing(1)
             .width(Length::Fill),
             row![
-                button(text(excluded_btn_label).size(12))
+                button(text(rules_btn_label).size(12))
                     .padding([5, 11])
                     .style(theme::btn_secondary)
                     .on_press(Message::OpenExcludedApps),
@@ -921,22 +1183,100 @@ fn advanced_tab<'a>(opts: &'a Options, en: bool) -> Element<'a, Message> {
         .spacing(12)
         .align_y(Alignment::Center),
     )
-    .padding([9, 13]);
+    .padding([8, 13]);
 
-    let smart_card = container(column![
+    let clipboard_row = setting_toggle_row(
+        t(
+            en,
+            "Luôn dùng Clipboard để gõ Unicode",
+            "Always use Clipboard for Unicode typing",
+        ),
+        Some(t(
+            en,
+            "Tương thích HTKK, MISA, ứng dụng cũ (ưu tiên sau hồ sơ từng ứng dụng)",
+            "Compatibility fallback for HTKK, MISA, legacy apps (per-app profiles take precedence)",
+        )),
+        opts.always_use_clipboard,
+        Message::SetAlwaysUseClipboard,
+    );
+
+    let mut smart_col = column![
         smart_header,
         rule::horizontal(1).style(theme::flat_divider),
         smart_row,
-    ])
-    .width(Length::Fill)
-    .style(theme::card_style);
+        rule::horizontal(1).style(theme::flat_divider),
+        clipboard_row,
+    ];
 
-    // Bottom Left Card: Speed Telex (Telex tốc ký)
+    if os == TargetOs::Windows {
+        let admin_status_widget: Element<'a, Message> = if is_elevated {
+            container(
+                text(t(en, "Đang chạy Admin", "Elevated"))
+                    .size(10.5)
+                    .font(FONT_BOLD)
+                    .color(pal.ok_text),
+            )
+            .padding([2, 8])
+            .style(theme::auto_saved_pill_style)
+            .into()
+        } else {
+            button(text(t(en, "Khởi động lại Admin", "Restart as Admin")).size(11.5))
+                .padding([4, 10])
+                .style(theme::btn_secondary)
+                .on_press(Message::RestartAsAdmin)
+                .into()
+        };
+
+        let admin_row = container(
+            row![
+                column![
+                    text(t(
+                        en,
+                        "Chạy với quyền Quản trị (Administrator)",
+                        "Run with Administrator privileges",
+                    ))
+                    .size(12.5)
+                    .color(pal.text_primary),
+                    text(t(
+                        en,
+                        "Gõ được trong HTKK, MISA, app Admin & tự khởi động không hiện UAC (Task Scheduler)",
+                        "Enables typing in HTKK, MISA, elevated apps & UAC-free autostart via Task Scheduler",
+                    ))
+                    .size(11)
+                    .color(pal.text_muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                row![
+                    admin_status_widget,
+                    toggler(opts.run_as_admin)
+                        .size(18.0)
+                        .style(theme::flat_toggler)
+                        .on_toggle(Message::ToggleRunAsAdminImmediate),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 13]);
+
+        smart_col = smart_col
+            .push(rule::horizontal(1).style(theme::flat_divider))
+            .push(admin_row);
+    }
+
+    let smart_card = container(smart_col)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+    // Middle Left Card: Speed Telex (Telex tốc ký)
     let speed_header = container(
         text(t(en, "TELEX TỐC KÝ", "SPEED TELEX"))
             .size(10.5)
             .font(FONT_BOLD)
-            .color(TEXT_MUTED),
+            .color(pal.text_muted),
     )
     .padding([7, 13]);
 
@@ -971,12 +1311,12 @@ fn advanced_tab<'a>(opts: &'a Options, en: bool) -> Element<'a, Message> {
     .width(Length::Fill)
     .style(theme::card_style);
 
-    // Bottom Right Card: Advanced Typing Behavior
+    // Middle Right Card: Advanced Typing Behavior
     let rules_header = container(
         text(t(en, "HÀNH VI GÕ NÂNG CAO", "ADVANCED TYPING"))
             .size(10.5)
             .font(FONT_BOLD)
-            .color(TEXT_MUTED),
+            .color(pal.text_muted),
     )
     .padding([7, 13]);
 
@@ -1031,7 +1371,67 @@ fn advanced_tab<'a>(opts: &'a Options, en: bool) -> Element<'a, Message> {
         .spacing(12)
         .align_y(Alignment::Start);
 
-    column![smart_card, bottom_grid]
+    // Bottom Strip: HUD & Monochrome Tray Icon (P2.2)
+    let hud_cell = container(
+        row![
+            text(t(
+                en,
+                "Thông báo nổi (HUD) khi đổi Việt/Anh",
+                "Show transient HUD on VN/EN switch",
+            ))
+            .size(12.5)
+            .color(pal.text_primary),
+            space::horizontal(),
+            toggler(opts.mode_hud)
+                .size(18.0)
+                .style(theme::flat_toggler)
+                .on_toggle(Message::SetModeHud),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 14]);
+
+    let mono_label = match os {
+        TargetOs::MacOs => t(
+            en,
+            "Biểu tượng menu bar đơn sắc (Template)",
+            "Monochrome menu bar icon (Template)",
+        ),
+        TargetOs::Windows => t(
+            en,
+            "Biểu tượng khay hệ thống đơn sắc",
+            "Monochrome system tray icon",
+        ),
+    };
+    let mono_cell = container(
+        row![
+            text(mono_label).size(12.5).color(pal.text_primary),
+            space::horizontal(),
+            toggler(opts.monochrome_tray_icon)
+                .size(18.0)
+                .style(theme::flat_toggler)
+                .on_toggle(Message::SetMonochromeTrayIcon),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 14]);
+
+    let display_strip = container(
+        row![
+            hud_cell,
+            container(rule::vertical(1).style(theme::flat_divider)).height(Length::Fixed(38.0)),
+            mono_cell,
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .style(theme::card_style);
+
+    column![smart_card, bottom_grid, display_strip]
         .spacing(10)
         .width(Length::Fill)
         .into()
@@ -1046,6 +1446,7 @@ fn voice_tab<'a>(
     permission: VoicePermissionStatus,
     en: bool,
 ) -> Element<'a, Message> {
+    let pal = theme::p();
     let status_text = match status {
         VoiceStatus::Unavailable => t(en, "Chưa kích hoạt", "Unavailable"),
         VoiceStatus::Idle => t(
@@ -1074,7 +1475,7 @@ fn voice_tab<'a>(
         ))
         .size(10.5)
         .font(FONT_BOLD)
-        .color(TEXT_MUTED),
+        .color(pal.text_muted),
     )
     .padding([7, 13]);
 
@@ -1082,9 +1483,9 @@ fn voice_tab<'a>(
         row![
             text(t(en, "Trạng thái mô-đun", "Module status"))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             space::horizontal(),
-            text(status_text).size(12).color(TEXT_MUTED),
+            text(status_text).size(12).color(pal.text_muted),
         ]
         .align_y(Alignment::Center),
     )
@@ -1094,9 +1495,9 @@ fn voice_tab<'a>(
         row![
             text(t(en, "Quyền Micro", "Microphone permission"))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             space::horizontal(),
-            text(perm_text).size(12).color(TEXT_MUTED),
+            text(perm_text).size(12).color(pal.text_muted),
         ]
         .align_y(Alignment::Center),
     )
@@ -1106,9 +1507,9 @@ fn voice_tab<'a>(
         row![
             text(t(en, "Tệp cấu hình riêng", "Dedicated config file"))
                 .size(12.5)
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             space::horizontal(),
-            text("voice.ini").size(12).color(TEXT_MUTED),
+            text("voice.ini").size(12).color(pal.text_muted),
         ]
         .align_y(Alignment::Center),
     )
@@ -1121,7 +1522,7 @@ fn voice_tab<'a>(
             "The Pro edition isolates its configuration (voice.ini), OS permissions, and secure text-injection port so the voice typing engine can plug in cleanly without impacting Lite.",
         ))
         .size(12)
-        .color(TEXT_MUTED),
+        .color(pal.text_muted),
     )
     .padding([10, 13]);
 
@@ -1148,17 +1549,18 @@ fn setting_toggle_row<'a>(
     is_on: bool,
     on_toggle: impl Fn(bool) -> Message + 'a,
 ) -> Element<'a, Message> {
+    let pal = theme::p();
     let info: Element<'a, Message> = match hint {
         Some(h) => column![
-            text(title).size(12.5).color(TEXT_PRIMARY),
-            text(h).size(11).color(TEXT_MUTED),
+            text(title).size(12.5).color(pal.text_primary),
+            text(h).size(11).color(pal.text_muted),
         ]
         .spacing(1)
         .width(Length::Fill)
         .into(),
         None => text(title)
             .size(12.5)
-            .color(TEXT_PRIMARY)
+            .color(pal.text_primary)
             .width(Length::Fill)
             .into(),
     };

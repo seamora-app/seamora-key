@@ -1,0 +1,36 @@
+{
+  "version": "2026.12.16",
+  "description": "Lightweight, fast Vietnamese typing engine (Telex/VNI) and RTF/HTML encoding converter written in Rust.",
+  "homepage": "https://seamora.app",
+  "license": "GPL-3.0-or-later",
+  "architecture": {
+    "64bit": {
+      "url": "https://seamora.app/releases/v2026.12.16/seamora-key.exe",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "bin": "seamora-key.exe",
+  "shortcuts": [
+    [
+      "seamora-key.exe",
+      "Seamora Key"
+    ]
+  ],
+  "persist": [
+    "config"
+  ],
+  "post_install": [
+    "New-Item -ItemType File -Force -Path \"$dir\\seamora-key.portable\" | Out-Null"
+  ],
+  "checkver": {
+    "url": "https://seamora.app/releases",
+    "regex": "seamora-key[._-]v?([\\d.]+)"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://seamora.app/releases/v$version/seamora-key.exe"
+      }
+    }
+  }
+}

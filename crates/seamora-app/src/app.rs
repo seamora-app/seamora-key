@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -10,19 +11,30 @@ use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::text_editor;
 use iced::{Element, Size, Subscription, Task, Theme, window};
-use seamora_core::app_rules::ExcludedApps;
-use seamora_core::converter::{self, Charset};
-use seamora_core::hotkey::{HotkeySpec, TargetOs};
-use seamora_core::i18n::{injection_failed_notice, t};
+use seamora_core::app_rules::{AppDeliveryOverride, AppProfileMap, ExcludedApps};
+use seamora_core::converter::{self, CaseTransform, Charset, ConvertError, ConvertOptions};
+use seamora_core::english::UserDictionary;
+use seamora_core::hotkey::{ActionHotkeySpec, HotkeySpec, TargetOs};
+use seamora_core::i18n::{APP_VERSION, injection_failed_notice, t};
+use seamora_core::money_vi::QUICK_SYMBOLS;
 use seamora_core::os_hotkeys::HotkeyText;
-use seamora_core::settings::{Options, SettingsStore, format_shortcuts_text, parse_shortcuts_text};
+use seamora_core::richtext;
+use seamora_core::settings::{
+    Options, SettingsStore, ThemeMode, format_shortcuts_text, format_unikey_macros,
+    parse_external_macros, parse_shortcuts_text,
+};
 use seamora_core::viet::InputMethod;
-use seamora_platform::hotkey::PlatformHotkeyManager;
-use seamora_platform::traits::{HookEvent, HotkeyRegisterError, PermissionStatus};
+use seamora_platform::apps::list_running_apps;
+use seamora_platform::clipboard::{RichClipboardData, read_rich_clipboard, write_rich_clipboard};
+use seamora_platform::conflicts::{detect_competing_imes, is_system_dark_mode};
+use seamora_platform::hotkey::{HotkeySlot, PlatformHotkeyManager};
+use seamora_platform::traits::{HookEvent, HotkeyRegisterError, PermissionStatus, SecureInputInfo};
 use seamora_platform::{
     PlatformInputHook, SingleInstanceGuard, activate_app_on_main_thread, check_hotkey_conflicts,
-    check_permissions, configure_background_app_on_main_thread, open_accessibility_settings,
+    check_permissions, configure_background_app_on_main_thread,
+    configure_hud_window_on_main_thread, is_process_elevated, open_accessibility_settings,
     open_external_url, paths, platform_startup_for, prompt_accessibility_permission,
+    restart_as_admin,
 };
 use seamora_voice_api::{
     Edition, NoopVoiceController, VoiceController, VoiceEvent, VoicePermissionStatus, VoiceStatus,
@@ -31,17 +43,19 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::AppConfig;
-
 use crate::icons;
 use crate::tray::{TrayController, TrayMenuIds};
 use crate::ui::about::AboutTab;
-use crate::ui::converter::ConverterState;
+use crate::ui::converter::{ConverterState, ConverterTab, SourceCharsetChoice};
 use crate::ui::dialog::{ConfirmAction, DialogKind, DialogState};
-use crate::ui::excluded_apps::ExcludedAppsEditorState;
+use crate::ui::excluded_apps::{
+    AppRulePreset, AppRulesTab, ExcludedAppsEditorState, RunningAppChoice,
+};
 use crate::ui::main_window::MainTab;
 use crate::ui::shortcuts::ShortcutsEditorState;
 use crate::ui::{
     about, converter as ui_converter, dialog as ui_dialog, excluded_apps, main_window, shortcuts,
+    theme,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +66,7 @@ pub enum PlatformBridgeEvent {
     Hook(HookEvent),
     Voice(VoiceEvent),
     TrayClickTimeout(u64),
+    HudTimeout(u64),
     #[cfg(target_os = "macos")]
     RefreshMacContext,
 }
@@ -94,7 +109,8 @@ pub fn init_globals(silent: bool, guard: SingleInstanceGuard, config: AppConfig)
 
     #[cfg(target_os = "macos")]
     {
-        // Lightweight macOS context sync tick (refreshes frontmost app + TIS input source on main thread;
+        // Lightweight macOS context sync tick (refreshes frontmost app, TIS input source,
+        // Secure Input PID diagnostics, and Sleep/Wake tap liveness on main thread;
         // causes 0 redraws when no window is open).
         let tx_mac = tx;
         let _ = thread::Builder::new()
@@ -135,6 +151,7 @@ enum WindowKind {
     ExcludedApps,
     About,
     Dialog,
+    ModeHud,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +170,7 @@ pub enum Message {
     SetEncoding(Charset),
     SetBothShift(bool),
     SetCtrlShift(bool),
+    SetCapsLockToggle(bool),
     ToggleHotkeyEnabled(bool),
     ToggleHotkeyAlt(bool),
     ToggleHotkeyCtrl(bool),
@@ -164,6 +182,8 @@ pub enum Message {
     SetFlexibleTone(bool),
     SetRepeatKeyUndo(bool),
     SetShortcutsEnabled(bool),
+    SetShortcutsInEnglish(bool),
+    SetMultilineShiftEnter(bool),
     SetStartToTray(bool),
     ToggleStartupImmediate(bool),
     SetMainTab(MainTab),
@@ -174,6 +194,17 @@ pub enum Message {
     SetAllowConsonantZfwj(bool),
     SetEscRestore(bool),
     SetAutoCapitalize(bool),
+    SetAlwaysUseClipboard(bool),
+    SetThemeMode(ThemeMode),
+    SetMonochromeTrayIcon(bool),
+    SetModeHud(bool),
+    DismissImeConflictBanner,
+    ShowSecureInputHelp,
+    ToggleRunAsAdminImmediate(bool),
+    RestartAsAdmin,
+    ToggleConvertHotkey(bool),
+    ToggleQuickConvertHotkey(bool),
+    QuickConvertClipboard,
 
     // Main Control Panel buttons
     ApplyDefaults,
@@ -185,6 +216,7 @@ pub enum Message {
     OpenAbout,
     SetAboutTab(AboutTab),
     OpenExternalUrl(&'static str),
+    CheckUpdatesManual,
     CloseAbout,
     OpenShortcuts,
     OpenExcludedApps,
@@ -193,35 +225,69 @@ pub enum Message {
 
     // Shortcuts editor
     ShortcutsEditorAction(text_editor::Action),
+    ShortcutsAppendQuickSymbols,
+    ShortcutsImport,
+    ShortcutsExport,
     ShortcutsSave,
     ShortcutsRestore,
 
-    // Excluded apps editor
+    // Excluded apps, delivery profiles & personal ignore dictionary editor
+    SetAppRulesTab(AppRulesTab),
+    AppRulesSelectRunning(RunningAppChoice),
+    AppRulesRefreshRunning,
     ExcludedAppsEditorAction(text_editor::Action),
+    ExcludedAppsAddSelected,
     ExcludedAppsAddRecent,
+    ExcludedAppsApplyGamesPreset,
     ExcludedAppsSave,
     ExcludedAppsRestore,
+    AppProfilesEditorAction(text_editor::Action),
+    AppProfilesAddSelected(AppDeliveryOverride),
+    AppProfilesAddRecent(AppDeliveryOverride),
+    AppProfilesApplyPreset(AppRulePreset),
+    AppProfilesSave,
+    AppProfilesRestore,
+    UserDictEditorAction(text_editor::Action),
+    UserDictAddWord(String),
+    UserDictSave,
+    UserDictRestore,
 
-    // Converter
-    ConverterSourceChanged(Charset),
+    // Converter, Money-to-Words & Quick Symbols
+    ConverterSetTab(ConverterTab),
+    ConverterSourceChanged(SourceCharsetChoice),
     ConverterTargetChanged(Charset),
     ConverterSwapEncodings,
+    ConverterStripDiacriticsChanged(bool),
+    ConverterPreserveFormattingChanged(bool),
+    ConverterRemapLegacyFontsChanged(bool),
+    ConverterCaseTransformChanged(CaseTransform),
     ConverterInputAction(text_editor::Action),
     ConverterOutputAction(text_editor::Action),
     ConverterReadClipboard,
     ConverterConvert,
     ConverterFile,
+    ConverterBatchFiles,
     ConverterRequestCopy,
+    MoneyInputAction(text_editor::Action),
+    MoneyReadClipboard,
+    MoneyToggleCurrency(bool),
+    MoneyToggleChan(bool),
+    MoneyToggleUseLe(bool),
+    CopyQuickText(String),
     CloseConverter,
 
     // Modal dialog
     DialogConfirm,
+    DialogSecondaryConfirm,
     DialogDismiss,
 }
 
 const TRAY_CLICK_DEBOUNCE_MS: u64 = 220;
 const TRAY_DBLCLICK_SUPPRESS_UP_MS: u64 = 500;
 const TRAY_DBLCLICK_UNDO_WINDOW_MS: u64 = 600;
+const MODE_HUD_DURATION_MS: u64 = 750;
+const MODE_HUD_WINDOW_TITLE: &str = "seamora-key-hud";
+const MAX_RECENT_ESC_WORDS: usize = 10;
 
 #[derive(Debug, Default)]
 struct TrayClickTracker {
@@ -286,6 +352,65 @@ impl TrayClickTracker {
     }
 }
 
+fn sync_theme_palette(mode: ThemeMode) {
+    let dark = match mode {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => is_system_dark_mode(),
+    };
+    theme::set_dark_mode(dark);
+}
+
+fn convert_rich_payload(
+    rich: &RichClipboardData,
+    opts: ConvertOptions,
+    remap_legacy_fonts: bool,
+) -> Result<(RichClipboardData, Charset), ConvertError> {
+    let mut resolved = opts.source;
+    let plain = if let Some(ref p) = rich.plain {
+        let res = converter::convert_text_with_options(p, opts)?;
+        resolved = Some(res.resolved_source);
+        Some(res.text)
+    } else {
+        None
+    };
+
+    let fixed_opts = ConvertOptions {
+        source: resolved,
+        ..opts
+    };
+
+    let rtf = if let Some(ref raw_rtf) = rich.rtf {
+        let (converted, det) = richtext::convert_rtf(raw_rtf, fixed_opts, remap_legacy_fonts)?;
+        if resolved.is_none() {
+            resolved = Some(det);
+        }
+        Some(converted)
+    } else {
+        None
+    };
+
+    let fixed_opts = ConvertOptions {
+        source: resolved,
+        ..opts
+    };
+
+    let html = if let Some(ref raw_html) = rich.html {
+        let (converted, det) = richtext::convert_html(raw_html, fixed_opts, remap_legacy_fonts)?;
+        if resolved.is_none() {
+            resolved = Some(det);
+        }
+        Some(converted)
+    } else {
+        None
+    };
+
+    Ok((
+        RichClipboardData { plain, rtf, html },
+        resolved.unwrap_or(Charset::UnicodeNfc),
+    ))
+}
+
 pub struct App {
     edition: Edition,
     voice: Arc<dyn VoiceController>,
@@ -298,6 +423,13 @@ pub struct App {
     main_tab: MainTab,
     last_external_app_id: Option<String>,
     active_app_excluded: Option<String>,
+    elevation_required_app: Option<String>,
+    secure_input_blocker: Option<SecureInputInfo>,
+    competing_imes: Vec<String>,
+    ime_conflict_dismissed: bool,
+    recent_esc_words: Vec<String>,
+    hud_seq: u64,
+    is_elevated: bool,
     hook: Option<PlatformInputHook>,
     hook_ok: bool,
     hook_error: Option<String>,
@@ -334,9 +466,15 @@ impl App {
             edition.sibling_binary_slug(),
         );
         let store = Arc::new(SettingsStore::open(paths::config_dir(), startup));
-        let initial_shortcuts = format_shortcuts_text(&store.current().shortcut_map);
-        let initial_excluded = store.current().excluded_apps.format_text();
+        let cur = store.current();
+        sync_theme_palette(cur.theme_mode);
+
+        let initial_shortcuts = format_shortcuts_text(&cur.shortcut_map);
+        let initial_excluded = cur.excluded_apps.format_text();
+        let initial_profiles = cur.app_profiles.format_text();
+        let initial_user_dict = cur.user_english.format_text();
         let permission = check_permissions();
+        let is_elevated = is_process_elevated();
 
         let tx_opt = bridge_tx();
         let tx_hook = tx_opt.clone();
@@ -363,7 +501,7 @@ impl App {
         let voice_status = voice.status();
         let voice_permission = voice.permission_status();
 
-        let cached_opts = (*store.current()).clone();
+        let cached_opts = (*cur).clone();
         let app = Self {
             edition,
             voice,
@@ -376,6 +514,13 @@ impl App {
             main_tab: MainTab::General,
             last_external_app_id: None,
             active_app_excluded: None,
+            elevation_required_app: None,
+            secure_input_blocker: None,
+            competing_imes: Vec::new(),
+            ime_conflict_dismissed: false,
+            recent_esc_words: Vec::new(),
+            hud_seq: 0,
+            is_elevated,
             hook,
             hook_ok,
             hook_error,
@@ -387,7 +532,11 @@ impl App {
             windows: HashMap::new(),
             tray_clicks: TrayClickTracker::default(),
             shortcuts_editor: ShortcutsEditorState::new(initial_shortcuts),
-            excluded_apps_editor: ExcludedAppsEditorState::new(initial_excluded),
+            excluded_apps_editor: ExcludedAppsEditorState::new(
+                initial_excluded,
+                initial_profiles,
+                initial_user_dict,
+            ),
             converter_state: ConverterState::default(),
             about_tab: AboutTab::Overview,
             dialog_state: None,
@@ -401,23 +550,23 @@ impl App {
         let name = self.edition.display_name(en);
         match self.windows.get(&id) {
             Some(WindowKind::Main) => name.to_string(),
-            Some(WindowKind::Converter) => format!(
-                "{name} — {}",
-                t(en, "Công cụ chuyển mã", "Encoding converter")
-            ),
+            Some(WindowKind::Converter) => {
+                format!("{name} — {}", t(en, "Công cụ văn bản", "Text tools"))
+            }
             Some(WindowKind::Shortcuts) => {
                 format!("{name} — {}", t(en, "Gõ tắt văn bản", "Text shortcuts"))
             }
             Some(WindowKind::ExcludedApps) => {
                 format!(
                     "{name} — {}",
-                    t(en, "Ứng dụng loại trừ", "Excluded applications")
+                    t(en, "Ứng dụng & Từ điển", "Apps & Dictionary")
                 )
             }
             Some(WindowKind::About) => {
                 format!("{}{name}", t(en, "Thông tin về ", "About "))
             }
             Some(WindowKind::Dialog) => name.to_string(),
+            Some(WindowKind::ModeHud) => MODE_HUD_WINDOW_TITLE.to_string(),
             None => name.to_string(),
         }
     }
@@ -443,6 +592,8 @@ impl App {
             Message::InitPlatformOnMainThread => {
                 configure_background_app_on_main_thread();
                 let opts = self.store.current();
+                sync_theme_palette(opts.theme_mode);
+                self.competing_imes = detect_competing_imes();
                 match TrayController::create(
                     self.edition,
                     &opts,
@@ -483,6 +634,11 @@ impl App {
             Message::Bridge(ev) => self.handle_bridge_event(ev),
 
             Message::WindowOpened(id) => {
+                if self.windows.get(&id) == Some(&WindowKind::ModeHud) {
+                    // Make the HUD click-through, non-activating, and visible over full-screen spaces (P2.2).
+                    configure_hud_window_on_main_thread(MODE_HUD_WINDOW_TITLE);
+                    return Task::none();
+                }
                 activate_app_on_main_thread();
                 window::gain_focus(id)
             }
@@ -539,6 +695,10 @@ impl App {
             }
             Message::SetCtrlShift(v) => {
                 self.mutate_live(|o| o.ctrl_shift = v);
+                Task::none()
+            }
+            Message::SetCapsLockToggle(v) => {
+                self.mutate_live(|o| o.caps_lock_toggle = v);
                 Task::none()
             }
             Message::ToggleHotkeyEnabled(enable) => {
@@ -603,6 +763,14 @@ impl App {
                 self.mutate_live(|o| o.shortcuts_enabled = v);
                 Task::none()
             }
+            Message::SetShortcutsInEnglish(v) => {
+                self.mutate_live(|o| o.shortcuts_in_english = v);
+                Task::none()
+            }
+            Message::SetMultilineShiftEnter(v) => {
+                self.mutate_live(|o| o.multiline_shift_enter = v);
+                Task::none()
+            }
             Message::SetStartToTray(v) => {
                 self.mutate_live(|o| o.start_to_tray = v);
                 Task::none()
@@ -647,6 +815,97 @@ impl App {
                 self.mutate_live(|o| o.auto_capitalize = v);
                 Task::none()
             }
+            Message::SetAlwaysUseClipboard(v) => {
+                self.mutate_live(|o| o.always_use_clipboard = v);
+                Task::none()
+            }
+            Message::SetThemeMode(mode) => {
+                sync_theme_palette(mode);
+                self.mutate_live(|o| o.theme_mode = mode);
+                Task::none()
+            }
+            Message::SetMonochromeTrayIcon(v) => {
+                self.mutate_live(|o| o.monochrome_tray_icon = v);
+                Task::none()
+            }
+            Message::SetModeHud(v) => {
+                self.mutate_live(|o| o.mode_hud = v);
+                Task::none()
+            }
+            Message::DismissImeConflictBanner => {
+                self.ime_conflict_dismissed = true;
+                Task::none()
+            }
+            Message::ShowSecureInputHelp => self.show_secure_input_help(),
+            Message::ToggleRunAsAdminImmediate(wanted) => {
+                let en = self.store.current().english_ui;
+                if wanted && !self.is_elevated {
+                    return self.show_notice(
+                        t(
+                            en,
+                            "Hãy bấm “Khởi động lại Admin” để cấp quyền Quản trị trước khi bật tự khởi động quyền Quản trị (Task Scheduler).",
+                            "Click “Restart as Admin” first so Windows grants Administrator permission to register elevated Task Scheduler startup.",
+                        )
+                        .to_string(),
+                    );
+                }
+                if let Err(e) = self.store.apply_run_as_admin(wanted) {
+                    return self.show_notice(e.to_string());
+                }
+                self.startup_saved_notice = true;
+                self.refresh_tray();
+                Task::none()
+            }
+            Message::RestartAsAdmin => {
+                // Release single-instance lock before relaunching elevated so the elevated process acquires it cleanly.
+                self.voice.shutdown();
+                self.hotkey_manager.take();
+                self.hook.take();
+                let mut released = None;
+                if let Some(m) = INSTANCE_GUARD.get()
+                    && let Ok(mut g) = m.lock()
+                {
+                    released = g.take();
+                }
+                let start_tray = self.store.current().start_to_tray
+                    && !self.windows.values().any(|k| *k == WindowKind::Main);
+                match restart_as_admin(start_tray) {
+                    Ok(()) => {
+                        self.tray.take();
+                        iced::exit()
+                    }
+                    Err(e) => {
+                        // User cancelled UAC or OS rejected elevation: restore lock & hook cleanly.
+                        if let Some(m) = INSTANCE_GUARD.get()
+                            && let Ok(mut g) = m.lock()
+                        {
+                            *g = released.or_else(|| SingleInstanceGuard::acquire().ok().flatten());
+                        }
+                        if let Some(tx) = bridge_tx() {
+                            let sink: seamora_platform::traits::HookEventSink =
+                                Arc::new(move |ev| {
+                                    let _ = tx.unbounded_send(PlatformBridgeEvent::Hook(ev));
+                                });
+                            if let Ok(h) = PlatformInputHook::start(Arc::clone(&self.store), sink) {
+                                self.hook = Some(h);
+                                self.hook_ok = true;
+                            }
+                        }
+                        if let Ok(mgr) = PlatformHotkeyManager::new() {
+                            self.hotkey_manager = Some(mgr);
+                            let _ = self.sync_hotkey_on_load();
+                        }
+                        self.show_notice(e.to_string())
+                    }
+                }
+            }
+            Message::ToggleConvertHotkey(enable) => {
+                self.toggle_action_hotkey(HotkeySlot::OpenConverter, enable)
+            }
+            Message::ToggleQuickConvertHotkey(enable) => {
+                self.toggle_action_hotkey(HotkeySlot::QuickConvert, enable)
+            }
+            Message::QuickConvertClipboard => self.perform_quick_convert_clipboard(),
 
             Message::ApplyDefaults => {
                 self.startup_saved_notice = false;
@@ -655,16 +914,18 @@ impl App {
                     && let Err(e) = self.store.apply_startup(defaults.startup)
                 {
                     defaults.startup = self.store.current().startup;
+                    sync_theme_palette(defaults.theme_mode);
                     self.store.set(defaults);
                     if let Some(mgr) = self.hotkey_manager.as_mut() {
-                        mgr.unregister();
+                        mgr.unregister_all();
                     }
                     self.refresh_tray();
                     return self.show_notice(e.to_string());
                 }
                 if let Some(mgr) = self.hotkey_manager.as_mut() {
-                    mgr.unregister();
+                    mgr.unregister_all();
                 }
+                sync_theme_palette(defaults.theme_mode);
                 self.store.set(defaults);
                 self.refresh_tray();
                 Task::none()
@@ -672,7 +933,8 @@ impl App {
 
             Message::RevertToSaved => {
                 self.startup_saved_notice = false;
-                self.store.restore_saved();
+                let restored = self.store.restore_saved();
+                sync_theme_palette(restored.theme_mode);
                 self.refresh_tray();
                 self.sync_hotkey_on_load().unwrap_or_else(Task::none)
             }
@@ -714,6 +976,11 @@ impl App {
                 open_external_url(url);
                 Task::none()
             }
+            Message::CheckUpdatesManual => {
+                let url = format!("https://seamora.app/releases?v={APP_VERSION}");
+                open_external_url(&url);
+                Task::none()
+            }
             Message::CloseAbout => self.close_kind(WindowKind::About),
 
             Message::OpenShortcuts => {
@@ -726,8 +993,14 @@ impl App {
                 if let Some(id) = self.hook.as_ref().and_then(|h| h.last_external_app_id()) {
                     self.last_external_app_id = Some(id);
                 }
-                let text = self.store.current().excluded_apps.format_text();
-                self.excluded_apps_editor.reload(text);
+                let cur = self.store.current();
+                self.excluded_apps_editor.reload(
+                    cur.excluded_apps.format_text(),
+                    cur.app_profiles.format_text(),
+                    cur.user_english.format_text(),
+                );
+                self.excluded_apps_editor
+                    .set_running_apps(list_running_apps());
                 self.open_or_focus(WindowKind::ExcludedApps)
             }
 
@@ -739,6 +1012,7 @@ impl App {
 
             Message::RecheckPermissions => {
                 self.permission = check_permissions();
+                self.competing_imes = detect_competing_imes();
                 self.refresh_tray();
                 Task::none()
             }
@@ -748,6 +1022,19 @@ impl App {
                 self.shortcuts_editor.perform(action);
                 Task::none()
             }
+            Message::ShortcutsAppendQuickSymbols => {
+                let mut map = parse_shortcuts_text(&self.shortcuts_editor.content.text());
+                for sym in QUICK_SYMBOLS {
+                    if map.get(sym.macro_key).is_none() {
+                        map.insert(sym.macro_key, sym.symbol);
+                    }
+                }
+                let formatted = format_shortcuts_text(&map);
+                self.shortcuts_editor.set_draft_text(formatted);
+                Task::none()
+            }
+            Message::ShortcutsImport => self.handle_import_shortcuts(),
+            Message::ShortcutsExport => self.handle_export_shortcuts(),
             Message::ShortcutsSave => {
                 let text = self.shortcuts_editor.content.text();
                 let parsed = parse_shortcuts_text(&text);
@@ -768,15 +1055,39 @@ impl App {
                 Task::none()
             }
 
-            // Excluded apps editor
+            // Excluded apps, delivery profiles & personal ignore dictionary editor
+            Message::SetAppRulesTab(tab) => {
+                self.excluded_apps_editor.tab = tab;
+                Task::none()
+            }
+            Message::AppRulesSelectRunning(choice) => {
+                self.excluded_apps_editor.selected_running = Some(choice);
+                Task::none()
+            }
+            Message::AppRulesRefreshRunning => {
+                self.excluded_apps_editor
+                    .set_running_apps(list_running_apps());
+                Task::none()
+            }
             Message::ExcludedAppsEditorAction(action) => {
                 self.excluded_apps_editor.perform(action);
+                Task::none()
+            }
+            Message::ExcludedAppsAddSelected => {
+                if let Some(app) = self.excluded_apps_editor.selected_running.clone() {
+                    self.excluded_apps_editor.append_app_id(&app.app_id);
+                }
                 Task::none()
             }
             Message::ExcludedAppsAddRecent => {
                 if let Some(id) = self.last_external_app_id.clone() {
                     self.excluded_apps_editor.append_app_id(&id);
                 }
+                Task::none()
+            }
+            Message::ExcludedAppsApplyGamesPreset => {
+                self.excluded_apps_editor
+                    .apply_games_preset(TargetOs::current());
                 Task::none()
             }
             Message::ExcludedAppsSave => {
@@ -793,28 +1104,135 @@ impl App {
             }
             Message::ExcludedAppsRestore => {
                 let reloaded = self.store.restore_saved();
-                let text = reloaded.excluded_apps.format_text();
-                self.excluded_apps_editor.reload(text);
+                self.excluded_apps_editor
+                    .reload_excluded(reloaded.excluded_apps.format_text());
+                self.refresh_tray();
+                Task::none()
+            }
+            Message::AppProfilesEditorAction(action) => {
+                self.excluded_apps_editor.perform_profiles(action);
+                Task::none()
+            }
+            Message::AppProfilesAddSelected(mode) => {
+                if let Some(app) = self.excluded_apps_editor.selected_running.clone() {
+                    self.excluded_apps_editor
+                        .set_profile_app_id(&app.app_id, mode);
+                }
+                Task::none()
+            }
+            Message::AppProfilesAddRecent(mode) => {
+                if let Some(id) = self.last_external_app_id.clone() {
+                    self.excluded_apps_editor.set_profile_app_id(&id, mode);
+                }
+                Task::none()
+            }
+            Message::AppProfilesApplyPreset(preset) => {
+                self.excluded_apps_editor
+                    .apply_preset(preset, TargetOs::current());
+                Task::none()
+            }
+            Message::AppProfilesSave => {
+                let text = self.excluded_apps_editor.profiles_content.text();
+                let parsed = AppProfileMap::parse_ini(&text);
+                match self.store.save_app_profiles_only(parsed) {
+                    Ok(_) => {
+                        self.excluded_apps_editor.mark_profiles_saved();
+                        self.refresh_tray();
+                        Task::none()
+                    }
+                    Err(e) => self.show_notice(e.to_string()),
+                }
+            }
+            Message::AppProfilesRestore => {
+                let reloaded = self.store.restore_saved();
+                self.excluded_apps_editor
+                    .reload_profiles(reloaded.app_profiles.format_text());
+                self.refresh_tray();
+                Task::none()
+            }
+            Message::UserDictEditorAction(action) => {
+                self.excluded_apps_editor.perform_user_dict(action);
+                Task::none()
+            }
+            Message::UserDictAddWord(word) => {
+                self.excluded_apps_editor.append_user_word(&word);
+                Task::none()
+            }
+            Message::UserDictSave => {
+                let text = self.excluded_apps_editor.user_dict_content.text();
+                let parsed = UserDictionary::parse_text(&text);
+                match self.store.save_user_english_only(parsed) {
+                    Ok(_) => {
+                        self.excluded_apps_editor.mark_user_dict_saved();
+                        self.refresh_tray();
+                        Task::none()
+                    }
+                    Err(e) => self.show_notice(e.to_string()),
+                }
+            }
+            Message::UserDictRestore => {
+                let reloaded = self.store.restore_saved();
+                self.excluded_apps_editor
+                    .reload_user_dict(reloaded.user_english.format_text());
                 self.refresh_tray();
                 Task::none()
             }
 
-            // Converter
+            // Converter, Money-to-Words & Quick Symbols
+            Message::ConverterSetTab(tab) => {
+                self.converter_state.tab = tab;
+                Task::none()
+            }
             Message::ConverterSourceChanged(c) => {
                 self.converter_state.source = c;
+                self.converter_state.detected_source = None;
+                self.converter_state.converted_rich = None;
                 self.converter_state.output = text_editor::Content::new();
                 Task::none()
             }
             Message::ConverterTargetChanged(c) => {
                 self.converter_state.target = c;
+                self.converter_state.converted_rich = None;
                 self.converter_state.output = text_editor::Content::new();
                 Task::none()
             }
             Message::ConverterSwapEncodings => {
-                std::mem::swap(
-                    &mut self.converter_state.source,
-                    &mut self.converter_state.target,
-                );
+                let prev_src = match self.converter_state.source {
+                    SourceCharsetChoice::Explicit(c) => c,
+                    SourceCharsetChoice::Auto => self
+                        .converter_state
+                        .detected_source
+                        .unwrap_or(Charset::Tcvn3),
+                };
+                let prev_dst = self.converter_state.target;
+                self.converter_state.source = SourceCharsetChoice::Explicit(prev_dst);
+                self.converter_state.target = prev_src;
+                self.converter_state.detected_source = None;
+                self.converter_state.converted_rich = None;
+                self.converter_state.output = text_editor::Content::new();
+                Task::none()
+            }
+            Message::ConverterStripDiacriticsChanged(v) => {
+                self.converter_state.strip_diacritics = v;
+                self.converter_state.converted_rich = None;
+                self.converter_state.output = text_editor::Content::new();
+                Task::none()
+            }
+            Message::ConverterPreserveFormattingChanged(v) => {
+                self.converter_state.preserve_formatting = v;
+                self.converter_state.converted_rich = None;
+                self.converter_state.output = text_editor::Content::new();
+                Task::none()
+            }
+            Message::ConverterRemapLegacyFontsChanged(v) => {
+                self.converter_state.remap_legacy_fonts = v;
+                self.converter_state.converted_rich = None;
+                self.converter_state.output = text_editor::Content::new();
+                Task::none()
+            }
+            Message::ConverterCaseTransformChanged(m) => {
+                self.converter_state.case_transform = m;
+                self.converter_state.converted_rich = None;
                 self.converter_state.output = text_editor::Content::new();
                 Task::none()
             }
@@ -822,6 +1240,9 @@ impl App {
                 let is_edit = action.is_edit();
                 self.converter_state.input.perform(action);
                 if is_edit {
+                    self.converter_state.detected_source = None;
+                    self.converter_state.loaded_rich = None;
+                    self.converter_state.converted_rich = None;
                     self.converter_state.output = text_editor::Content::new();
                 }
                 Task::none()
@@ -833,65 +1254,154 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ConverterReadClipboard => {
-                let en = self.store.current().english_ui;
-                match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-                    Ok(txt) => {
-                        self.converter_state.input = text_editor::Content::with_text(&txt);
-                        self.converter_state.output = text_editor::Content::new();
-                        self.converter_state.status =
-                            t(en, "Đã đọc Clipboard.", "Clipboard loaded.").to_string();
-                        Task::none()
-                    }
-                    Err(_) => self.show_notice(
-                        t(
-                            en,
-                            "Clipboard không chứa văn bản Unicode.",
-                            "Clipboard has no Unicode text.",
-                        )
-                        .to_string(),
-                    ),
-                }
-            }
+            Message::ConverterReadClipboard => self.load_clipboard_into_converter(),
             Message::ConverterConvert => {
                 let en = self.store.current().english_ui;
+                let opts = self.converter_state.convert_options();
+                if self.converter_state.preserve_formatting
+                    && let Some(ref rich) = self.converter_state.loaded_rich
+                    && rich.has_rich_format()
+                {
+                    match convert_rich_payload(rich, opts, self.converter_state.remap_legacy_fonts)
+                    {
+                        Ok((converted_rich, resolved)) => {
+                            let plain_out = converted_rich.plain.clone().unwrap_or_default();
+                            self.converter_state.detected_source = Some(resolved);
+                            self.converter_state.output =
+                                text_editor::Content::with_text(&plain_out);
+                            self.converter_state.converted_rich = Some(converted_rich);
+                            self.converter_state.status = format!(
+                                "{} ({} → {}, RTF/HTML)",
+                                t(en, "Đã chuyển mã", "Converted"),
+                                resolved.display_name(),
+                                self.converter_state.target.display_name(),
+                            );
+                            return Task::none();
+                        }
+                        Err(e) => return self.show_notice(e.to_string()),
+                    }
+                }
                 let input_txt = self.converter_state.input.text();
-                match converter::convert_text(
-                    &input_txt,
-                    self.converter_state.source,
-                    self.converter_state.target,
-                ) {
-                    Ok(out) => {
-                        self.converter_state.output = text_editor::Content::with_text(&out);
+                match converter::convert_text_with_options(&input_txt, opts) {
+                    Ok(res) => {
+                        self.converter_state.detected_source = Some(res.resolved_source);
+                        self.converter_state.converted_rich = None;
+                        self.converter_state.output = text_editor::Content::with_text(&res.text);
                         self.converter_state.status =
-                            t(en, "Đã chuyển mã.", "Converted.").to_string();
+                            if self.converter_state.source == SourceCharsetChoice::Auto {
+                                format!(
+                                    "{} ({} → {})",
+                                    t(en, "Đã chuyển mã", "Converted"),
+                                    res.resolved_source.display_name(),
+                                    self.converter_state.target.display_name(),
+                                )
+                            } else {
+                                t(en, "Đã chuyển mã.", "Converted.").to_string()
+                            };
                         Task::none()
                     }
                     Err(e) => self.show_notice(e.to_string()),
                 }
             }
             Message::ConverterFile => self.handle_convert_file(),
+            Message::ConverterBatchFiles => self.handle_convert_batch_files(),
             Message::ConverterRequestCopy => {
                 let out_text = self.converter_state.output.text();
-                if out_text.is_empty() {
+                let rich_payload =
+                    self.converter_state.converted_rich.clone().filter(|r| {
+                        self.converter_state.preserve_formatting && r.has_rich_format()
+                    });
+                if out_text.is_empty() && rich_payload.is_none() {
                     return Task::none();
                 }
                 let en = self.store.current().english_ui;
-                self.show_dialog(DialogState {
-                    english: en,
-                    intro: None,
-                    bullets: Vec::new(),
-                    outro: None,
-                    question: Some(
+                let (question, payload) = if let Some(rich) = rich_payload {
+                    (
+                        t(
+                            en,
+                            "Thay nội dung Clipboard bằng văn bản đã chuyển mã (giữ nguyên định dạng Word/Excel)?",
+                            "Replace clipboard with converted text (preserving Word/Excel RTF/HTML formatting)?",
+                        )
+                        .to_string(),
+                        rich,
+                    )
+                } else {
+                    (
                         t(
                             en,
                             "Thay nội dung Clipboard bằng văn bản thuần đã chuyển mã?",
                             "Replace clipboard contents with converted plain text?",
                         )
                         .to_string(),
-                    ),
-                    kind: DialogKind::Confirm(ConfirmAction::OverwriteClipboard(out_text)),
+                        RichClipboardData {
+                            plain: Some(out_text),
+                            rtf: None,
+                            html: None,
+                        },
+                    )
+                };
+                self.show_dialog(DialogState {
+                    english: en,
+                    intro: None,
+                    bullets: Vec::new(),
+                    outro: None,
+                    question: Some(question),
+                    kind: DialogKind::Confirm(ConfirmAction::OverwriteClipboard(payload)),
                 })
+            }
+            Message::MoneyInputAction(action) => {
+                self.converter_state.money_input.perform(action);
+                Task::none()
+            }
+            Message::MoneyReadClipboard => {
+                let en = self.store.current().english_ui;
+                match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                    Ok(txt) => {
+                        let first_line = txt.lines().next().unwrap_or("").trim().to_string();
+                        self.converter_state.money_input =
+                            text_editor::Content::with_text(&first_line);
+                        self.converter_state.status = t(
+                            en,
+                            "Đã nạp số tiền từ Clipboard.",
+                            "Loaded amount from clipboard.",
+                        )
+                        .to_string();
+                        Task::none()
+                    }
+                    Err(_) => self.show_notice(
+                        t(
+                            en,
+                            "Clipboard không chứa văn bản số.",
+                            "Clipboard has no numeric text.",
+                        )
+                        .to_string(),
+                    ),
+                }
+            }
+            Message::MoneyToggleCurrency(v) => {
+                self.converter_state.money_opts.currency_suffix = v;
+                Task::none()
+            }
+            Message::MoneyToggleChan(v) => {
+                self.converter_state.money_opts.chan_suffix = v;
+                Task::none()
+            }
+            Message::MoneyToggleUseLe(v) => {
+                self.converter_state.money_opts.use_le = v;
+                Task::none()
+            }
+            Message::CopyQuickText(txt) => {
+                let en = self.store.current().english_ui;
+                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(txt.clone())) {
+                    Ok(()) => {
+                        self.converter_state.status = format!(
+                            "{}: {txt}",
+                            t(en, "Đã chép vào Clipboard", "Copied to clipboard")
+                        );
+                        Task::none()
+                    }
+                    Err(e) => self.show_notice(e.to_string()),
+                }
             }
 
             // Dialog responses
@@ -901,33 +1411,34 @@ impl App {
                         kind: DialogKind::Confirm(act),
                         ..
                     }) => Some(act),
+                    Some(DialogState {
+                        kind: DialogKind::Choice { primary, .. },
+                        ..
+                    }) => Some(primary),
                     _ => None,
                 };
-                let close_task = self.close_kind(WindowKind::Dialog);
-                let follow_up = match action {
-                    Some(ConfirmAction::AcceptHotkeyConflict(spec)) => {
-                        self.register_and_apply_hotkey(spec)
-                    }
-                    Some(ConfirmAction::OverwriteClipboard(text)) => {
-                        let en = self.store.current().english_ui;
-                        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
-                            Ok(()) => {
-                                self.converter_state.status =
-                                    t(en, "Đã ghi Clipboard.", "Copied.").to_string();
-                                Task::none()
-                            }
-                            Err(e) => self.show_notice(e.to_string()),
-                        }
-                    }
-                    None => Task::none(),
+                self.execute_dialog_action(action)
+            }
+            Message::DialogSecondaryConfirm => {
+                let action = match self.dialog_state.take() {
+                    Some(DialogState {
+                        kind: DialogKind::Choice { secondary, .. },
+                        ..
+                    }) => Some(secondary),
+                    _ => None,
                 };
-                Task::batch([close_task, follow_up])
+                self.execute_dialog_action(action)
             }
             Message::DialogDismiss => self.dismiss_dialog(),
         }
     }
 
     pub fn view(&self, id: window::Id) -> Element<'_, Message> {
+        let active_imes: &[String] = if self.ime_conflict_dismissed {
+            &[]
+        } else {
+            &self.competing_imes
+        };
         match self.windows.get(&id) {
             Some(WindowKind::Main) => main_window::view(
                 self.edition,
@@ -936,19 +1447,29 @@ impl App {
                 self.startup_saved_notice,
                 self.main_tab,
                 self.permission,
+                self.elevation_required_app.as_deref(),
+                self.secure_input_blocker.as_ref(),
+                active_imes,
+                self.is_elevated,
                 self.voice_status,
                 self.voice_permission,
                 self.hook_error.as_deref(),
             ),
-            Some(WindowKind::Converter) => {
-                ui_converter::view(&self.converter_state, self.cached_opts.english_ui)
-            }
-            Some(WindowKind::Shortcuts) => {
-                shortcuts::view(&self.shortcuts_editor, self.cached_opts.english_ui)
-            }
+            Some(WindowKind::Converter) => ui_converter::view(
+                &self.converter_state,
+                &self.cached_opts,
+                self.cached_opts.english_ui,
+            ),
+            Some(WindowKind::Shortcuts) => shortcuts::view(
+                &self.shortcuts_editor,
+                self.cached_opts.shortcuts_in_english,
+                self.cached_opts.multiline_shift_enter,
+                self.cached_opts.english_ui,
+            ),
             Some(WindowKind::ExcludedApps) => excluded_apps::view(
                 &self.excluded_apps_editor,
                 self.last_external_app_id.as_deref(),
+                &self.recent_esc_words,
                 self.cached_opts.english_ui,
             ),
             Some(WindowKind::About) => {
@@ -958,6 +1479,9 @@ impl App {
                 Some(d) => ui_dialog::view(d),
                 None => iced::widget::text("").into(),
             },
+            Some(WindowKind::ModeHud) => {
+                main_window::hud_view(self.cached_opts.vietnamese, self.cached_opts.english_ui)
+            }
             None => iced::widget::text("").into(),
         }
     }
@@ -967,6 +1491,7 @@ impl App {
         let persisted = self.store.persisted();
         self.cached_save_enabled = !cur.semantic_eq(&persisted, false);
         self.cached_opts = (*cur).clone();
+        sync_theme_palette(self.cached_opts.theme_mode);
     }
 
     fn mutate_live(&mut self, f: impl FnOnce(&mut Options)) {
@@ -985,9 +1510,40 @@ impl App {
                 self.hook_ok,
                 self.permission,
                 self.active_app_excluded.as_deref(),
+                self.elevation_required_app.as_deref(),
+                self.secure_input_blocker.as_ref(),
                 self.voice_status,
             );
         }
+    }
+
+    fn show_mode_hud_if_enabled(&mut self) -> Task<Message> {
+        if !self.cached_opts.mode_hud {
+            return Task::none();
+        }
+        self.hud_seq = self.hud_seq.wrapping_add(1);
+        let seq = self.hud_seq;
+        if let Some(tx) = bridge_tx() {
+            let _ = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(MODE_HUD_DURATION_MS));
+                let _ = tx.unbounded_send(PlatformBridgeEvent::HudTimeout(seq));
+            });
+        }
+        if self.windows.values().any(|k| *k == WindowKind::ModeHud) {
+            return Task::none();
+        }
+        let settings = window::Settings {
+            size: Size::new(172.0, 44.0),
+            resizable: false,
+            decorations: false,
+            level: window::Level::AlwaysOnTop,
+            position: window::Position::Centered,
+            exit_on_close_request: false,
+            ..Default::default()
+        };
+        let (id, task) = window::open(settings);
+        self.windows.insert(id, WindowKind::ModeHud);
+        task.map(Message::WindowOpened)
     }
 
     fn record_smart_switch_for_current_app(&self, vietnamese: bool) {
@@ -1006,23 +1562,46 @@ impl App {
         }
     }
 
+    fn push_recent_esc_word(&mut self, word: String) {
+        let trimmed = word.trim().to_ascii_lowercase();
+        if trimmed.len() < 2 {
+            return;
+        }
+        self.recent_esc_words
+            .retain(|w| !w.eq_ignore_ascii_case(&trimmed));
+        self.recent_esc_words.insert(0, trimmed);
+        self.recent_esc_words.truncate(MAX_RECENT_ESC_WORDS);
+    }
+
     fn handle_bridge_event(&mut self, ev: PlatformBridgeEvent) -> Task<Message> {
         match ev {
             #[cfg(target_os = "macos")]
             PlatformBridgeEvent::RefreshMacContext => {
                 if let Some(hook) = &self.hook
-                    && let Some((app_id, excluded, mode_changed)) =
+                    && let Some((app_id, excluded, mode_changed, secure_blocker)) =
                         hook.refresh_context_on_main_thread()
                 {
                     self.last_external_app_id = Some(app_id.clone());
                     let next_excl = if excluded { Some(app_id) } else { None };
                     let excl_changed = self.active_app_excluded != next_excl;
                     self.active_app_excluded = next_excl;
-                    if mode_changed || excl_changed {
+                    let sec_changed = self.secure_input_blocker != secure_blocker;
+                    self.secure_input_blocker = secure_blocker;
+                    if mode_changed || excl_changed || sec_changed {
                         self.refresh_tray();
+                    }
+                    if mode_changed {
+                        return self.show_mode_hud_if_enabled();
                     }
                 }
                 Task::none()
+            }
+            PlatformBridgeEvent::HudTimeout(seq) => {
+                if seq == self.hud_seq {
+                    self.close_kind(WindowKind::ModeHud)
+                } else {
+                    Task::none()
+                }
             }
             PlatformBridgeEvent::Voice(voice_ev) => match voice_ev {
                 VoiceEvent::StatusChanged(status) => {
@@ -1056,7 +1635,7 @@ impl App {
                 HookEvent::ModeToggled => {
                     self.tray_clicks.on_external_mode_change();
                     self.refresh_tray();
-                    Task::none()
+                    self.show_mode_hud_if_enabled()
                 }
                 HookEvent::FrontmostAppChanged { app_id, excluded } => {
                     self.last_external_app_id = Some(app_id.clone());
@@ -1065,6 +1644,30 @@ impl App {
                         self.active_app_excluded = next_excl;
                         self.refresh_tray();
                     }
+                    Task::none()
+                }
+                HookEvent::ElevationRequired { app_id } => {
+                    if self.elevation_required_app.as_deref() != Some(app_id.as_str()) {
+                        self.elevation_required_app = Some(app_id);
+                        self.refresh_tray();
+                    }
+                    Task::none()
+                }
+                HookEvent::ElevationCleared => {
+                    if self.elevation_required_app.take().is_some() {
+                        self.refresh_tray();
+                    }
+                    Task::none()
+                }
+                HookEvent::SecureInputBlocked(blocker) => {
+                    if self.secure_input_blocker != blocker {
+                        self.secure_input_blocker = blocker;
+                        self.refresh_tray();
+                    }
+                    Task::none()
+                }
+                HookEvent::EscRestoredWord(word) => {
+                    self.push_recent_esc_word(word);
                     Task::none()
                 }
                 HookEvent::InjectionFailed => {
@@ -1090,22 +1693,33 @@ impl App {
                 }
             },
             PlatformBridgeEvent::HotKey(hk_ev) => {
-                let matches_active = self
+                let slot = self
                     .hotkey_manager
                     .as_ref()
-                    .and_then(|m| m.active_id())
-                    .is_some_and(|id| id == hk_ev.id);
-                if !matches_active {
+                    .and_then(|m| m.slot_for_id(hk_ev.id));
+                let Some(slot) = slot else {
                     return Task::none();
-                }
+                };
                 match hk_ev.state {
                     HotKeyState::Pressed => {
                         if !self.hotkey_held {
                             self.hotkey_held = true;
-                            self.tray_clicks.on_external_mode_change();
-                            let next = self.store.toggle_mode();
-                            self.record_smart_switch_for_current_app(next.vietnamese);
-                            self.refresh_tray();
+                            match slot {
+                                HotkeySlot::ToggleMode => {
+                                    self.tray_clicks.on_external_mode_change();
+                                    let next = self.store.toggle_mode();
+                                    self.record_smart_switch_for_current_app(next.vietnamese);
+                                    self.refresh_tray();
+                                    return self.show_mode_hud_if_enabled();
+                                }
+                                HotkeySlot::OpenConverter => {
+                                    let _ = self.load_clipboard_into_converter();
+                                    return self.open_or_focus(WindowKind::Converter);
+                                }
+                                HotkeySlot::QuickConvert => {
+                                    return self.perform_quick_convert_clipboard();
+                                }
+                            }
                         }
                     }
                     HotKeyState::Released => {
@@ -1123,7 +1737,7 @@ impl App {
                     let next = self.store.toggle_mode();
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
-                    Task::none()
+                    self.show_mode_hud_if_enabled()
                 } else if ids.voice.as_ref().is_some_and(|id| *id == menu_ev.id) {
                     if self.edition.is_pro() {
                         self.main_tab = MainTab::Voice;
@@ -1133,6 +1747,14 @@ impl App {
                     self.open_or_focus(WindowKind::Main)
                 } else if menu_ev.id == ids.convert {
                     self.open_or_focus(WindowKind::Converter)
+                } else if menu_ev.id == ids.quick_convert {
+                    self.perform_quick_convert_clipboard()
+                } else if ids
+                    .secure_input_help
+                    .as_ref()
+                    .is_some_and(|id| *id == menu_ev.id)
+                {
+                    self.show_secure_input_help()
                 } else if menu_ev.id == ids.exit {
                     self.update(Message::ExitApp)
                 } else {
@@ -1184,9 +1806,268 @@ impl App {
                     let next = self.store.toggle_mode();
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
+                    return self.show_mode_hud_if_enabled();
                 }
                 Task::none()
             }
+        }
+    }
+
+    fn load_clipboard_into_converter(&mut self) -> Task<Message> {
+        let en = self.store.current().english_ui;
+        let rich = read_rich_clipboard()
+            .ok()
+            .filter(|d| d.plain.as_deref().is_some_and(|s| !s.is_empty()) || d.has_rich_format());
+        if let Some(data) = rich {
+            let txt = data.plain.clone().unwrap_or_default();
+            let has_rich = data.has_rich_format();
+            self.converter_state.detected_source = converter::detect_charset(&txt);
+            self.converter_state.loaded_rich = Some(data);
+            self.converter_state.converted_rich = None;
+            self.converter_state.input = text_editor::Content::with_text(&txt);
+            self.converter_state.output = text_editor::Content::new();
+            self.converter_state.status = if has_rich {
+                t(
+                    en,
+                    "Đã đọc Clipboard (có định dạng RTF/HTML).",
+                    "Clipboard loaded (with RTF/HTML formatting).",
+                )
+                .to_string()
+            } else {
+                t(en, "Đã đọc Clipboard.", "Clipboard loaded.").to_string()
+            };
+            return Task::none();
+        }
+        match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+            Ok(txt) => {
+                self.converter_state.detected_source = converter::detect_charset(&txt);
+                self.converter_state.loaded_rich = None;
+                self.converter_state.converted_rich = None;
+                self.converter_state.input = text_editor::Content::with_text(&txt);
+                self.converter_state.output = text_editor::Content::new();
+                self.converter_state.status =
+                    t(en, "Đã đọc Clipboard.", "Clipboard loaded.").to_string();
+                Task::none()
+            }
+            Err(_) => self.show_notice(
+                t(
+                    en,
+                    "Clipboard không chứa văn bản Unicode.",
+                    "Clipboard has no Unicode text.",
+                )
+                .to_string(),
+            ),
+        }
+    }
+
+    fn handle_import_shortcuts(&mut self) -> Task<Message> {
+        let en = self.store.current().english_ui;
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                t(
+                    en,
+                    "Bảng gõ tắt (UniKey/EVKey/INI)",
+                    "Macro tables (UniKey/EVKey/INI)",
+                ),
+                &["txt", "ini", "ukm"],
+            )
+            .add_filter(t(en, "Mọi tệp", "All files"), &["*"])
+            .pick_file()
+        else {
+            return Task::none();
+        };
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => return self.show_notice(e.to_string()),
+        };
+        let imported = parse_external_macros(&raw);
+        if imported.is_empty() {
+            return self.show_notice(
+                t(
+                    en,
+                    "Không tìm thấy mục gõ tắt hợp lệ nào (hỗ trợ dạng khóa=giá trị hoặc khóa:giá trị của UniKey/EVKey).",
+                    "No valid macro entries found (supports Seamora key=value and UniKey/EVKey key:value formats).",
+                )
+                .to_string(),
+            );
+        }
+        let current = parse_shortcuts_text(&self.shortcuts_editor.content.text());
+        if current.is_empty() {
+            let formatted = format_shortcuts_text(&imported);
+            self.shortcuts_editor.set_draft_text(formatted);
+            return Task::none();
+        }
+        let count = imported.len();
+        let intro = if en {
+            format!("Found {count} shortcuts in the selected file.")
+        } else {
+            format!("Tìm thấy {count} mục gõ tắt trong tệp vừa chọn.")
+        };
+        self.show_dialog(DialogState {
+            english: en,
+            intro: Some(intro),
+            bullets: Vec::new(),
+            outro: None,
+            question: Some(
+                t(
+                    en,
+                    "Bạn muốn gộp vào danh sách hiện tại hay thay thế toàn bộ?",
+                    "Do you want to merge into the current list or replace everything?",
+                )
+                .to_string(),
+            ),
+            kind: DialogKind::Choice {
+                primary_label: t(en, "Gộp vào danh sách", "Merge").to_string(),
+                primary: ConfirmAction::ImportShortcutsMerge(imported.clone()),
+                secondary_label: t(en, "Thay thế toàn bộ", "Replace all").to_string(),
+                secondary: ConfirmAction::ImportShortcutsReplace(imported),
+            },
+        })
+    }
+
+    fn execute_dialog_action(&mut self, action: Option<ConfirmAction>) -> Task<Message> {
+        let close_task = self.close_kind(WindowKind::Dialog);
+        let follow_up = match action {
+            Some(ConfirmAction::AcceptHotkeyConflict(spec)) => self.register_and_apply_hotkey(spec),
+            Some(ConfirmAction::OverwriteClipboard(payload)) => {
+                let en = self.store.current().english_ui;
+                let is_rich = payload.has_rich_format();
+                let res = if is_rich {
+                    write_rich_clipboard(&payload)
+                } else {
+                    let plain = payload.plain.unwrap_or_default();
+                    arboard::Clipboard::new()
+                        .and_then(|mut cb| cb.set_text(plain))
+                        .map_err(|e| e.to_string())
+                };
+                match res {
+                    Ok(()) => {
+                        self.converter_state.status = if is_rich {
+                            t(
+                                en,
+                                "Đã ghi Clipboard (giữ định dạng RTF/HTML).",
+                                "Copied (preserved RTF/HTML formatting).",
+                            )
+                            .to_string()
+                        } else {
+                            t(en, "Đã ghi Clipboard.", "Copied.").to_string()
+                        };
+                        Task::none()
+                    }
+                    Err(e) => self.show_notice(e),
+                }
+            }
+            Some(ConfirmAction::ImportShortcutsMerge(imported)) => {
+                let mut merged = parse_shortcuts_text(&self.shortcuts_editor.content.text());
+                for (k, v) in imported.iter() {
+                    merged.insert(k, v);
+                }
+                let formatted = format_shortcuts_text(&merged);
+                self.shortcuts_editor.set_draft_text(formatted);
+                Task::none()
+            }
+            Some(ConfirmAction::ImportShortcutsReplace(imported)) => {
+                let formatted = format_shortcuts_text(&imported);
+                self.shortcuts_editor.set_draft_text(formatted);
+                Task::none()
+            }
+            None => Task::none(),
+        };
+        Task::batch([close_task, follow_up])
+    }
+
+    fn show_secure_input_help(&mut self) -> Task<Message> {
+        let en = self.store.current().english_ui;
+        let intro = match &self.secure_input_blocker {
+            Some(info) if info.is_background_stuck => {
+                if en {
+                    format!(
+                        "macOS Secure Input is currently held in the background by {}. macOS blocks all third-party Vietnamese keyboards until that app releases it.",
+                        info.app_name
+                    )
+                } else {
+                    format!(
+                        "macOS Secure Input hiện đang bị khóa nền bởi {}. Hệ điều hành macOS sẽ chặn mọi bộ gõ tiếng Việt cho đến khi ứng dụng này nhả khóa.",
+                        info.app_name
+                    )
+                }
+            }
+            Some(info) => {
+                if en {
+                    format!(
+                        "macOS Secure Input is currently active in {} (typical when focused inside a password field).",
+                        info.app_name
+                    )
+                } else {
+                    format!(
+                        "macOS Secure Input đang bật trong {} (bình thường khi con trỏ đang ở ô mật khẩu).",
+                        info.app_name
+                    )
+                }
+            }
+            None => t(
+                en,
+                "Hiện không có ứng dụng nào giữ khóa Secure Input. Nếu bộ gõ từng bị tạm dừng bất ngờ trên macOS, đây là cách xử lý nhanh:",
+                "No app is currently holding Secure Input. If macOS ever pauses Vietnamese typing unexpectedly, try these quick steps:",
+            )
+            .to_string(),
+        };
+        let bullets = if en {
+            vec![
+                "Switch to the app named above and close any open password prompt, login tab, or Terminal sudo prompt.".to_string(),
+                "If it remains stuck, quit and reopen that app (common with Chrome, 1Password, iTerm2, or Login dialogs).".to_string(),
+                "Quickest global reset: lock the screen (Ctrl+Cmd+Q) and unlock it again.".to_string(),
+            ]
+        } else {
+            vec![
+                "Chuyển sang ứng dụng nêu trên và đóng ô nhập mật khẩu, tab đăng nhập hoặc lệnh sudo đang mở.".to_string(),
+                "Nếu vẫn bị kẹt, hãy thoát hoàn toàn (Cmd+Q) và mở lại ứng dụng đó (thường gặp với Chrome, 1Password, iTerm2, Zalo).".to_string(),
+                "Cách gỡ kẹt nhanh nhất toàn máy: khóa màn hình (Ctrl+Cmd+Q) rồi mở khóa lại.".to_string(),
+            ]
+        };
+        self.show_dialog(DialogState {
+            english: en,
+            intro: Some(intro),
+            bullets,
+            outro: None,
+            question: None,
+            kind: DialogKind::Notice,
+        })
+    }
+
+    fn handle_export_shortcuts(&mut self) -> Task<Message> {
+        let en = self.store.current().english_ui;
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("seamora-shortcuts.txt")
+            .add_filter(
+                t(
+                    en,
+                    "Định dạng UniKey / EVKey (.txt)",
+                    "UniKey / EVKey format (.txt)",
+                ),
+                &["txt"],
+            )
+            .add_filter(
+                t(en, "Định dạng Seamora (.ini)", "Seamora format (.ini)"),
+                &["ini"],
+            )
+            .save_file()
+        else {
+            return Task::none();
+        };
+        let map = parse_shortcuts_text(&self.shortcuts_editor.content.text());
+        let is_ini = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ini"));
+        let out = if is_ini {
+            format_shortcuts_text(&map)
+        } else {
+            format_unikey_macros(&map)
+        };
+        match fs::write(&path, out) {
+            Ok(()) => Task::none(),
+            Err(e) => self.show_notice(e.to_string()),
         }
     }
 
@@ -1239,30 +2120,199 @@ impl App {
         Task::none()
     }
 
+    fn toggle_action_hotkey(&mut self, slot: HotkeySlot, enable: bool) -> Task<Message> {
+        let cur = self.store.current();
+        let en = cur.english_ui;
+        let spec: ActionHotkeySpec = match slot {
+            HotkeySlot::OpenConverter => cur.convert_hotkey,
+            HotkeySlot::QuickConvert => cur.quick_convert_hotkey,
+            HotkeySlot::ToggleMode => return Task::none(),
+        };
+        if !enable {
+            if let Some(mgr) = self.hotkey_manager.as_mut() {
+                mgr.unregister_slot(slot);
+            }
+            self.mutate_live(|o| match slot {
+                HotkeySlot::OpenConverter => o.convert_hotkey_enabled = false,
+                HotkeySlot::QuickConvert => o.quick_convert_hotkey_enabled = false,
+                HotkeySlot::ToggleMode => {}
+            });
+            return Task::none();
+        }
+        if let Some(mgr) = self.hotkey_manager.as_mut()
+            && let Err(err) = mgr.register_slot(slot, spec)
+        {
+            let display = spec.display_for(TargetOs::current());
+            let msg = match err {
+                HotkeyRegisterError::AlreadyRegistered => {
+                    if en {
+                        format!(
+                            "Cannot register {display} because another application or shortcut already uses it."
+                        )
+                    } else {
+                        format!(
+                            "Không thể đăng ký {display} vì phím tắt này đang được ứng dụng khác sử dụng."
+                        )
+                    }
+                }
+                HotkeyRegisterError::OsError(code) => {
+                    if en {
+                        format!("Cannot register {display} (error code {code}).")
+                    } else {
+                        format!("Không thể đăng ký {display} (mã lỗi {code}).")
+                    }
+                }
+            };
+            return self.show_notice(msg);
+        }
+        self.mutate_live(|o| match slot {
+            HotkeySlot::OpenConverter => o.convert_hotkey_enabled = true,
+            HotkeySlot::QuickConvert => o.quick_convert_hotkey_enabled = true,
+            HotkeySlot::ToggleMode => {}
+        });
+        Task::none()
+    }
+
+    fn perform_quick_convert_clipboard(&mut self) -> Task<Message> {
+        let en = self.store.current().english_ui;
+        let opts = self.converter_state.convert_options();
+
+        // Rich RTF/HTML path (Word/Excel formatting preserved — P1.1)
+        if self.converter_state.preserve_formatting
+            && let Ok(rich) = read_rich_clipboard()
+            && rich.has_rich_format()
+        {
+            let src_plain = rich.plain.clone().unwrap_or_default();
+            match convert_rich_payload(&rich, opts, self.converter_state.remap_legacy_fonts) {
+                Ok((converted, resolved)) => {
+                    if write_rich_clipboard(&converted).is_ok() {
+                        let out_plain = converted.plain.clone().unwrap_or_default();
+                        self.converter_state.detected_source = Some(resolved);
+                        self.converter_state.loaded_rich = Some(rich);
+                        self.converter_state.converted_rich = Some(converted);
+                        self.converter_state.input = text_editor::Content::with_text(&src_plain);
+                        self.converter_state.output = text_editor::Content::with_text(&out_plain);
+                        self.converter_state.status = format!(
+                            "{} ({} → {}, RTF/HTML)",
+                            t(en, "Đã chuyển mã Clipboard", "Clipboard converted"),
+                            resolved.display_name(),
+                            self.converter_state.target.display_name(),
+                        );
+                    }
+                    return Task::none();
+                }
+                Err(e) => {
+                    self.converter_state.status = e.to_string();
+                    return Task::none();
+                }
+            }
+        }
+
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return Task::none();
+        };
+        let Ok(txt) = cb.get_text() else {
+            self.converter_state.status = t(
+                en,
+                "Clipboard không chứa văn bản.",
+                "Clipboard has no text.",
+            )
+            .to_string();
+            return Task::none();
+        };
+        if txt.is_empty() {
+            return Task::none();
+        }
+        match converter::convert_text_with_options(&txt, opts) {
+            Ok(res) => {
+                if cb.set_text(res.text.clone()).is_ok() {
+                    self.converter_state.detected_source = Some(res.resolved_source);
+                    self.converter_state.loaded_rich = None;
+                    self.converter_state.converted_rich = None;
+                    self.converter_state.input = text_editor::Content::with_text(&txt);
+                    self.converter_state.output = text_editor::Content::with_text(&res.text);
+                    self.converter_state.status = format!(
+                        "{} ({} → {})",
+                        t(en, "Đã chuyển mã Clipboard", "Clipboard converted"),
+                        res.resolved_source.display_name(),
+                        self.converter_state.target.display_name(),
+                    );
+                }
+                Task::none()
+            }
+            Err(e) => {
+                self.converter_state.status = e.to_string();
+                Task::none()
+            }
+        }
+    }
+
     fn sync_hotkey_on_load(&mut self) -> Option<Task<Message>> {
         let o = self.store.current();
+        let mut notice_task = None;
+
         if !o.hotkey_enabled {
             if let Some(mgr) = self.hotkey_manager.as_mut() {
                 mgr.unregister();
             }
-            return None;
+        } else {
+            let essential = check_hotkey_conflicts(o.hotkey).is_blocked;
+            let registered = !essential
+                && self
+                    .hotkey_manager
+                    .as_mut()
+                    .is_some_and(|m| m.register(o.hotkey).is_ok());
+            if !registered {
+                if let Some(mgr) = self.hotkey_manager.as_mut() {
+                    mgr.unregister();
+                }
+                self.store.set(o.with_hotkey_enabled(false));
+                self.refresh_tray();
+                let notice =
+                    HotkeyText::turned_off(o.hotkey, TargetOs::current(), essential, o.english_ui);
+                notice_task = Some(self.show_notice(notice));
+            }
         }
-        let essential = check_hotkey_conflicts(o.hotkey).is_blocked;
-        let registered = !essential
-            && self
-                .hotkey_manager
-                .as_mut()
-                .is_some_and(|m| m.register(o.hotkey).is_ok());
-        if registered {
-            return None;
+
+        // Sync converter global hotkeys (disable silently if already taken on startup).
+        for (slot, enabled, spec) in [
+            (
+                HotkeySlot::OpenConverter,
+                o.convert_hotkey_enabled,
+                o.convert_hotkey,
+            ),
+            (
+                HotkeySlot::QuickConvert,
+                o.quick_convert_hotkey_enabled,
+                o.quick_convert_hotkey,
+            ),
+        ] {
+            if !enabled {
+                if let Some(mgr) = self.hotkey_manager.as_mut() {
+                    mgr.unregister_slot(slot);
+                }
+            } else {
+                let ok = self
+                    .hotkey_manager
+                    .as_mut()
+                    .is_some_and(|m| m.register_slot(slot, spec).is_ok());
+                if !ok {
+                    if let Some(mgr) = self.hotkey_manager.as_mut() {
+                        mgr.unregister_slot(slot);
+                    }
+                    let mut next = (*self.store.current()).clone();
+                    match slot {
+                        HotkeySlot::OpenConverter => next.convert_hotkey_enabled = false,
+                        HotkeySlot::QuickConvert => next.quick_convert_hotkey_enabled = false,
+                        HotkeySlot::ToggleMode => {}
+                    }
+                    self.store.set(next);
+                    self.refresh_tray();
+                }
+            }
         }
-        if let Some(mgr) = self.hotkey_manager.as_mut() {
-            mgr.unregister();
-        }
-        self.store.set(o.with_hotkey_enabled(false));
-        self.refresh_tray();
-        let notice = HotkeyText::turned_off(o.hotkey, TargetOs::current(), essential, o.english_ui);
-        Some(self.show_notice(notice))
+
+        notice_task
     }
 
     fn handle_convert_file(&mut self) -> Task<Message> {
@@ -1300,19 +2350,81 @@ impl App {
             return Task::none();
         };
 
-        match converter::convert_file(
-            &open_path,
-            &save_path,
-            self.converter_state.source,
-            self.converter_state.target,
-        ) {
-            Ok(()) => {
-                self.converter_state.status =
-                    t(en, "Đã lưu tệp chuyển mã.", "Converted file saved.").to_string();
+        let opts = self.converter_state.convert_options();
+        match converter::convert_file_with_options(&open_path, &save_path, opts) {
+            Ok(resolved) => {
+                self.converter_state.detected_source = Some(resolved);
+                self.converter_state.status = format!(
+                    "{} ({} → {})",
+                    t(en, "Đã lưu tệp chuyển mã", "Converted file saved"),
+                    resolved.display_name(),
+                    self.converter_state.target.display_name(),
+                );
                 Task::none()
             }
             Err(e) => self.show_notice(e.to_string()),
         }
+    }
+
+    fn handle_convert_batch_files(&mut self) -> Task<Message> {
+        let en = self.store.current().english_ui;
+        let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                t(en, "Tệp văn bản", "Text files"),
+                &["txt", "csv", "tsv", "md", "log"],
+            )
+            .add_filter(t(en, "Mọi tệp", "All files"), &["*"])
+            .pick_files()
+        else {
+            return Task::none();
+        };
+        if files.is_empty() {
+            return Task::none();
+        }
+        let default_dir = files[0]
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let Some(out_dir) = rfd::FileDialog::new()
+            .set_directory(&default_dir)
+            .pick_folder()
+        else {
+            return Task::none();
+        };
+
+        let opts = self.converter_state.convert_options();
+        let mut ok_count = 0usize;
+        let mut first_err: Option<String> = None;
+        for src in &files {
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            let ext = src.extension().and_then(|s| s.to_str());
+            let name = match ext {
+                Some(e) if !e.is_empty() => format!("{stem}-converted.{e}"),
+                _ => format!("{stem}-converted"),
+            };
+            let dst = out_dir.join(name);
+            match converter::convert_file_with_options(src, &dst, opts) {
+                Ok(_) => ok_count += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!(
+                            "{}: {e}",
+                            src.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                        ));
+                    }
+                }
+            }
+        }
+        let total = files.len();
+        self.converter_state.status = if en {
+            format!("Batch converted {ok_count}/{total} files.")
+        } else {
+            format!("Đã chuyển mã {ok_count}/{total} tệp.")
+        };
+        if let Some(err) = first_err {
+            return self.show_notice(err);
+        }
+        Task::none()
     }
 
     fn show_notice(&mut self, text: String) -> Task<Message> {
@@ -1338,24 +2450,44 @@ impl App {
     }
 
     fn open_or_focus(&mut self, kind: WindowKind) -> Task<Message> {
+        if kind == WindowKind::Main {
+            // Re-check competing IMEs and System theme when user opens Control Panel.
+            self.competing_imes = detect_competing_imes();
+            sync_theme_palette(self.cached_opts.theme_mode);
+        }
         activate_app_on_main_thread();
         if let Some((&id, _)) = self.windows.iter().find(|(_, k)| **k == kind) {
             return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
         }
         let size = match kind {
             WindowKind::Main => {
-                let extra = if self.permission != PermissionStatus::Granted {
-                    68.0
+                let mut banners = 0usize;
+                if self.permission != PermissionStatus::Granted {
+                    banners += 1;
+                }
+                if self.elevation_required_app.is_some() {
+                    banners += 1;
+                }
+                if self.secure_input_blocker.is_some() {
+                    banners += 1;
+                }
+                if !self.competing_imes.is_empty() && !self.ime_conflict_dismissed {
+                    banners += 1;
+                }
+                let extra = (banners.min(3) as f32) * 56.0;
+                let win_admin_extra = if TargetOs::current() == TargetOs::Windows {
+                    52.0
                 } else {
                     0.0
                 };
-                Size::new(880.0, 515.0 + extra)
+                Size::new(900.0, 575.0 + extra + win_admin_extra)
             }
-            WindowKind::Converter => Size::new(560.0, 540.0),
-            WindowKind::Shortcuts => Size::new(520.0, 470.0),
-            WindowKind::ExcludedApps => Size::new(520.0, 440.0),
-            WindowKind::About => Size::new(450.0, 490.0),
+            WindowKind::Converter => Size::new(630.0, 625.0),
+            WindowKind::Shortcuts => Size::new(560.0, 490.0),
+            WindowKind::ExcludedApps => Size::new(620.0, 500.0),
+            WindowKind::About => Size::new(460.0, 500.0),
             WindowKind::Dialog => Size::new(480.0, 265.0),
+            WindowKind::ModeHud => Size::new(172.0, 44.0),
         };
         let settings = window::Settings {
             size,

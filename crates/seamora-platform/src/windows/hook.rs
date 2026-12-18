@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use seamora_core::settings::SettingsStore;
+use seamora_core::settings::{Options, SettingsStore};
 use seamora_core::viet::Edit;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
@@ -47,8 +47,13 @@ use crate::hook::processor::{
     HookAction, HookProcessor, KeyInput, LogicalKey, PunctKey, TrailingAction,
 };
 use crate::logger::log_hook;
+use crate::time::current_local_datetime;
 use crate::traits::{DeliveryMode, HookEvent, HookEventSink, INJECTION_MARKER, TextInjectError};
-use crate::windows::input::{build_edit_inputs, make_key_input};
+use crate::windows::clipboard::stage_clipboard_for_paste;
+use crate::windows::input::{
+    build_clipboard_paste_inputs_with_options, build_edit_inputs, build_edit_inputs_with_options,
+    make_key_input,
+};
 
 const WATCHDOG_TIMER_ID: usize = 1;
 const WATCHDOG_INTERVAL_MS: u32 = 2_000;
@@ -117,6 +122,64 @@ pub fn is_shell_chrome_class(cls: &str) -> bool {
     )
 }
 
+/// Windows executables that should use `Direct` delivery (no `U+202F` GuardChar) by default
+/// to avoid garbled glyph artifacts in terminals, CAD, and remote desktop clients (P0.2).
+const WINDOWS_DIRECT_EXES: &[&str] = &[
+    "windowsterminal.exe",
+    "wt.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+    "mintty.exe",
+    "putty.exe",
+    "acad.exe",
+    "revit.exe",
+    "mstsc.exe",
+];
+
+/// Legacy Windows tax/accounting applications that reliably accept Vietnamese Unicode via
+/// clipboard paste (`DeliveryMode::Clipboard`) rather than direct `SendInput` (P0.2).
+const WINDOWS_CLIPBOARD_EXES: &[&str] = &["htkk.exe", "itaxviewer.exe"];
+
+/// Resolve built-in default Windows delivery mode for a target executable and window class.
+pub fn default_windows_delivery_mode(exe_name: Option<&str>, window_class: &str) -> DeliveryMode {
+    if let Some(exe) = exe_name {
+        let lower = exe.to_ascii_lowercase();
+        if WINDOWS_CLIPBOARD_EXES.contains(&lower.as_str()) {
+            return DeliveryMode::Clipboard;
+        }
+        if WINDOWS_DIRECT_EXES.contains(&lower.as_str()) {
+            return DeliveryMode::Direct;
+        }
+    }
+    if is_classic_edit_class(window_class) {
+        DeliveryMode::Direct
+    } else {
+        DeliveryMode::GuardChar
+    }
+}
+
+/// Resolve effective Windows delivery mode honoring `app_profiles.ini`, `AlwaysUseClipboard`,
+/// and built-in executable/control defaults (P0.2).
+pub fn resolve_windows_delivery_mode(
+    exe_name: Option<&str>,
+    window_class: &str,
+    opts: &Options,
+) -> DeliveryMode {
+    if let Some(exe) = exe_name
+        && let Some(ov) = opts.app_profiles.get(exe)
+    {
+        return DeliveryMode::from_override(ov);
+    }
+    if opts.always_use_clipboard {
+        return DeliveryMode::Clipboard;
+    }
+    default_windows_delivery_mode(exe_name, window_class)
+}
+
 fn is_own_family_exe(exe: &str, own_exe: Option<&str>) -> bool {
     exe.eq_ignore_ascii_case("seamora-key.exe")
         || exe.eq_ignore_ascii_case("seamora-key-pro.exe")
@@ -144,6 +207,7 @@ struct WinHookState {
     target_pid: u32,
     target_app_id: Option<String>,
     target_excluded: bool,
+    elevation_blocked_app: Option<String>,
     last_opts_gen_for_target: u64,
     allowed: bool,
     delivery_mode: DeliveryMode,
@@ -346,6 +410,7 @@ fn run_win_hook_thread(
             target_pid: 0,
             target_app_id: None,
             target_excluded: false,
+            elevation_blocked_app: None,
             last_opts_gen_for_target: 0,
             allowed: false,
             delivery_mode: DeliveryMode::Direct,
@@ -758,13 +823,31 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
     };
     let opts = st.settings.current();
     let opts_gen = st.settings.generation();
+    let now_ms = unsafe { GetTickCount() } as u64;
+    let now_dt = if opts.shortcuts_enabled {
+        Some(current_local_datetime())
+    } else {
+        None
+    };
 
-    match st
-        .processor
-        .handle_key(key_input, &opts, opts_gen, target_allowed)
-    {
+    let action =
+        st.processor
+            .handle_key_at(key_input, &opts, opts_gen, target_allowed, now_ms, now_dt);
+    if let Some(restored) = st.processor.take_last_esc_restored() {
+        (st.sink)(HookEvent::EscRestoredWord(restored));
+    }
+
+    match action {
         HookAction::PassThrough => false,
         HookAction::Swallow => true,
+        HookAction::ToggleCapsLock => {
+            let scan = unsafe { MapVirtualKeyW(VK_CAPITAL as u32, 0) as u16 };
+            send_inputs(&[
+                make_key_input(VK_CAPITAL, scan, 0),
+                make_key_input(VK_CAPITAL, scan, KEYEVENTF_KEYUP),
+            ]);
+            true
+        }
         HookAction::ToggleMode => {
             let _ = validate_target(st);
             let next = st.settings.toggle_mode();
@@ -775,7 +858,8 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
                 st.settings.record_app_mode(&app_id, next.vietnamese);
             }
             (st.sink)(HookEvent::ModeToggled);
-            false
+            // Swallow Caps Lock release so OS LED does not flip on Caps Lock tap; let Shift/Ctrl release pass through.
+            key_input.key == LogicalKey::CapsLock
         }
         HookAction::Inject { edit, trailing } => {
             if !verify_focus_unchanged(st) {
@@ -909,6 +993,20 @@ fn validate_target(st: &mut WinHookState) -> bool {
             process_integrity_pid(fp)
         };
         let latin_layout = is_supported_windows_hkl(hkl);
+        let elevation_blocked = !is_own_app && !excluded && il > st.own_integrity;
+        let next_elev_app = if elevation_blocked {
+            st.target_app_id.clone()
+        } else {
+            None
+        };
+        if st.elevation_blocked_app != next_elev_app {
+            st.elevation_blocked_app = next_elev_app.clone();
+            if let Some(app_id) = next_elev_app {
+                (st.sink)(HookEvent::ElevationRequired { app_id });
+            } else {
+                (st.sink)(HookEvent::ElevationCleared);
+            }
+        }
         st.allowed = latin_layout
             && !is_own_app
             && !excluded
@@ -916,8 +1014,9 @@ fn validate_target(st: &mut WinHookState) -> bool {
             && il <= st.own_integrity
             && !is_classic_password(f);
         let cls = window_class_name(if !f.is_null() { f } else { fg });
-        st.delivery_mode = if st.allowed && !is_classic_edit_class(&cls) {
-            DeliveryMode::GuardChar
+        let opts = st.settings.current();
+        st.delivery_mode = if st.allowed {
+            resolve_windows_delivery_mode(st.target_app_id.as_deref(), &cls, &opts)
         } else {
             DeliveryMode::Direct
         };
@@ -949,7 +1048,51 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
         send_inputs(&[make_key_input(VK_RSHIFT, st.rshift_scan, KEYEVENTF_KEYUP)]);
     }
 
-    let seq = build_edit_inputs(edit, trailing, st.delivery_mode, st.back_scan);
+    let mut insert_text = edit.insert.clone();
+    if let TrailingAction::Char(ch) = trailing {
+        insert_text.push(ch);
+    }
+
+    let multiline_shift_enter = st.settings.current().multiline_shift_enter;
+    let long_multiline_paste =
+        !multiline_shift_enter && insert_text.contains('\n') && insert_text.chars().count() > 32;
+    let use_clipboard = long_multiline_paste
+        || (st.delivery_mode == DeliveryMode::Clipboard
+            && !insert_text.is_empty()
+            && !insert_text.is_ascii());
+
+    let seq = if use_clipboard && stage_clipboard_for_paste(&insert_text) {
+        let use_shift_insert = st.target_app_id.as_deref().is_some_and(|exe| {
+            matches!(
+                exe,
+                "cmd.exe"
+                    | "conhost.exe"
+                    | "mintty.exe"
+                    | "putty.exe"
+                    | "powershell.exe"
+                    | "pwsh.exe"
+            )
+        });
+        build_clipboard_paste_inputs_with_options(
+            edit.delete,
+            trailing,
+            st.back_scan,
+            use_shift_insert,
+        )
+    } else {
+        let effective_mode = if st.delivery_mode == DeliveryMode::Clipboard {
+            DeliveryMode::Direct
+        } else {
+            st.delivery_mode
+        };
+        build_edit_inputs_with_options(
+            edit,
+            trailing,
+            effective_mode,
+            st.back_scan,
+            multiline_shift_enter,
+        )
+    };
     if !seq.is_empty() && send_inputs(&seq) != seq.len() as u32 {
         st.processor.reset_word();
         (st.sink)(HookEvent::InjectionFailed);

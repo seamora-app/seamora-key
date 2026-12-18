@@ -83,3 +83,87 @@ fn windows_send_input_payload_matches_vkey_spec() {
         assert_eq!(enter_seq[9].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
     }
 }
+
+#[test]
+fn p0_windows_delivery_profiles_and_clipboard_paste_sequence() {
+    use seamora_core::app_rules::AppDeliveryOverride;
+    use seamora_core::settings::Options;
+    use seamora_platform::windows::hook::{
+        default_windows_delivery_mode, resolve_windows_delivery_mode,
+    };
+    use seamora_platform::windows::input::build_clipboard_paste_inputs;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
+
+    assert_eq!(
+        default_windows_delivery_mode(Some("HTKK.exe"), "ThunderRT6TextBox"),
+        DeliveryMode::Clipboard
+    );
+    assert_eq!(
+        default_windows_delivery_mode(Some("WindowsTerminal.exe"), "CASCADIA_HOSTING_WINDOW_CLASS"),
+        DeliveryMode::Direct
+    );
+    assert_eq!(
+        default_windows_delivery_mode(Some("acad.exe"), "AfxMDIFrame"),
+        DeliveryMode::Direct
+    );
+    assert_eq!(
+        default_windows_delivery_mode(Some("EXCEL.EXE"), "EXCEL7"),
+        DeliveryMode::GuardChar
+    );
+    assert_eq!(
+        default_windows_delivery_mode(Some("Zalo.exe"), "Chrome_WidgetWin_1"),
+        DeliveryMode::GuardChar
+    );
+
+    let mut opts = Options::defaults();
+    opts.always_use_clipboard = true;
+    opts.app_profiles
+        .set("WindowsTerminal.exe", AppDeliveryOverride::Direct);
+    assert_eq!(
+        resolve_windows_delivery_mode(Some("WindowsTerminal.exe"), "Any", &opts),
+        DeliveryMode::Direct
+    );
+    assert_eq!(
+        resolve_windows_delivery_mode(Some("MISA.exe"), "Any", &opts),
+        DeliveryMode::Clipboard
+    );
+
+    let paste = build_clipboard_paste_inputs(2, TrailingAction::HardwareKey(LogicalKey::Enter), 0);
+    // 2 backspaces (4 events) + Ctrl+V (4 events) + Enter (2 events) = 10 events
+    assert_eq!(paste.len(), 10);
+    unsafe {
+        assert_eq!(paste[4].Anonymous.ki.wVk, VK_CONTROL);
+        assert_eq!(paste[5].Anonymous.ki.wVk, 0x56); // 'V'
+        assert_eq!(paste[8].Anonymous.ki.wVk, VK_RETURN);
+        for item in &paste {
+            assert_eq!(item.Anonymous.ki.dwExtraInfo, INJECTION_MARKER as usize);
+        }
+    }
+
+    // Shift+Insert clipboard paste mode for legacy console hosts
+    use seamora_platform::windows::input::{
+        build_clipboard_paste_inputs_with_options, build_edit_inputs_with_options,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_INSERT, VK_SHIFT};
+    let shift_ins = build_clipboard_paste_inputs_with_options(1, TrailingAction::None, 0, true);
+    assert_eq!(shift_ins.len(), 6);
+    unsafe {
+        assert_eq!(shift_ins[2].Anonymous.ki.wVk, VK_SHIFT);
+        assert_eq!(shift_ins[3].Anonymous.ki.wVk, VK_INSERT);
+    }
+
+    // Multi-line Shift+Enter shortcut delivery
+    let ml = build_edit_inputs_with_options(
+        &Edit::new(0, "a\nb"),
+        TrailingAction::None,
+        DeliveryMode::Direct,
+        0,
+        true,
+    );
+    // 'a' (2) + Shift+Enter (4) + 'b' (2) = 8 events
+    assert_eq!(ml.len(), 8);
+    unsafe {
+        assert_eq!(ml[2].Anonymous.ki.wVk, VK_SHIFT);
+        assert_eq!(ml[3].Anonymous.ki.wVk, VK_RETURN);
+    }
+}

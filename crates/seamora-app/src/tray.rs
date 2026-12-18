@@ -1,6 +1,6 @@
 use seamora_core::i18n::t;
 use seamora_core::settings::Options;
-use seamora_platform::traits::PermissionStatus;
+use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
 use seamora_voice_api::{Edition, VoiceStatus};
 use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -12,6 +12,8 @@ pub struct TrayMenuIds {
     pub voice: Option<MenuId>,
     pub show: MenuId,
     pub convert: MenuId,
+    pub quick_convert: MenuId,
+    pub secure_input_help: Option<MenuId>,
     pub exit: MenuId,
 }
 
@@ -21,10 +23,14 @@ pub struct TrayController {
     tray: TrayIcon,
     viet_icon: Icon,
     eng_icon: Icon,
+    viet_mono_icon: Icon,
+    eng_mono_icon: Icon,
     toggle_item: MenuItem,
     voice_item: Option<MenuItem>,
     show_item: MenuItem,
     convert_item: MenuItem,
+    quick_convert_item: MenuItem,
+    secure_input_help_item: Option<MenuItem>,
     exit_item: MenuItem,
 }
 
@@ -38,11 +44,16 @@ impl TrayController {
     ) -> Result<(Self, TrayMenuIds), String> {
         let viet_icon = icons::vn_tray_icon();
         let eng_icon = icons::en_tray_icon();
+        let viet_mono_icon = icons::vn_mono_tray_icon();
+        let eng_mono_icon = icons::en_mono_tray_icon();
 
         let toggle_item = MenuItem::new("", true, None);
         let voice_item = edition.is_pro().then(|| MenuItem::new("", true, None));
         let show_item = MenuItem::new("", true, None);
         let convert_item = MenuItem::new("", true, None);
+        let quick_convert_item = MenuItem::new("", true, None);
+        let secure_input_help_item =
+            cfg!(target_os = "macos").then(|| MenuItem::new("", true, None));
         let exit_item = MenuItem::new("", true, None);
 
         let ids = TrayMenuIds {
@@ -50,6 +61,10 @@ impl TrayController {
             voice: voice_item.as_ref().map(|item| item.id().clone()),
             show: show_item.id().clone(),
             convert: convert_item.id().clone(),
+            quick_convert: quick_convert_item.id().clone(),
+            secure_input_help: secure_input_help_item
+                .as_ref()
+                .map(|item| item.id().clone()),
             exit: exit_item.id().clone(),
         };
 
@@ -60,57 +75,92 @@ impl TrayController {
         }
         menu.append(&show_item).map_err(|e| e.to_string())?;
         menu.append(&convert_item).map_err(|e| e.to_string())?;
+        menu.append(&quick_convert_item)
+            .map_err(|e| e.to_string())?;
+        if let Some(ref item) = secure_input_help_item {
+            menu.append(item).map_err(|e| e.to_string())?;
+        }
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
         menu.append(&exit_item).map_err(|e| e.to_string())?;
 
-        let initial_icon = if opts.vietnamese {
-            viet_icon.clone()
-        } else {
-            eng_icon.clone()
+        let initial_icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
+            (true, true) => viet_mono_icon.clone(),
+            (false, true) => eng_mono_icon.clone(),
+            (true, false) => viet_icon.clone(),
+            (false, false) => eng_icon.clone(),
         };
 
-        let tray = TrayIconBuilder::new()
+        let mut builder = TrayIconBuilder::new()
             .with_id(format!("{}-tray", edition.binary_slug()))
             .with_menu(Box::new(menu))
-            .with_icon(initial_icon)
             .with_tooltip(edition.display_name(opts.english_ui))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
-            .with_autosave_name(format!("{}.tray", edition.bundle_id()))
-            .build()
-            .map_err(|e| e.to_string())?;
+            .with_autosave_name(format!("{}.tray", edition.bundle_id()));
+        #[cfg(target_os = "macos")]
+        {
+            builder = if opts.monochrome_tray_icon {
+                builder.with_icon_templated(initial_icon)
+            } else {
+                builder.with_icon(initial_icon)
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder = builder.with_icon(initial_icon);
+        }
+        let tray = builder.build().map_err(|e| e.to_string())?;
 
         let ctrl = Self {
             edition,
             tray,
             viet_icon,
             eng_icon,
+            viet_mono_icon,
+            eng_mono_icon,
             toggle_item,
             voice_item,
             show_item,
             convert_item,
+            quick_convert_item,
+            secure_input_help_item,
             exit_item,
         };
-        ctrl.refresh(opts, hook_ok, permission, None, voice_status);
+        ctrl.refresh(opts, hook_ok, permission, None, None, None, voice_status);
         Ok((ctrl, ids))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn refresh(
         &self,
         opts: &Options,
         hook_ok: bool,
         permission: PermissionStatus,
         excluded_app: Option<&str>,
+        elevation_app: Option<&str>,
+        secure_input_blocker: Option<&SecureInputInfo>,
         voice_status: VoiceStatus,
     ) {
         let en = opts.english_ui;
-        let icon = if opts.vietnamese {
-            self.viet_icon.clone()
-        } else {
-            self.eng_icon.clone()
+        let icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
+            (true, true) => self.viet_mono_icon.clone(),
+            (false, true) => self.eng_mono_icon.clone(),
+            (true, false) => self.viet_icon.clone(),
+            (false, false) => self.eng_icon.clone(),
         };
-        let _ = self.tray.set_icon(Some(icon));
+        #[cfg(target_os = "macos")]
+        {
+            if opts.monochrome_tray_icon {
+                let _ = self.tray.set_icon_templated(Some(icon));
+            } else {
+                let _ = self.tray.set_icon(Some(icon));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = self.tray.set_icon(Some(icon));
+        }
 
         let status_suffix = if permission != PermissionStatus::Granted {
             t(
@@ -121,6 +171,18 @@ impl TrayController {
             .to_string()
         } else if !hook_ok {
             " (hook error)".to_string()
+        } else if let Some(blocker) = secure_input_blocker {
+            if blocker.is_background_stuck {
+                format!(
+                    " ({}: {})",
+                    t(en, "kẹt Secure Input nền", "stuck Secure Input"),
+                    blocker.app_name
+                )
+            } else {
+                format!(" (Secure Input: {})", blocker.app_name)
+            }
+        } else if let Some(app) = elevation_app {
+            format!(" ({}: {app})", t(en, "cần quyền Admin", "Admin required"))
         } else if let Some(app) = excluded_app {
             format!(" ({}: {app})", t(en, "loại trừ", "excluded"))
         } else if voice_status == VoiceStatus::Listening {
@@ -155,6 +217,35 @@ impl TrayController {
             .set_text(t(en, "Bảng điều khiển…", "Control panel…"));
         self.convert_item
             .set_text(t(en, "Công cụ chuyển mã…", "Encoding converter…"));
+        self.quick_convert_item.set_text(t(
+            en,
+            "Chuyển mã nhanh Clipboard",
+            "Quick convert clipboard",
+        ));
+        if let Some(ref item) = self.secure_input_help_item {
+            if let Some(blocker) = secure_input_blocker {
+                let label = if blocker.is_background_stuck {
+                    format!(
+                        "{} ({})…",
+                        t(
+                            en,
+                            "Hướng dẫn gỡ kẹt Secure Input",
+                            "Fix stuck Secure Input"
+                        ),
+                        blocker.app_name
+                    )
+                } else {
+                    format!("Secure Input: {}…", blocker.app_name)
+                };
+                item.set_text(label);
+            } else {
+                item.set_text(t(
+                    en,
+                    "Hướng dẫn gỡ kẹt Secure Input…",
+                    "Secure Input troubleshooting…",
+                ));
+            }
+        }
         self.exit_item.set_text(t(en, "Thoát", "Exit"));
     }
 }

@@ -1,8 +1,13 @@
 use std::collections::HashSet;
 
+use seamora_core::converter::{self, Charset};
 use seamora_core::engine::Engine;
+use seamora_core::model::{DateTimeSnapshot, expand_shortcut_value};
 use seamora_core::settings::Options;
 use seamora_core::viet::{Edit, InputMethod};
+
+/// Maximum press-to-release duration (ms) for a Caps Lock tap to toggle VN/EN mode (P1.2).
+pub const CAPS_TAP_THRESHOLD_MS: u64 = 280;
 
 /// US-ANSI punctuation keys that act as word boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,8 +121,10 @@ pub enum HookAction {
     PassThrough,
     /// Swallow the keystroke (do not deliver to target app).
     Swallow,
-    /// Modifier chord completed on release: toggle Vietnamese/English mode (and let modifier release pass through).
+    /// Modifier chord or Caps Lock tap completed on release: toggle Vietnamese/English mode.
     ToggleMode,
+    /// Caps Lock long-hold completed on release while `CapsLockToggle` is enabled: toggle real OS Caps Lock.
+    ToggleCapsLock,
     /// Swallow the keystroke and inject the minimal replacement edit (+ optional trailing action).
     Inject {
         edit: Edit,
@@ -178,6 +185,15 @@ fn boundary_action(
 /// consumed-key release swallowing, and word boundary handling.
 pub struct HookProcessor {
     engine: Engine,
+    /// Exact encoded string currently displayed for the active word in the target app (P0.1).
+    emitted_word: String,
+    /// Lightweight ASCII word buffer for English-mode text shortcut expansion (P1.4).
+    en_macro_word: String,
+    /// Most recent raw word restored via `EscRestore`, ready for UI quick-add to personal dictionary (P1.5).
+    last_esc_restored: Option<String>,
+    /// Caps Lock tap-vs-hold tracker (P1.2).
+    caps_down_ms: Option<u64>,
+    caps_other_key: bool,
     down_mods: HashSet<LogicalKey>,
     consumed: HashSet<u32>,
     last_options_gen: u64,
@@ -192,10 +208,23 @@ impl Default for HookProcessor {
     }
 }
 
+fn apply_edit_to_str(base: &str, edit: &Edit) -> String {
+    let chars: Vec<char> = base.chars().collect();
+    let keep = chars.len().saturating_sub(edit.delete);
+    let mut out: String = chars[..keep].iter().collect();
+    out.push_str(&edit.insert);
+    out
+}
+
 impl HookProcessor {
     pub fn new() -> Self {
         Self {
             engine: Engine::new(),
+            emitted_word: String::new(),
+            en_macro_word: String::new(),
+            last_esc_restored: None,
+            caps_down_ms: None,
+            caps_other_key: false,
             down_mods: HashSet::new(),
             consumed: HashSet::new(),
             last_options_gen: 0,
@@ -208,8 +237,15 @@ impl HookProcessor {
         &self.engine
     }
 
+    /// Take the most recent word restored via `EscRestore` so the UI can offer 1-click whitelisting (P1.5).
+    pub fn take_last_esc_restored(&mut self) -> Option<String> {
+        self.last_esc_restored.take()
+    }
+
     pub fn reset_word(&mut self) {
         self.engine.reset();
+        self.emitted_word.clear();
+        self.en_macro_word.clear();
     }
 
     /// Rebuild modifier state and clear transient word/chord state after session unlock, wake, or stale-key drop.
@@ -222,6 +258,10 @@ impl HookProcessor {
         }
         self.consumed.clear();
         self.engine.reset();
+        self.emitted_word.clear();
+        self.en_macro_word.clear();
+        self.caps_down_ms = None;
+        self.caps_other_key = false;
         self.chord = 0;
         self.chord_invalid = self.any_modifier_down();
     }
@@ -230,6 +270,8 @@ impl HookProcessor {
     pub fn drop_stale_modifier(&mut self, key: LogicalKey) -> bool {
         if self.down_mods.remove(&key) {
             self.engine.reset();
+            self.emitted_word.clear();
+            self.en_macro_word.clear();
             if !self.any_modifier_down() {
                 self.chord = 0;
                 self.chord_invalid = false;
@@ -266,14 +308,15 @@ impl HookProcessor {
     /// Call on mouse clicks or scroll wheel events to end the active word and invalidate Ctrl/Shift chords.
     pub fn on_mouse_event(&mut self) {
         self.engine.reset();
+        self.emitted_word.clear();
+        self.en_macro_word.clear();
         self.chord = 0;
         if self.ctrl() || self.shift() {
             self.chord_invalid = true;
         }
     }
 
-    /// Process a single normalized keyboard event.
-    /// `target_allowed`: whether the focused app/layout/security state permits Vietnamese typing.
+    /// Process a single normalized keyboard event (compatibility wrapper without explicit clock).
     pub fn handle_key(
         &mut self,
         input: KeyInput,
@@ -281,9 +324,68 @@ impl HookProcessor {
         options_gen: u64,
         target_allowed: bool,
     ) -> HookAction {
+        self.handle_key_at(input, options, options_gen, target_allowed, 0, None)
+    }
+
+    /// Process a single normalized keyboard event with monotonic timestamp `now_ms` (for Caps Lock
+    /// tap-vs-hold, P1.2) and optional local `now_dt` (for dynamic macro date/time tokens, P1.4).
+    pub fn handle_key_at(
+        &mut self,
+        input: KeyInput,
+        options: &Options,
+        options_gen: u64,
+        target_allowed: bool,
+        now_ms: u64,
+        now_dt: Option<DateTimeSnapshot>,
+    ) -> HookAction {
         if self.last_options_gen != options_gen {
             self.last_options_gen = options_gen;
             self.engine.reset();
+            self.emitted_word.clear();
+            self.en_macro_word.clear();
+            self.caps_down_ms = None;
+            self.caps_other_key = false;
+        }
+
+        // Caps Lock tap-vs-hold mode toggle (P1.2):
+        // Quick tap (< 280ms) toggles VN/EN; long hold (>= 280ms) toggles real Caps Lock.
+        // Shift + Caps Lock always passes through to OS Caps Lock.
+        if input.key == LogicalKey::CapsLock {
+            let live_mod = input.shift_down
+                || input.ctrl_down
+                || input.alt_down
+                || input.meta_down
+                || self.any_modifier_down();
+            if options.caps_lock_toggle && !live_mod {
+                if input.pressed {
+                    if self.caps_down_ms.is_none() {
+                        self.caps_down_ms = Some(now_ms);
+                        self.caps_other_key = false;
+                    }
+                    return HookAction::Swallow;
+                } else if let Some(down_ms) = self.caps_down_ms.take() {
+                    let elapsed = now_ms.saturating_sub(down_ms);
+                    let other = self.caps_other_key;
+                    self.caps_other_key = false;
+                    if !other && elapsed < CAPS_TAP_THRESHOLD_MS {
+                        self.engine.reset();
+                        self.emitted_word.clear();
+                        self.en_macro_word.clear();
+                        return HookAction::ToggleMode;
+                    }
+                    return HookAction::ToggleCapsLock;
+                }
+                return HookAction::Swallow;
+            }
+            if !input.pressed {
+                self.caps_down_ms = None;
+                self.caps_other_key = false;
+            }
+            return HookAction::PassThrough;
+        }
+
+        if input.pressed && self.caps_down_ms.is_some() {
+            self.caps_other_key = true;
         }
 
         // Modifier key press/release: handle L-Shift+R-Shift and Ctrl+Shift toggle chords.
@@ -321,6 +423,7 @@ impl HookProcessor {
                 if ended {
                     toggled = true;
                     self.engine.reset();
+                    self.emitted_word.clear();
                     self.chord = 0;
                     self.chord_invalid = true;
                 }
@@ -331,6 +434,7 @@ impl HookProcessor {
             }
             if self.ctrl() || self.alt() || self.meta() {
                 self.engine.reset();
+                self.emitted_word.clear();
             }
             return if toggled {
                 HookAction::ToggleMode
@@ -364,46 +468,165 @@ impl HookProcessor {
         }
         self.consumed.remove(&input.raw_code);
 
-        if !options.vietnamese || live_ctrl || live_alt || live_meta || !target_allowed {
+        if !options.vietnamese {
             self.engine.reset();
+            self.emitted_word.clear();
+            if live_ctrl
+                || live_alt
+                || live_meta
+                || !target_allowed
+                || !options.shortcuts_enabled
+                || !options.shortcuts_in_english
+                || options.shortcut_map.is_empty()
+            {
+                self.en_macro_word.clear();
+                return HookAction::PassThrough;
+            }
+            if input.key == LogicalKey::Backspace {
+                if live_shift {
+                    self.en_macro_word.clear();
+                } else {
+                    self.en_macro_word.pop();
+                }
+                return HookAction::PassThrough;
+            }
+            if let Some((_delimiter, trailing)) =
+                boundary_action(input.key, live_shift, options.method)
+            {
+                if !self.en_macro_word.is_empty() {
+                    let trigger = std::mem::take(&mut self.en_macro_word);
+                    if let Some(template) = options.shortcut_map.get(&trigger)
+                        && !template.is_empty()
+                    {
+                        let expanded_nfc = expand_shortcut_value(&trigger, template, now_dt);
+                        let target_enc =
+                            converter::encode_for_typing(&expanded_nfc, options.encoding);
+                        let edit = Edit::between(&trigger, &target_enc);
+                        if edit.delete > 0 || !edit.insert.is_empty() {
+                            self.consumed.insert(input.raw_code);
+                            return HookAction::Inject { edit, trailing };
+                        }
+                    }
+                }
+                return HookAction::PassThrough;
+            }
+            if let LogicalKey::Letter(upper_ascii) = input.key {
+                let c = if live_shift ^ input.caps_lock_on {
+                    upper_ascii as char
+                } else {
+                    (upper_ascii + 32) as char
+                };
+                if self.en_macro_word.len() >= 48 {
+                    self.en_macro_word.clear();
+                }
+                self.en_macro_word.push(c);
+            } else if let LogicalKey::Digit(d) = input.key
+                && !live_shift
+            {
+                if self.en_macro_word.len() >= 48 {
+                    self.en_macro_word.clear();
+                }
+                self.en_macro_word.push(d as char);
+            } else {
+                self.en_macro_word.clear();
+            }
+            return HookAction::PassThrough;
+        }
+
+        self.en_macro_word.clear();
+        if live_ctrl || live_alt || live_meta || !target_allowed {
+            self.engine.reset();
+            self.emitted_word.clear();
             return HookAction::PassThrough;
         }
 
         if input.key == LogicalKey::Backspace {
             if live_shift {
                 self.engine.reset();
-            } else {
-                self.engine.backspace();
+                self.emitted_word.clear();
+                return HookAction::PassThrough;
             }
-            return HookAction::PassThrough;
+            if options.encoding == Charset::UnicodeNfc {
+                self.engine.backspace();
+                self.emitted_word = self.engine.word().to_string();
+                return HookAction::PassThrough;
+            }
+            let was_empty = self.engine.word().is_empty();
+            let old_emitted = self.emitted_word.clone();
+            self.engine.backspace();
+            let new_encoded = converter::encode_for_typing(self.engine.word(), options.encoding);
+            if was_empty {
+                self.emitted_word = new_encoded;
+                return HookAction::PassThrough;
+            }
+            let edit = Edit::between(&old_emitted, &new_encoded);
+            self.emitted_word = new_encoded;
+            if edit.delete == 1 && edit.insert.is_empty() {
+                return HookAction::PassThrough;
+            }
+            self.consumed.insert(input.raw_code);
+            if edit.delete == 0 && edit.insert.is_empty() {
+                return HookAction::Swallow;
+            }
+            return HookAction::Inject {
+                edit,
+                trailing: TrailingAction::None,
+            };
         }
 
         if input.key == LogicalKey::Escape {
-            if options.esc_restore
-                && !live_shift
-                && let Some(restore_edit) = self.engine.restore_raw_word()
-            {
-                self.consumed.insert(input.raw_code);
-                return HookAction::Inject {
-                    edit: restore_edit,
-                    trailing: TrailingAction::None,
-                };
+            if options.esc_restore && !live_shift {
+                let old_emitted = self.emitted_word.clone();
+                if let Some(nfc_restore) = self.engine.restore_raw_word() {
+                    let restored_word = self.engine.word().to_string();
+                    if !restored_word.is_empty() {
+                        self.last_esc_restored = Some(restored_word);
+                    }
+                    let restore_edit = if options.encoding == Charset::UnicodeNfc {
+                        self.emitted_word = self.engine.word().to_string();
+                        nfc_restore
+                    } else {
+                        let target_enc =
+                            converter::encode_for_typing(self.engine.word(), options.encoding);
+                        let edit = Edit::between(&old_emitted, &target_enc);
+                        self.emitted_word = target_enc;
+                        edit
+                    };
+                    self.consumed.insert(input.raw_code);
+                    return HookAction::Inject {
+                        edit: restore_edit,
+                        trailing: TrailingAction::None,
+                    };
+                }
             }
             self.engine.reset();
+            self.emitted_word.clear();
             return HookAction::PassThrough;
         }
 
         if let Some((delimiter, trailing)) = boundary_action(input.key, live_shift, options.method)
         {
+            let old_nfc = self.engine.word().to_string();
+            let old_emitted = self.emitted_word.clone();
             let typing_opts = options
                 .as_typing_options()
-                .with_caps_lock(input.caps_lock_on);
-            if let Some(boundary_edit) = self.engine.commit_boundary(delimiter, &typing_opts) {
-                self.consumed.insert(input.raw_code);
-                return HookAction::Inject {
-                    edit: boundary_edit,
-                    trailing,
+                .with_caps_lock(input.caps_lock_on)
+                .with_now(now_dt);
+            let boundary_res = self.engine.commit_boundary(delimiter, &typing_opts);
+            self.emitted_word.clear();
+            if let Some(nfc_edit) = boundary_res {
+                let edit = if options.encoding == Charset::UnicodeNfc {
+                    nfc_edit
+                } else {
+                    let fixed_nfc = apply_edit_to_str(&old_nfc, &nfc_edit);
+                    let target_enc = converter::encode_for_typing(&fixed_nfc, options.encoding);
+                    Edit::between(&old_emitted, &target_enc)
                 };
+                if edit.delete == 0 && edit.insert.is_empty() {
+                    return HookAction::PassThrough;
+                }
+                self.consumed.insert(input.raw_code);
+                return HookAction::Inject { edit, trailing };
             }
             return HookAction::PassThrough;
         }
@@ -438,25 +661,34 @@ impl HookProcessor {
 
         let Some(c) = mapped_char else {
             self.engine.reset();
+            self.emitted_word.clear();
             return HookAction::PassThrough;
         };
 
         if self.engine.word_char_len() >= 48 {
             self.engine.reset();
+            self.emitted_word.clear();
         }
-        let old = self.engine.word().to_string();
+        let old_emitted = self.emitted_word.clone();
         let typing_opts = options
             .as_typing_options()
             .with_caps_lock(input.caps_lock_on);
-        let next = self.engine.push(c, &typing_opts);
+        let next_nfc = self.engine.push(c, &typing_opts);
+        let next_encoded = if options.encoding == Charset::UnicodeNfc {
+            next_nfc
+        } else {
+            converter::encode_for_typing(&next_nfc, options.encoding)
+        };
 
-        let mut expected_passthrough = old.clone();
+        let mut expected_passthrough = old_emitted.clone();
         expected_passthrough.push(c);
-        if !auto_cap && next == expected_passthrough {
+        if !auto_cap && next_encoded == expected_passthrough {
+            self.emitted_word = next_encoded;
             return HookAction::PassThrough;
         }
 
-        let edit = Edit::between(&old, &next);
+        let edit = Edit::between(&old_emitted, &next_encoded);
+        self.emitted_word = next_encoded;
         self.consumed.insert(input.raw_code);
         if edit.delete == 0 && edit.insert.is_empty() {
             return HookAction::Swallow;

@@ -17,6 +17,7 @@ pub const FLAG_CONTROL: u64 = 0x0004_0000;
 pub const FLAG_ALTERNATE: u64 = 0x0008_0000; // Option
 pub const FLAG_COMMAND: u64 = 0x0010_0000;
 
+pub const KVK_ANSI_V: u16 = 0x09;
 pub const KVK_RETURN: u16 = 0x24;
 pub const KVK_TAB: u16 = 0x30;
 pub const KVK_DELETE: u16 = 0x33;

@@ -57,6 +57,26 @@ pub fn en_tray_icon() -> tray_icon::Icon {
     tray_icon::Icon::from_rgba(img.rgba, img.width, img.height).expect("EN tray icon valid")
 }
 
+/// Convert the crisp anti-aliased colored badge (with white letter inside) into a native
+/// monochrome template mask (black badge with transparent anti-aliased letter cutout) for macOS menu bar (P2.2).
+fn to_monochrome_template(img: RgbaImage) -> tray_icon::Icon {
+    let mut mono = Vec::with_capacity(img.rgba.len());
+    for &[r, g, b, a] in img.rgba.as_chunks::<4>().0 {
+        let min_rgb = r.min(g).min(b) as u32;
+        let cutout_alpha = ((a as u32) * (255 - min_rgb) / 255) as u8;
+        mono.extend_from_slice(&[0, 0, 0, cutout_alpha]);
+    }
+    tray_icon::Icon::from_rgba(mono, img.width, img.height).expect("monochrome tray icon valid")
+}
+
+pub fn vn_mono_tray_icon() -> tray_icon::Icon {
+    to_monochrome_template(decode_png_rgba(VN_TRAY_PNG))
+}
+
+pub fn en_mono_tray_icon() -> tray_icon::Icon {
+    to_monochrome_template(decode_png_rgba(EN_TRAY_PNG))
+}
+
 pub fn window_icon() -> Option<iced::window::Icon> {
     let img = decode_png_rgba(WINDOW_ICON_PNG);
     iced::window::icon::from_rgba(img.rgba, img.width, img.height).ok()

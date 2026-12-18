@@ -1805,3 +1805,75 @@ fn esc_restore_edge_cases() {
         assert_eq!(e.word(), "laf");
     }
 }
+
+#[test]
+fn p1_user_dictionary_preserves_domain_terms_and_dynamic_multiline_shortcuts() {
+    use seamora_core::english::UserDictionary;
+    use seamora_core::model::DateTimeSnapshot;
+
+    // 1. UserDictionary prevents Vietnamese accents on domain terms like `misa`, `vram`, `otofun`, `cad`
+    let mut dict = UserDictionary::new();
+    for term in ["misa", "vram", "otofun", "cad", "htkk"] {
+        dict.insert(term);
+    }
+
+    let mut sc = ShortcutMap::new();
+    sc.insert("hnay", "Hà Nội, {date_vi}");
+    sc.insert("sig", "Trân trọng,\\nPhòng Kế toán ({date_iso})");
+
+    let dt = DateTimeSnapshot {
+        year: 2026,
+        month: 12,
+        day: 18,
+        hour: 9,
+        minute: 30,
+    };
+
+    let opts = TypingOptions {
+        modern: false,
+        auto_english: true,
+        deferred_english: false,
+        flexible_tone: true,
+        repeat_key_undo: true,
+        caps_lock: false,
+        method: InputMethod::SimpleTelex,
+        shortcuts_enabled: true,
+        shortcuts: Some(&sc),
+        user_english: Some(&dict),
+        now: Some(dt),
+        quick_telex: false,
+        quick_start_consonant: false,
+        quick_end_consonant: false,
+        allow_consonant_zfwj: false,
+    };
+
+    let sim = |seq: &str| -> String {
+        let mut e = Engine::new();
+        let mut out = String::new();
+        for ch in seq.chars() {
+            if ch == ' ' {
+                if let Some(ed) = e.commit_boundary(' ', &opts) {
+                    apply_edit(&mut out, &ed);
+                }
+                out.push(' ');
+            } else {
+                let old = e.word().to_string();
+                let next = e.push(ch, &opts);
+                let ed = Edit::between(&old, &next);
+                apply_edit(&mut out, &ed);
+            }
+        }
+        out
+    };
+
+    // Custom domain words stay raw without accents even with Telex modifier letters (`s`, `r`, `f`, `d`)
+    assert_eq!(sim("misa "), "misa ");
+    assert_eq!(sim("MISA "), "MISA ");
+    assert_eq!(sim("vram "), "vram ");
+    assert_eq!(sim("otofun "), "otofun ");
+    // Normal Vietnamese words still compose accurately
+    assert_eq!(sim("tieengs vieetj "), "tiếng việt ");
+    // Dynamic date & multi-line shortcuts expand cleanly
+    assert_eq!(sim("hnay "), "Hà Nội, ngày 18 tháng 12 năm 2026 ");
+    assert_eq!(sim("sig "), "Trân trọng,\nPhòng Kế toán (2026-12-18) ");
+}

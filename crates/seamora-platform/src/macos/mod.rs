@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod context;
 pub mod dock;
 pub mod hook;

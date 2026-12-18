@@ -1,9 +1,117 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 
-use crate::english;
+use crate::english::{self, UserDictionary};
 use crate::orthography;
 use crate::viet::{self, InputMethod};
+
+/// Pure-Rust local civil date/time snapshot passed into `TypingOptions` for dynamic macro tokens
+/// (`{dd}`, `{MM}`, `{yyyy}`, `{HH}`, `{mm}`, `{date_iso}`, `{date_vi}`, P1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DateTimeSnapshot {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+}
+
+impl DateTimeSnapshot {
+    /// Convert Unix timestamp seconds + local timezone offset seconds into a civil date/time
+    /// using Howard Hinnant's civil-from-days algorithm (zero OS or crate dependencies).
+    pub fn from_unix_secs_offset(unix_secs: i64, tz_offset_secs: i32) -> Self {
+        let local = unix_secs + tz_offset_secs as i64;
+        let days = local.div_euclid(86_400);
+        let secs_of_day = local.rem_euclid(86_400);
+        let hour = (secs_of_day / 3_600) as u8;
+        let minute = ((secs_of_day % 3_600) / 60) as u8;
+
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+        let year = (y + if month <= 2 { 1 } else { 0 }) as i32;
+
+        Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+        }
+    }
+}
+
+/// Unescape `\n` (newline) and `\\` in single-line `shortcuts.ini` values for multi-line snippets (P1.4).
+pub fn unescape_shortcut_value(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Expand a shortcut template with optional multi-line unescaping, dynamic date/time tokens,
+/// and trigger-based case matching (P1.4).
+pub fn expand_shortcut_value(typed: &str, template: &str, now: Option<DateTimeSnapshot>) -> String {
+    let mut expanded = unescape_shortcut_value(template);
+    let mut had_token = false;
+    if let Some(dt) = now
+        && expanded.contains('{')
+    {
+        let dd = format!("{:02}", dt.day);
+        let mm = format!("{:02}", dt.month);
+        let yyyy = format!("{:04}", dt.year);
+        let hh = format!("{:02}", dt.hour);
+        let min = format!("{:02}", dt.minute);
+        let date_iso = format!("{yyyy}-{mm}-{dd}");
+        let date_vi = format!(
+            "ngày {:02} tháng {:02} năm {:04}",
+            dt.day, dt.month, dt.year
+        );
+        for (tok, val) in [
+            ("{date_vi}", date_vi.as_str()),
+            ("{date_iso}", date_iso.as_str()),
+            ("{yyyy}", yyyy.as_str()),
+            ("{MM}", mm.as_str()),
+            ("{dd}", dd.as_str()),
+            ("{HH}", hh.as_str()),
+            ("{mm}", min.as_str()),
+        ] {
+            if expanded.contains(tok) {
+                expanded = expanded.replace(tok, val);
+                had_token = true;
+            }
+        }
+    }
+    if had_token && expanded.contains('\n') {
+        expanded
+    } else {
+        apply_shortcut_case(typed, &expanded)
+    }
+}
 
 /// Case-insensitive shortcut dictionary (lowercase key -> `(original_key, expansion)`),
 /// preserving original key casing and insertion order when saved.
@@ -109,6 +217,8 @@ pub struct TypingOptions<'a> {
     pub deferred_english: bool,
     pub shortcuts_enabled: bool,
     pub shortcuts: Option<&'a ShortcutMap>,
+    pub user_english: Option<&'a UserDictionary>,
+    pub now: Option<DateTimeSnapshot>,
     pub caps_lock: bool,
     pub quick_telex: bool,
     pub quick_start_consonant: bool,
@@ -137,12 +247,24 @@ impl<'a> TypingOptions<'a> {
             deferred_english,
             shortcuts_enabled,
             shortcuts,
+            user_english: None,
+            now: None,
             caps_lock: false,
             quick_telex: false,
             quick_start_consonant: false,
             quick_end_consonant: false,
             allow_consonant_zfwj: false,
         }
+    }
+
+    pub fn with_user_english(mut self, dict: Option<&'a UserDictionary>) -> Self {
+        self.user_english = dict;
+        self
+    }
+
+    pub fn with_now(mut self, now: Option<DateTimeSnapshot>) -> Self {
+        self.now = now;
+        self
     }
 
     pub fn has_shortcuts(&self) -> bool {
@@ -187,6 +309,8 @@ pub struct OwnedTypingOptions {
     pub deferred_english: bool,
     pub shortcuts_enabled: bool,
     pub shortcuts: Option<ShortcutMap>,
+    pub user_english: Option<UserDictionary>,
+    pub now: Option<DateTimeSnapshot>,
     pub caps_lock: bool,
     pub quick_telex: bool,
     pub quick_start_consonant: bool,
@@ -205,6 +329,8 @@ impl Default for OwnedTypingOptions {
             deferred_english: false,
             shortcuts_enabled: false,
             shortcuts: None,
+            user_english: None,
+            now: None,
             caps_lock: false,
             quick_telex: false,
             quick_start_consonant: false,
@@ -225,6 +351,8 @@ impl OwnedTypingOptions {
             deferred_english: o.deferred_english,
             shortcuts_enabled: o.shortcuts_enabled,
             shortcuts: o.shortcuts.cloned(),
+            user_english: o.user_english.cloned(),
+            now: o.now,
             caps_lock: o.caps_lock,
             quick_telex: o.quick_telex,
             quick_start_consonant: o.quick_start_consonant,
@@ -243,6 +371,8 @@ impl OwnedTypingOptions {
             deferred_english: self.deferred_english,
             shortcuts_enabled: self.shortcuts_enabled,
             shortcuts: self.shortcuts.as_ref(),
+            user_english: self.user_english.as_ref(),
+            now: self.now,
             caps_lock: self.caps_lock,
             quick_telex: self.quick_telex,
             quick_start_consonant: self.quick_start_consonant,
@@ -436,22 +566,28 @@ impl<'a, 'b> TypingContext<'a, 'b> {
         orthography::tone_key(self.key, self.options.method)
     }
 
-    /// True when the English detector classifies the raw word (valid from the Resolve stage on).
+    /// True when the English detector (or user exception dictionary) classifies the raw word.
     pub fn looks_english(&self) -> bool {
         if let Some(e) = self.english_cache.get() {
             return e;
         }
-        let e = english::is_english_word_token_ext(
-            &self.raw,
-            &self.next,
-            self.options.method,
-            self.options.quick_telex,
-            self.options.allow_consonant_zfwj,
-            self.options.quick_start_consonant,
-            self.options.quick_end_consonant,
-        ) || (self.state.had_repeat_undo
-            && self.state.full_raw.chars().count() >= 5
-            && english::should_restore_doubled_on_boundary(&self.raw, &self.state.full_raw));
+        let user_hit = self.options.user_english.is_some_and(|dict| {
+            dict.contains(&self.raw)
+                || (self.state.had_repeat_undo && dict.contains(&self.state.full_raw))
+        });
+        let e = user_hit
+            || english::is_english_word_token_ext(
+                &self.raw,
+                &self.next,
+                self.options.method,
+                self.options.quick_telex,
+                self.options.allow_consonant_zfwj,
+                self.options.quick_start_consonant,
+                self.options.quick_end_consonant,
+            )
+            || (self.state.had_repeat_undo
+                && self.state.full_raw.chars().count() >= 5
+                && english::should_restore_doubled_on_boundary(&self.raw, &self.state.full_raw));
         self.english_cache.set(Some(e));
         e
     }

@@ -1,0 +1,1327 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CacCac (Seamora Key) — Tính năng &amp; Lộ trình</title>
+  <style>
+    :root {
+      --canvas: #F7F8FA;
+      --surface: #FFFFFF;
+      --subtle: #F3F5F8;
+      --hover: #F1F4F8;
+      --border: #E5E8EE;
+      --border-strong: #D1D6DF;
+      --divider: #EEF0F4;
+      --text-primary: #111827;
+      --text-secondary: #4B5563;
+      --text-muted: #6B7280;
+      --accent: #0F6CBD;
+      --accent-hover: #0C5AA0;
+      --accent-soft: #EDF5FC;
+      --accent-border: #BDD9F2;
+      --vi-red: #C81E1E;
+      --ok-text: #047857;
+      --ok-soft: #ECFDF5;
+      --ok-border: #A7F3D0;
+      --warn-text: #B45309;
+      --warn-soft: #FFFBEB;
+      --warn-border: #FDE68A;
+      --radius-md: 8px;
+      --radius-lg: 12px;
+      --radius-pill: 999px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--canvas);
+      color: var(--text-primary);
+      line-height: 1.6;
+      font-size: 15px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      color: var(--accent-hover);
+      text-decoration: underline;
+    }
+
+    .container {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Top Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 60px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text-primary);
+      text-decoration: none;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand-name {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .version-pill {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-pill);
+      padding: 2px 9px;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      list-style: none;
+    }
+
+    .nav-links a {
+      color: var(--text-secondary);
+      font-size: 13.5px;
+      font-weight: 500;
+    }
+
+    .nav-links a:hover {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .lang-pill {
+      display: inline-flex;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .lang-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .lang-btn.active {
+      background: var(--surface);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 52px 0 36px;
+    }
+
+    .hero-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 40px 36px;
+      display: grid;
+      grid-template-columns: 1.35fr 0.9fr;
+      gap: 32px;
+      align-items: center;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      border-radius: var(--radius-pill);
+      padding: 4px 12px;
+      margin-bottom: 16px;
+    }
+
+    .eyebrow-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--vi-red);
+      display: inline-block;
+    }
+
+    .hero h1 {
+      font-size: 34px;
+      line-height: 1.22;
+      letter-spacing: -0.02em;
+      font-weight: 800;
+      margin-bottom: 14px;
+      color: var(--text-primary);
+    }
+
+    .hero-lead {
+      font-size: 15.5px;
+      color: var(--text-secondary);
+      margin-bottom: 24px;
+    }
+
+    .trust-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .trust-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 6px 11px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .trust-chip strong {
+      color: var(--text-primary);
+      font-weight: 700;
+    }
+
+    /* Interactive Demo Card in Hero */
+    .demo-panel {
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+
+    .demo-header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--divider);
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+
+    .mode-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--vi-red);
+      background: #FEF2F2;
+      border: 1px solid #FECACA;
+      border-radius: var(--radius-pill);
+      padding: 2px 9px;
+      text-transform: none;
+      letter-spacing: 0;
+    }
+
+    .demo-list {
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .demo-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+
+    .demo-keys {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .demo-result {
+      font-weight: 700;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    .demo-note {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      padding: 0 14px 12px;
+    }
+
+    kbd {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--subtle);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      padding: 1px 6px;
+      display: inline-block;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--subtle);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0 5px;
+    }
+
+    .arrow {
+      color: var(--text-muted);
+      font-weight: 600;
+      margin: 0 2px;
+    }
+
+    /* Sections */
+    section {
+      padding: 28px 0;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+
+    .section-kicker {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+
+    .section-title {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }
+
+    .section-sub {
+      font-size: 14px;
+      color: var(--text-muted);
+      max-width: 640px;
+      margin-top: 4px;
+    }
+
+    /* Feature Grid */
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .icon-box {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .card h3 {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .card p {
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: var(--radius-pill);
+      white-space: nowrap;
+    }
+
+    .badge-ok {
+      color: var(--ok-text);
+      background: var(--ok-soft);
+      border: 1px solid var(--ok-border);
+    }
+
+    .badge-new {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+    }
+
+    .badge-soon {
+      color: var(--warn-text);
+      background: var(--warn-soft);
+      border: 1px solid var(--warn-border);
+    }
+
+    .badge-muted {
+      color: var(--text-muted);
+      background: var(--subtle);
+      border: 1px solid var(--border);
+    }
+
+    .example-box {
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 9px 12px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      margin-top: 2px;
+    }
+
+    .example-pair {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .bullet-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+    }
+
+    .bullet-list li {
+      position: relative;
+      padding-left: 16px;
+    }
+
+    .bullet-list li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 9px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+
+    /* Edition Comparison */
+    .editions-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .edition-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .edition-card.pro {
+      border-color: var(--accent-border);
+    }
+
+    .edition-header {
+      padding: 18px 22px;
+      border-bottom: 1px solid var(--divider);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .edition-card.pro .edition-header {
+      background: var(--accent-soft);
+    }
+
+    .edition-name {
+      font-size: 18px;
+      font-weight: 800;
+      color: var(--text-primary);
+    }
+
+    .edition-tagline {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .edition-body {
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1;
+    }
+
+    .edition-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .meta-tag {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 9px;
+    }
+
+    /* Roadmap */
+    .roadmap-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .roadmap-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .roadmap-card.featured {
+      border-color: var(--accent-border);
+      background: linear-gradient(180deg, #F8FBFF 0%, #FFFFFF 45%);
+    }
+
+    /* Privacy Strip */
+    .privacy-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .privacy-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px 18px;
+    }
+
+    .privacy-card h4 {
+      font-size: 14px;
+      font-weight: 700;
+      margin-bottom: 6px;
+      color: var(--text-primary);
+    }
+
+    .privacy-card p {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 28px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      padding: 26px 0;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    /* Bilingual toggle visibility */
+    body[data-lang="vi"] [data-en] {
+      display: none !important;
+    }
+
+    body[data-lang="en"] [data-vi] {
+      display: none !important;
+    }
+
+    @media (max-width: 860px) {
+      .hero-card,
+      .feature-grid,
+      .editions-grid,
+      .roadmap-grid,
+      .privacy-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .nav-links {
+        display: none;
+      }
+
+      .hero-card {
+        padding: 26px 22px;
+      }
+
+      .hero h1 {
+        font-size: 27px;
+      }
+    }
+  </style>
+</head>
+<body data-lang="vi">
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand">
+        <!-- Seam Ribbon App Mark (matches native app icon) -->
+        <svg width="30" height="30" viewBox="0 0 512 512" aria-hidden="true">
+          <defs>
+            <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#1782DE" />
+              <stop offset="100%" stop-color="#0B5CA5" />
+            </linearGradient>
+            <linearGradient id="lowGrad" x1="1" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#5EB5FA" />
+              <stop offset="45%" stop-color="#9CD5FF" />
+              <stop offset="100%" stop-color="#D9EEFF" />
+            </linearGradient>
+            <linearGradient id="upGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#FFFFFF" />
+              <stop offset="100%" stop-color="#EDF6FF" />
+            </linearGradient>
+          </defs>
+          <rect x="0" y="0" width="512" height="512" rx="116" fill="url(#bgGrad)" />
+          <g transform="translate(256 256) skewX(-9) translate(-256 -256)">
+            <path fill="url(#lowGrad)" d="M208,228 L304,228 A84,84 0 0,1 304,396 L150,396 Q137,396 142,384 L156,351 Q161,340 174,340 L304,340 A28,28 0 0,0 304,284 L208,284 Z" />
+            <path fill="url(#upGrad)" d="M362,116 Q375,116 370,128 L356,161 Q351,172 338,172 L208,172 A28,28 0 0,0 208,228 L304,228 A28,28 0 0,1 304,284 L208,284 A84,84 0 0,1 208,116 Z" />
+          </g>
+        </svg>
+        <span class="brand-name" data-vi>CacCac</span>
+        <span class="brand-name" data-en>Seamora Key</span>
+        <span class="version-pill">v2026.12.16</span>
+      </a>
+
+      <ul class="nav-links">
+        <li>
+          <a href="#features" data-vi>Tính năng hiện có</a>
+          <a href="#features" data-en>Available Features</a>
+        </li>
+        <li>
+          <a href="#editions" data-vi>Lite &amp; Pro</a>
+          <a href="#editions" data-en>Lite vs Pro</a>
+        </li>
+        <li>
+          <a href="#roadmap" data-vi>Tính năng dự định</a>
+          <a href="#roadmap" data-en>Roadmap</a>
+        </li>
+        <li>
+          <a href="#privacy" data-vi>Riêng tư</a>
+          <a href="#privacy" data-en>Privacy</a>
+        </li>
+      </ul>
+
+      <div class="lang-pill" role="group" aria-label="Language switch">
+        <button type="button" class="lang-btn active" id="btn-vi" onclick="setLang('vi')">VI</button>
+        <button type="button" class="lang-btn" id="btn-en" onclick="setLang('en')">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-card">
+          <div>
+            <div class="eyebrow">
+              <span class="eyebrow-dot"></span>
+              <span data-vi>Bộ gõ tiếng Việt mã nguồn mở · macOS &amp; Windows</span>
+              <span data-en>Open-Source Vietnamese Keyboard · macOS &amp; Windows</span>
+            </div>
+
+            <h1 data-vi>Gõ tiếng Việt liền mạch — Nhỏ gọn, nhanh và không gạch chân</h1>
+            <h1 data-en>Seamless Vietnamese Typing — Compact, Fast, Underline-Free</h1>
+
+            <p class="hero-lead" data-vi>
+              <strong>CacCac</strong> (tên tiếng Anh: <strong>Seamora Key</strong>) được tạo ra cho nhịp làm việc song ngữ Việt – Anh hằng ngày: gõ tiếng Việt tự nhiên mà không phải liên tục tắt/bật bộ gõ khi gõ từ tiếng Anh, mã lệnh hay địa chỉ web.
+            </p>
+            <p class="hero-lead" data-en>
+              <strong>Seamora Key</strong> (Vietnamese name: <strong>CacCac</strong>) is built for everyday bilingual Vietnamese–English typing: write Vietnamese effortlessly without constantly toggling input modes for English words, code, or URLs.
+            </p>
+
+            <div class="trust-strip">
+              <div class="trust-chip">
+                <strong>~3.6 MB</strong>
+                <span data-vi>Bản Lite siêu gọn</span>
+                <span data-en>Compact Lite app</span>
+              </div>
+              <div class="trust-chip">
+                <strong data-vi>100% Ngoại tuyến</strong>
+                <strong data-en>100% Offline</strong>
+                <span data-vi>Không thu thập dữ liệu</span>
+                <span data-en>Zero telemetry</span>
+              </div>
+              <div class="trust-chip">
+                <strong>macOS &amp; Windows</strong>
+                <span data-vi>Apple Silicon, Intel &amp; Win 10/11</span>
+                <span data-en>Apple Silicon, Intel &amp; Win 10/11</span>
+              </div>
+              <div class="trust-chip">
+                <strong>GPL-3.0</strong>
+                <span data-vi>Mã nguồn mở</span>
+                <span data-en>Open source</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Real-world examples panel -->
+          <div class="demo-panel" aria-label="Typing examples">
+            <div class="demo-header">
+              <span data-vi>Trải nghiệm gõ thực tế</span>
+              <span data-en>Everyday Typing Examples</span>
+              <span class="mode-badge">
+                <span class="eyebrow-dot"></span>
+                <span data-vi>Chế độ Tiếng Việt</span>
+                <span data-en>Vietnamese Mode</span>
+              </span>
+            </div>
+            <div class="demo-list">
+              <div class="demo-item">
+                <div class="demo-keys">
+                  <kbd>server</kbd> <kbd>password</kbd>
+                </div>
+                <span class="demo-result" data-vi>Tự giữ nguyên tiếng Anh</span>
+                <span class="demo-result" data-en>Auto-kept as English</span>
+              </div>
+              <div class="demo-item">
+                <div class="demo-keys">
+                  <kbd>là</kbd> + <kbd>Esc</kbd>
+                </div>
+                <span class="demo-result">→ laf</span>
+              </div>
+              <div class="demo-item">
+                <div class="demo-keys">
+                  <kbd>gisa</kbd> · <kbd>hoanf</kbd> · <kbd>duongwd</kbd>
+                </div>
+                <span class="demo-result">→ giá · hoàn · đương</span>
+              </div>
+              <div class="demo-item">
+                <div class="demo-keys">
+                  <kbd>vn</kbd> + <kbd>Space</kbd>
+                </div>
+                <span class="demo-result">→ Việt Nam</span>
+              </div>
+            </div>
+            <p class="demo-note" data-vi>
+              Hoạt động mượt trên Chrome, Safari, Firefox, Spotlight, VS Code, Office và Terminal — không gạch chân, không nuốt phím.
+            </p>
+            <p class="demo-note" data-en>
+              Works smoothly in Chrome, Safari, Firefox, Spotlight, VS Code, Office, and Terminals — no underline flicker or dropped keys.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 1: Available Features -->
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-vi>Đang hoạt động ngay hôm nay</div>
+            <div class="section-kicker" data-en>Available Today</div>
+            <h2 class="section-title" data-vi>Tính năng hiện có</h2>
+            <h2 class="section-title" data-en>Current Features</h2>
+            <p class="section-sub" data-vi>
+              Mọi công cụ thiết yếu cho việc gõ tiếng Việt, làm việc song ngữ và chuyển mã văn bản — gọn gàng trong một cửa sổ trực quan, áp dụng tức thì mà không cần khởi động lại ứng dụng.
+            </p>
+            <p class="section-sub" data-en>
+              Everything you need for Vietnamese typing, bilingual writing, and text encoding conversion — organized cleanly with instant live apply.
+            </p>
+          </div>
+        </div>
+
+        <div class="feature-grid">
+          <!-- Feature 1 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>
+                </div>
+                <h3 data-vi>4 kiểu gõ quen thuộc &amp; Gõ trực tiếp đa bảng mã</h3>
+                <h3 data-en>4 Input Methods &amp; Live Multi-Charset Typing</h3>
+              </div>
+              <span class="badge badge-ok" data-vi>Có sẵn</span>
+              <span class="badge badge-ok" data-en>Ready</span>
+            </div>
+            <p data-vi>
+              Hỗ trợ đầy đủ <strong>Telex</strong>, <strong>Telex giản lược 1</strong> (mặc định), <strong>Telex giản lược 2 (Telex W)</strong> và <strong>VNI</strong> — gõ trực tiếp không gạch chân trên cả 7 bảng mã (Unicode NFC/NFD, TCVN3, VNI Windows, VIQR, CP1258, VISCII), đáp ứng mượt cả trình duyệt hiện đại lẫn biểu mẫu <code>.VnTime</code>/VNI cũ và AutoCAD.
+            </p>
+            <p data-en>
+              Supports <strong>Telex</strong>, <strong>Simple Telex 1</strong> (default), <strong>Simple Telex 2 (Telex W)</strong>, and <strong>VNI</strong> — underline-free live typing across all 7 charsets (Unicode NFC/NFD, TCVN3, VNI Windows, VIQR, CP1258, VISCII) for both modern browsers and legacy templates or CAD tools.
+            </p>
+          </article>
+
+          <!-- Feature 2 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
+                </div>
+                <h3 data-vi>Tự nhận diện tiếng Anh, Esc khôi phục &amp; Từ điển riêng</h3>
+                <h3 data-en>Smart English, Esc Restore &amp; Personal Ignore Dict</h3>
+              </div>
+              <span class="badge badge-new" data-vi>Nổi bật</span>
+              <span class="badge badge-new" data-en>Highlight</span>
+            </div>
+            <p data-vi>
+              Tự động nhận diện hàng nghìn từ tiếng Anh để giữ nguyên chữ gốc ngay ở chế độ Tiếng Việt. Nhấn <kbd>Esc</kbd> để khôi phục từ gốc tức thì, đồng thời lưu nhanh các từ chuyên ngành (<code>htkk</code>, <code>misa</code>, <code>k8s</code>, <code>vram</code>…) vừa bấm <kbd>Esc</kbd> vào <strong>Từ điển giữ nguyên cá nhân</strong> (<code>user_english.txt</code>).
+            </p>
+            <p data-en>
+              Automatically keeps thousands of English words intact while in Vietnamese mode. Press <kbd>Esc</kbd> to immediately restore raw spelling, and one-click add recent <kbd>Esc</kbd>-restored domain terms (<code>htkk</code>, <code>misa</code>, <code>k8s</code>, <code>vram</code>…) to your <strong>Personal Ignore Dictionary</strong> (<code>user_english.txt</code>).
+            </p>
+            <div class="example-box">
+              <span class="example-pair"><kbd>là</kbd> + <kbd>Esc</kbd> <span class="arrow">→</span> <strong>laf</strong></span>
+              <span class="example-pair"><kbd>cò</kbd> + <kbd>Esc</kbd> + <kbd>fee</kbd> <span class="arrow">→</span> <strong>coffee</strong></span>
+              <span class="example-pair"><kbd>+ htkk</kbd> <span data-vi>→ lưu vào Từ điển riêng</span><span data-en>→ save to Ignore Dict</span></span>
+            </div>
+          </article>
+
+          <!-- Feature 3 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                </div>
+                <h3 data-vi>Bỏ dấu linh động, sửa dấu ngược &amp; hoàn tác nhanh</h3>
+                <h3 data-en>Flexible Tone, Multi-Word Backspace &amp; Repeat Undo</h3>
+              </div>
+              <span class="badge badge-ok" data-vi>Có sẵn</span>
+              <span class="badge badge-ok" data-en>Ready</span>
+            </div>
+            <p data-vi>
+              Gõ dấu ở bất cứ vị trí nào trong từ, tùy chọn đặt dấu kiểu cũ hay kiểu mới, gõ lặp phím dấu để hoàn tác, và lùi <kbd>Backspace</kbd> quay lại các từ trước để sửa dấu mà không cần xóa gõ lại từ đầu.
+            </p>
+            <p data-en>
+              Place tones anywhere in a syllable, choose traditional or modern tone rules, repeat a tone/shape key to undo it, and backspace across previous words to fix accents without retyping.
+            </p>
+            <div class="example-box">
+              <span class="example-pair"><kbd>gisa</kbd> <span class="arrow">→</span> <strong>giá</strong></span>
+              <span class="example-pair"><kbd>hoanf</kbd> <span class="arrow">→</span> <strong>hoàn</strong></span>
+              <span class="example-pair"><kbd>verr</kbd> <span class="arrow">→</span> <strong>ver</strong></span>
+              <span class="example-pair"><strong>hoà / hòa</strong> · <strong>khoẻ / khỏe</strong></span>
+            </div>
+          </article>
+
+          <!-- Feature 4 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                </div>
+                <h3 data-vi>Telex tốc ký &amp; Tự động viết hoa đầu câu</h3>
+                <h3 data-en>Speed Telex &amp; Auto-Capitalize Sentences</h3>
+              </div>
+              <span class="badge badge-ok" data-vi>Tùy chọn</span>
+              <span class="badge badge-ok" data-en>Opt-in</span>
+            </div>
+            <p data-vi>
+              Tăng tốc độ gõ với bộ tùy chọn nâng cao trong tab <strong>Nâng cao</strong>: gõ nhanh phụ âm kép, gõ tắt phụ âm đầu/cuối, cho phép phụ âm đầu <em>f, z, w, j</em> và tự viết hoa chữ cái đầu sau dấu chấm câu hoặc <kbd>Enter</kbd>.
+            </p>
+            <p data-en>
+              Type faster with optional rules in the <strong>Advanced</strong> tab: Quick Telex double consonants, quick start/end consonants, <em>f, z, w, j</em> initial consonants, and automatic sentence capitalization.
+            </p>
+            <div class="example-box">
+              <span class="example-pair"><kbd>cc</kbd> <span class="arrow">→</span> <strong>ch</strong></span>
+              <span class="example-pair"><kbd>tt</kbd> <span class="arrow">→</span> <strong>th</strong></span>
+              <span class="example-pair"><kbd>f</kbd> <span class="arrow">→</span> <strong>ph</strong></span>
+              <span class="example-pair"><kbd>g / h / k</kbd> <span class="arrow">→</span> <strong>ng / nh / ch</strong></span>
+            </div>
+          </article>
+
+          <!-- Feature 5 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+                </div>
+                <h3 data-vi>Smart Switch, Hồ sơ app, Admin &amp; Chẩn đoán OS</h3>
+                <h3 data-en>Smart Switch, App Profiles, Admin &amp; Diagnostics</h3>
+              </div>
+              <span class="badge badge-new" data-vi>Nâng cấp</span>
+              <span class="badge badge-new" data-en>Upgraded</span>
+            </div>
+            <p data-vi>
+              Chọn nhanh ứng dụng đang chạy kèm bộ mẫu 1 chạm (<strong>Dev / Terminal</strong>, <strong>Kế toán / HTKK</strong>, <strong>CAD / Thiết kế</strong>, <strong>Game</strong>) để gán <strong>Direct / GuardChar / Clipboard</strong> hoặc loại trừ. Tự động phát hiện <strong>bộ gõ xung đột</strong> (UniKey/EVKey/OpenKey/IME hệ thống); trên macOS chỉ đích danh app đang giữ <em>Secure Input</em> kèm hướng dẫn gỡ kẹt &amp; tự phục hồi sau Sleep/Wake; trên Windows hỗ trợ <strong>Quyền Admin</strong> &amp; khởi động không hiện UAC.
+            </p>
+            <p data-en>
+              Visual running-app picker with 1-click presets (<strong>Dev / Terminal</strong>, <strong>Accounting / HTKK</strong>, <strong>CAD / Design</strong>, <strong>Games</strong>) for per-app <strong>Direct / GuardChar / Clipboard</strong> delivery or exclusions. Detects <strong>competing Vietnamese IMEs</strong>; identifies the exact macOS app holding <em>Secure Input</em> with troubleshooting &amp; Sleep/Wake auto-recovery; and offers <strong>Windows Admin</strong> mode with UAC-free Task Scheduler startup.
+            </p>
+          </article>
+
+          <!-- Feature 6 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                </div>
+                <h3 data-vi>Chuyển mã giữ định dạng Word/Excel &amp; Gõ tắt nâng cao</h3>
+                <h3 data-en>Word/Excel RTF/HTML Converter &amp; Advanced Macros</h3>
+              </div>
+              <span class="badge badge-new" data-vi>Mới</span>
+              <span class="badge badge-new" data-en>New</span>
+            </div>
+            <p data-vi>
+              Chuyển mã Clipboard 7 bảng mã (tự nhận diện nguồn, bỏ dấu, đổi HOA/thường, chuyển nhiều tệp, phím tắt <kbd>Ctrl/Option+Shift+F6/F9</kbd>) kèm <strong>giữ nguyên định dạng RTF/HTML</strong> (bảng biểu, in đậm, cỡ chữ) và tự đổi tên font cũ (<code>.VnTime</code>, <code>VNI-Times</code>) sang Unicode. Gõ tắt hoạt động cả ở <strong>chế độ Tiếng Anh</strong>, hỗ trợ nhiều dòng (<code>\n</code>), biến ngày/giờ (<code>{date_vi}</code>, <code>{date_iso}</code>, <code>{HH}:{mm}</code>) và <strong>nhập/xuất bảng gõ tắt UniKey / EVKey / OpenKey</strong>.
+            </p>
+            <p data-en>
+              7-charset toolkit (auto-detect, accent strip, case transforms, batch files, <kbd>Ctrl/Option+Shift+F6/F9</kbd>) with <strong>RTF/HTML formatting preservation</strong> for Word/Excel tables and automatic legacy font remapping (<code>.VnTime</code>, <code>VNI-Times</code> → Unicode). Macros work in <strong>English mode</strong> too, supporting multi-line snippets (<code>\n</code>), dynamic date/time tokens (<code>{date_vi}</code>, <code>{date_iso}</code>, <code>{HH}:{mm}</code>), and <strong>UniKey / EVKey / OpenKey import &amp; export</strong>.
+            </p>
+            <div class="example-box">
+              <span>Unicode NFC/NFD</span>
+              <span>TCVN3 (ABC)</span>
+              <span>VNI Windows</span>
+              <span>RTF / HTML</span>
+              <span>{date_vi}</span>
+              <span>UniKey / EVKey</span>
+            </div>
+          </article>
+
+          <!-- Feature 7 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+                </div>
+                <h3 data-vi>Đổi V/E bằng Caps Lock &amp; Phím tắt chống xung đột</h3>
+                <h3 data-en>Caps Lock Switch &amp; OS Conflict-Guarded Hotkeys</h3>
+              </div>
+              <span class="badge badge-new" data-vi>Mới</span>
+              <span class="badge badge-new" data-en>New</span>
+            </div>
+            <p data-vi>
+              Đổi nhanh Việt ↔ Anh bằng <kbd>Caps Lock</kbd> (nhấn nhanh đổi chế độ, giữ hoặc <kbd>Shift + Caps Lock</kbd> bật Caps Lock thật — tự tắt đèn LED trên macOS), <kbd>Ctrl + Shift</kbd>, <kbd>Shift Trái + Shift Phải</kbd>, biểu tượng <strong>V / E</strong> hoặc phím tắt tùy chỉnh có cảnh báo trùng phím hệ thống.
+            </p>
+            <p data-en>
+              Toggle Vietnamese ↔ English with <kbd>Caps Lock</kbd> (tap to switch, hold or <kbd>Shift + Caps Lock</kbd> for real Caps Lock — resets macOS LED automatically), <kbd>Ctrl + Shift</kbd>, <kbd>L-Shift + R-Shift</kbd>, the <strong>V / E</strong> tray icon, or a custom shortcut guarded against OS conflicts.
+            </p>
+          </article>
+
+          <!-- Feature 8 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                </div>
+                <h3 data-vi>Dark Mode, Biểu tượng đơn sắc, HUD &amp; Song ngữ VI/EN</h3>
+                <h3 data-en>Dark Mode, Monochrome Tray, Mode HUD &amp; VI/EN UI</h3>
+              </div>
+              <span class="badge badge-new" data-vi>Mới</span>
+              <span class="badge badge-new" data-en>New</span>
+            </div>
+            <p data-vi>
+              Tùy chọn giao diện <strong>Sáng / Tối / Theo hệ thống</strong>, biểu tượng thanh menu <strong>đơn sắc (Template)</strong> hòa hợp macOS, <strong>thông báo nổi (HUD)</strong> thoáng qua không cướp focus khi đổi Việt/Anh, và chuyển ngữ <strong>CacCac ↔ Seamora Key</strong> tức thì. Khi thu gọn xuống khay, 0 cửa sổ mở và gần như 0% CPU.
+            </p>
+            <p data-en>
+              Choose <strong>Light / Dark / System</strong> theme, a native <strong>Monochrome (Template)</strong> menu bar/tray icon, an optional non-focus-stealing <strong>V/E Mode HUD</strong>, and instant <strong>VI / EN</strong> switching. Zero open windows when hidden in tray — tiny RAM and near-0% idle CPU.
+            </p>
+          </article>
+
+          <!-- Feature 9 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+                </div>
+                <h3 data-vi>Đổi số tiền thành chữ &amp; Ký hiệu văn phòng nhanh</h3>
+                <h3 data-en>Vietnamese Amount-to-Words &amp; Quick Symbols</h3>
+              </div>
+              <span class="badge badge-new" data-vi>Mới</span>
+              <span class="badge badge-new" data-en>New</span>
+            </div>
+            <p data-vi>
+              Tích hợp ngay trong cửa sổ <strong>Công cụ văn bản</strong>: đổi số tiền chuẩn kế toán Việt Nam (tùy chọn <em>“đồng”</em>, <em>“chẵn”</em>, <em>“linh” / “lẻ”</em>, hỗ trợ số âm và thập phân) cùng bảng <strong>16 ký hiệu</strong> văn phòng/kỹ thuật (chép 1 chạm hoặc nạp thẳng vào bảng gõ tắt).
+            </p>
+            <p data-en>
+              Built straight into <strong>Text Tools</strong>: convert numeric amounts into standard Vietnamese accounting words (with optional <em>“đồng”</em>, <em>“chẵn”</em>, <em>“linh” / “lẻ”</em>) plus a <strong>16-symbol</strong> office &amp; technical grid (1-click copy or append to text shortcuts).
+            </p>
+            <div class="example-box">
+              <span class="example-pair"><kbd>1.250.000</kbd> <span class="arrow">→</span> <strong>Một triệu hai trăm năm mươi nghìn đồng chẵn</strong></span>
+              <span class="example-pair">₫ · ° · ± · ² · ³ · × · ÷ · — · ≤ · ≥ · ≠ · →</span>
+            </div>
+          </article>
+
+          <!-- Feature 10 -->
+          <article class="card">
+            <div class="card-top">
+              <div class="card-title-group">
+                <div class="icon-box" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                </div>
+                <h3 data-vi>Chế độ Portable thực thụ &amp; Gói Homebrew / Winget / Scoop</h3>
+                <h3 data-en>True Portable Mode &amp; Package Manager Ready</h3>
+              </div>
+              <span class="badge badge-new" data-vi>Mới</span>
+              <span class="badge badge-new" data-en>New</span>
+            </div>
+            <p data-vi>
+              Chạy từ USB hoặc thư mục đồng bộ với cờ <code>--portable</code> hoặc đặt tệp <code>seamora-key.portable</code> cạnh tệp thực thi — toàn bộ cấu hình lưu gọn trong thư mục <code>config/</code>, không ghi vào AppData. Hỗ trợ kiểm tra bản mới thủ công (không chạy ngầm) và sẵn sàng cấu hình cài đặt qua <strong>Homebrew, Winget, Scoop</strong>.
+            </p>
+            <p data-en>
+              Run cleanly from a USB drive or synced folder via <code>--portable</code> or a sibling <code>seamora-key.portable</code> marker — storing all config locally in <code>config/</code> without touching AppData. Includes manual opt-in update check (zero background pings) and manifest templates for <strong>Homebrew, Winget, and Scoop</strong>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Lite vs Pro -->
+    <section id="editions">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-vi>Hai lựa chọn gọn gàng cho đúng nhu cầu</div>
+            <div class="section-kicker" data-en>Two Focused Editions</div>
+            <h2 class="section-title" data-vi>Phiên bản Lite &amp; Phiên bản Pro</h2>
+            <h2 class="section-title" data-en>Lite vs Pro Editions</h2>
+            <p class="section-sub" data-vi>
+              Kiến trúc được tách riêng từ đầu để người chỉ cần bộ gõ phím luôn có bản cài nhỏ nhất có thể, trong khi người cần nhập liệu bằng giọng nói có phiên bản Pro đầy đủ — dùng chung hoàn toàn cấu hình và gõ tắt.
+            </p>
+            <p class="section-sub" data-en>
+              Designed cleanly from the ground up: keyboard-only users enjoy an ultra-compact Lite bundle, while users who want voice dictation get the Pro edition — sharing all typing settings and shortcuts seamlessly.
+            </p>
+          </div>
+        </div>
+
+        <div class="editions-grid">
+          <div class="edition-card">
+            <div class="edition-header">
+              <div>
+                <div class="edition-name" data-vi>CacCac (Lite)</div>
+                <div class="edition-name" data-en>Seamora Key (Lite)</div>
+                <div class="edition-tagline" data-vi>Thuần bộ gõ tiếng Việt &amp; chuyển mã — siêu nhẹ</div>
+                <div class="edition-tagline" data-en>Pure Vietnamese keyboard &amp; converter — ultra-compact</div>
+              </div>
+              <span class="badge badge-ok" data-vi>Đã sẵn sàng</span>
+              <span class="badge badge-ok" data-en>Available Now</span>
+            </div>
+            <div class="edition-body">
+              <div class="edition-meta">
+                <span class="meta-tag" data-vi>Gói cài nhỏ gọn (~3.6–5 MB)</span>
+                <span class="meta-tag" data-en>Tiny bundle (~3.6–5 MB)</span>
+                <span class="meta-tag" data-vi>Không xin quyền Micro</span>
+                <span class="meta-tag" data-en>No Microphone permission</span>
+              </div>
+              <ul class="bullet-list">
+                <li data-vi>Toàn bộ 4 kiểu gõ trực tiếp 7 bảng mã, tự nhận diện tiếng Anh, <kbd>Esc</kbd> khôi phục + Từ điển bỏ qua cá nhân và đổi V/E bằng <kbd>Caps Lock</kbd>.</li>
+                <li data-en>All 4 typing methods across 7 live charsets, Smart English, <kbd>Esc</kbd> restore + Personal Ignore Dictionary, and <kbd>Caps Lock</kbd> VN/EN switching.</li>
+                <li data-vi>Smart Switch, chọn app đang chạy &amp; bộ mẫu 1 chạm (HTKK/MISA/Dev/CAD), chuyển mã giữ định dạng Word/Excel (RTF/HTML), gõ tắt EN/đa dòng/ngày-giờ (nhập từ UniKey/EVKey), đổi số tiền thành chữ &amp; 16 ký hiệu nhanh.</li>
+                <li data-en>Smart Switch, running-app picker &amp; 1-click presets (HTKK/MISA/Dev/CAD), Word/Excel RTF/HTML conversion, EN/multi-line/date-time macros (UniKey/EVKey import), amount-to-words &amp; 16 quick symbols.</li>
+                <li data-vi>Chế độ Portable, Dark Mode, biểu tượng thanh menu đơn sắc, thông báo nổi HUD và tối ưu dung lượng siêu nhẹ (không kèm thư viện âm thanh).</li>
+                <li data-en>True Portable mode, Dark Mode, monochrome menu bar icon, optional V/E HUD, and minimal footprint with zero audio/voice dependencies.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="edition-card pro">
+            <div class="edition-header">
+              <div>
+                <div class="edition-name" data-vi>CacCac Pro</div>
+                <div class="edition-name" data-en>Seamora Key Pro</div>
+                <div class="edition-tagline" data-vi>Đầy đủ tính năng gõ phím + Nhập liệu bằng giọng nói</div>
+                <div class="edition-tagline" data-en>Full keyboard engine + Voice Typing capability</div>
+              </div>
+              <span class="badge badge-soon" data-vi>Đang phát triển Voice</span>
+              <span class="badge badge-soon" data-en>Voice In Development</span>
+            </div>
+            <div class="edition-body">
+              <div class="edition-meta">
+                <span class="meta-tag" data-vi>Gồm 100% tính năng Lite</span>
+                <span class="meta-tag" data-en>Includes 100% of Lite</span>
+                <span class="meta-tag" data-vi>Tích hợp tab Giọng nói riêng</span>
+                <span class="meta-tag" data-en>Dedicated Voice tab</span>
+              </div>
+              <ul class="bullet-list">
+                <li data-vi>Kế thừa trọn vẹn tốc độ và độ chính xác của bộ gõ tiếng Việt trên bản Lite.</li>
+                <li data-en>Inherits the exact same fast, accurate Vietnamese keyboard engine as Lite.</li>
+                <li data-vi>Bổ sung khả năng <strong>Nhập liệu bằng giọng nói</strong> giúp đọc để nhập văn bản trực tiếp vào ứng dụng đang mở.</li>
+                <li data-en>Adds <strong>Voice Typing</strong> so you can dictate text directly into whichever app is focused.</li>
+                <li data-vi>Dùng chung cài đặt gõ phím, gõ tắt &amp; Smart Switch với bản Lite — chuyển đổi giữa Lite và Pro hoàn toàn liền mạch, không mất thiết lập.</li>
+                <li data-en>Shares keyboard settings, shortcuts, and Smart Switch with Lite — switch between editions without losing any configuration.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Roadmap -->
+    <section id="roadmap">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-vi>Những gì sắp tới</div>
+            <div class="section-kicker" data-en>What’s Coming Next</div>
+            <h2 class="section-title" data-vi>Tính năng dự định</h2>
+            <h2 class="section-title" data-en>Planned Features &amp; Roadmap</h2>
+            <p class="section-sub" data-vi>
+              Lộ trình phát triển được định hướng theo nhu cầu thực tế của cộng đồng công nghệ, văn phòng, kế toán và người dùng macOS/Windows — mở rộng sang giọng nói, Linux và các tiện ích chuyên sâu trong khi vẫn giữ vững tinh thần gọn nhẹ và tôn trọng quyền riêng tư.
+            </p>
+            <p class="section-sub" data-en>
+              A community-driven roadmap shaped by developers, macOS power users, accountants, and office teams — expanding to voice dictation, Linux, and deeper productivity tools while staying fast, compact, and privacy-first.
+            </p>
+          </div>
+        </div>
+
+        <div class="roadmap-grid">
+          <article class="roadmap-card featured">
+            <div class="card-top">
+              <div class="icon-box" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+              </div>
+              <span class="badge badge-soon" data-vi>Ưu tiên · Bản Pro</span>
+              <span class="badge badge-soon" data-en>Next Up · Pro</span>
+            </div>
+            <h3 data-vi>Nhập liệu bằng giọng nói (Voice Typing)</h3>
+            <h3 data-en>Voice Typing (Dictation)</h3>
+            <p data-vi>
+              Nhấn phím tắt và nói tự nhiên bằng tiếng Việt hoặc tiếng Anh để chèn văn bản trực tiếp vào email, tài liệu, tin nhắn hay ghi chú — không cần chạm bàn phím. Tôn trọng hoàn toàn cơ chế bảo vệ ô mật khẩu giống như khi gõ phím.
+            </p>
+            <p data-en>
+              Press a shortcut and speak naturally in Vietnamese or English to insert text straight into emails, docs, messages, or notes — hands-free, with the same password-field safety guards as keyboard typing.
+            </p>
+          </article>
+
+          <article class="roadmap-card">
+            <div class="card-top">
+              <div class="icon-box" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+              </div>
+              <span class="badge badge-muted" data-vi>Dự kiến</span>
+              <span class="badge badge-muted" data-en>Planned</span>
+            </div>
+            <h3 data-vi>Hỗ trợ Linux (Wayland &amp; X11)</h3>
+            <h3 data-en>Linux Support (Wayland &amp; X11)</h3>
+            <p data-vi>
+              Mở rộng sang máy tính Linux (Ubuntu, Fedora, Arch, Linux Mint trên cả GNOME và KDE) bằng cơ chế bộ gõ chuẩn hệ thống (IBus &amp; Fcitx5), gõ mượt trên Wayland lẫn X11 mà không cần quyền quản trị.
+            </p>
+            <p data-en>
+              Coming to Linux desktops (Ubuntu, Fedora, Arch, Linux Mint on GNOME and KDE) via native IBus &amp; Fcitx5 integration — smooth typing on both Wayland and X11 without root privileges.
+            </p>
+          </article>
+
+          <article class="roadmap-card">
+            <div class="card-top">
+              <div class="icon-box" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              </div>
+              <span class="badge badge-muted" data-vi>Liên tục</span>
+              <span class="badge badge-muted" data-en>Ongoing</span>
+            </div>
+            <h3 data-vi>Mở rộng tương thích &amp; Phát hành chính chủ</h3>
+            <h3 data-en>Compatibility &amp; Official Channel Publishing</h3>
+            <p data-vi>
+              Đẩy bản phát hành chính thức lên kho <strong>Homebrew Cask</strong>, <strong>WinGet</strong> và <strong>Scoop</strong>, tiếp tục tối ưu độ trễ cho các phiên bản macOS/Windows mới, trình duyệt, IDE và phần mềm chuyên ngành mới ra mắt.
+            </p>
+            <p data-en>
+              Publish official signed releases to <strong>Homebrew Cask</strong>, <strong>WinGet</strong>, and <strong>Scoop</strong>, while continuously refining compatibility for upcoming macOS/Windows versions, browsers, IDEs, and enterprise software.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Privacy & Trust -->
+    <section id="privacy">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-vi>An toàn mặc định</div>
+            <div class="section-kicker" data-en>Safe by Default</div>
+            <h2 class="section-title" data-vi>Quyền riêng tư &amp; Tin cậy</h2>
+            <h2 class="section-title" data-en>Privacy &amp; Security</h2>
+          </div>
+        </div>
+
+        <div class="privacy-grid">
+          <div class="privacy-card">
+            <h4 data-vi>Không kết nối mạng</h4>
+            <h4 data-en>Zero Network Calls</h4>
+            <p data-vi>Toàn bộ quá trình gõ phím và chuyển mã diễn ra hoàn toàn cục bộ trên máy tính của bạn, không gửi dữ liệu ra ngoài.</p>
+            <p data-en>All typing and text conversion runs 100% locally on your device — nothing you type is ever sent online.</p>
+          </div>
+          <div class="privacy-card">
+            <h4 data-vi>Bảo vệ ô mật khẩu</h4>
+            <h4 data-en>Password Field Guard</h4>
+            <p data-vi>Tự động tạm dừng ngay khi bạn nhập vào ô mật khẩu bảo mật trên macOS và Windows để đảm bảo an toàn tuyệt đối.</p>
+            <p data-en>Automatically pauses inside secure password fields on macOS and Windows so credentials are never intercepted.</p>
+          </div>
+          <div class="privacy-card">
+            <h4 data-vi>Nhường bộ gõ hệ thống</h4>
+            <h4 data-en>Respects Other IMEs</h4>
+            <p data-vi>Tự động tạm nghỉ khi bạn chuyển sang bộ gõ tiếng Nhật, Trung, Hàn hoặc bộ gõ mặc định khác của hệ điều hành.</p>
+            <p data-en>Steps aside automatically whenever you switch to Japanese, Chinese, Korean, or built-in OS input methods.</p>
+          </div>
+          <div class="privacy-card">
+            <h4 data-vi>Mã nguồn mở &amp; Ký số</h4>
+            <h4 data-en>Open Source &amp; Signed</h4>
+            <p data-vi>Phát hành theo giấy phép GPL-3.0, mã nguồn minh bạch; bản macOS được ký số và công chứng bởi Apple.</p>
+            <p data-en>Published transparently under GPL-3.0; macOS releases are signed with Developer ID and Apple-notarized.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong data-vi>CacCac (Seamora Key)</strong>
+        <strong data-en>Seamora Key (CacCac)</strong>
+        · © 2026 Daniel Do ·
+        <span data-vi>Kế thừa tinh thần VKey (.NET) của Vũ Xuân Hạ, viết lại trên Rust.</span>
+        <span data-en>Inspired by VKey (.NET) by Vu Xuan Ha, rewritten in Rust.</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://seamora.app" target="_blank" rel="noopener">seamora.app</a>
+        <a href="https://github.com/seamorapp/seamora-key" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.gnu.org/licenses/gpl-3.0.html" target="_blank" rel="noopener">GPL-3.0</a>
+        <a href="mailto:connect@seamora.app">connect@seamora.app</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    function setLang(lang) {
+      document.body.setAttribute('data-lang', lang);
+      document.documentElement.lang = lang;
+      document.getElementById('btn-vi').classList.toggle('active', lang === 'vi');
+      document.getElementById('btn-en').classList.toggle('active', lang === 'en');
+      document.title = lang === 'vi'
+        ? 'CacCac (Seamora Key) — Tính năng & Lộ trình'
+        : 'Seamora Key (CacCac) — Features & Roadmap';
+    }
+  </script>
+</body>
+</html>

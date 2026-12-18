@@ -169,6 +169,10 @@ impl HotkeyIni {
     pub const ENABLED_NAME: &'static str = "CustomHotkey";
     pub const KEYS_NAME: &'static str = "CustomHotkeyKeys";
     pub const LEGACY_NAME: &'static str = "AltZ";
+    pub const CONVERT_ENABLED_NAME: &'static str = "ConvertHotkey";
+    pub const CONVERT_KEYS_NAME: &'static str = "ConvertHotkeyKeys";
+    pub const QUICK_CONVERT_ENABLED_NAME: &'static str = "QuickConvertHotkey";
+    pub const QUICK_CONVERT_KEYS_NAME: &'static str = "QuickConvertHotkeyKeys";
 
     pub fn read(values: &HashMap<String, String>) -> (bool, HotkeySpec) {
         let get_ci = |name: &str| -> Option<&str> {
@@ -192,5 +196,231 @@ impl HotkeyIni {
             false
         };
         (enabled, spec)
+    }
+
+    pub fn read_action(
+        values: &HashMap<String, String>,
+        enabled_name: &str,
+        keys_name: &str,
+        default_spec: ActionHotkeySpec,
+    ) -> (bool, ActionHotkeySpec) {
+        let get_ci = |name: &str| -> Option<&str> {
+            values
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        let enabled = get_ci(enabled_name).is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let spec = get_ci(keys_name)
+            .and_then(ActionHotkeySpec::try_parse)
+            .unwrap_or(default_spec);
+        (enabled, spec)
+    }
+}
+
+/// Trigger key for tool/action shortcuts (supports ASCII `A..=Z` and function keys `F1..=F12`, P0.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyKey {
+    Letter(char),
+    Function(u8),
+}
+
+impl HotkeyKey {
+    pub fn is_valid(self) -> bool {
+        match self {
+            HotkeyKey::Letter(c) => c.is_ascii_uppercase(),
+            HotkeyKey::Function(n) => (1..=12).contains(&n),
+        }
+    }
+
+    pub fn format_label(self) -> String {
+        match self {
+            HotkeyKey::Letter(c) => c.to_string(),
+            HotkeyKey::Function(n) => format!("F{n}"),
+        }
+    }
+
+    pub fn try_parse(part: &str) -> Option<Self> {
+        let p = part.trim();
+        if p.len() == 1 {
+            let b = p.as_bytes()[0];
+            if b.is_ascii_alphabetic() {
+                return Some(HotkeyKey::Letter((b as char).to_ascii_uppercase()));
+            }
+            return None;
+        }
+        if (p.starts_with('F') || p.starts_with('f'))
+            && let Ok(n) = p[1..].parse::<u8>()
+            && (1..=12).contains(&n)
+        {
+            return Some(HotkeyKey::Function(n));
+        }
+        None
+    }
+}
+
+/// Global shortcut specification for tool actions such as Open Converter (`Ctrl+Shift+F6`) and
+/// Quick Convert Clipboard (`Ctrl+Shift+F9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActionHotkeySpec {
+    pub alt: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub key: HotkeyKey,
+}
+
+impl ActionHotkeySpec {
+    /// UniKey-familiar `Ctrl + Shift + F6` (open converter from clipboard).
+    pub const DEFAULT_OPEN_CONVERTER: Self = Self {
+        alt: false,
+        ctrl: true,
+        shift: true,
+        key: HotkeyKey::Function(6),
+    };
+
+    /// UniKey-familiar `Ctrl + Shift + F9` (instant headless clipboard conversion).
+    pub const DEFAULT_QUICK_CONVERT: Self = Self {
+        alt: false,
+        ctrl: true,
+        shift: true,
+        key: HotkeyKey::Function(9),
+    };
+
+    pub fn default_open_converter_for(os: TargetOs) -> Self {
+        match os {
+            TargetOs::Windows => Self::DEFAULT_OPEN_CONVERTER,
+            TargetOs::MacOs => Self {
+                alt: true,
+                ctrl: false,
+                shift: true,
+                key: HotkeyKey::Function(6),
+            },
+        }
+    }
+
+    pub fn default_quick_convert_for(os: TargetOs) -> Self {
+        match os {
+            TargetOs::Windows => Self::DEFAULT_QUICK_CONVERT,
+            TargetOs::MacOs => Self {
+                alt: true,
+                ctrl: false,
+                shift: true,
+                key: HotkeyKey::Function(9),
+            },
+        }
+    }
+
+    pub fn new(alt: bool, ctrl: bool, shift: bool, key: HotkeyKey) -> Self {
+        let normalized_key = match key {
+            HotkeyKey::Letter(c) => HotkeyKey::Letter(c.to_ascii_uppercase()),
+            HotkeyKey::Function(n) => HotkeyKey::Function(n),
+        };
+        Self {
+            alt,
+            ctrl,
+            shift,
+            key: normalized_key,
+        }
+    }
+
+    pub fn from_letter_spec(spec: HotkeySpec) -> Self {
+        Self {
+            alt: spec.alt,
+            ctrl: spec.ctrl,
+            shift: spec.shift,
+            key: HotkeyKey::Letter(spec.key.to_ascii_uppercase()),
+        }
+    }
+
+    pub fn as_letter_spec(self) -> Option<HotkeySpec> {
+        match self.key {
+            HotkeyKey::Letter(c) => Some(HotkeySpec::new(self.alt, self.ctrl, self.shift, c)),
+            HotkeyKey::Function(_) => None,
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        (self.alt || self.ctrl) && self.key.is_valid()
+    }
+
+    pub fn to_ini(self) -> String {
+        self.format_with("+", "Alt")
+    }
+
+    pub fn display_for(self, os: TargetOs) -> String {
+        let alt_label = match os {
+            TargetOs::Windows => "Alt",
+            TargetOs::MacOs => "Option",
+        };
+        self.format_with(" + ", alt_label)
+    }
+
+    fn format_with(self, sep: &str, alt_label: &str) -> String {
+        let mut parts = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push(alt_label);
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        let mut s = parts.join(sep);
+        if !s.is_empty() {
+            s.push_str(sep);
+        }
+        s.push_str(&self.key.format_label());
+        s
+    }
+
+    pub fn try_parse(text: &str) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut alt = false;
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut key: Option<HotkeyKey> = None;
+
+        for raw in text.split('+') {
+            let part = raw.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if part.eq_ignore_ascii_case("Alt")
+                || part.eq_ignore_ascii_case("Option")
+                || part.eq_ignore_ascii_case("Opt")
+            {
+                if alt {
+                    return None;
+                }
+                alt = true;
+            } else if part.eq_ignore_ascii_case("Ctrl") || part.eq_ignore_ascii_case("Control") {
+                if ctrl {
+                    return None;
+                }
+                ctrl = true;
+            } else if part.eq_ignore_ascii_case("Shift") {
+                if shift {
+                    return None;
+                }
+                shift = true;
+            } else if key.is_none()
+                && let Some(parsed_key) = HotkeyKey::try_parse(part)
+            {
+                key = Some(parsed_key);
+            } else {
+                return None;
+            }
+        }
+        let spec = Self::new(alt, ctrl, shift, key?);
+        spec.is_valid().then_some(spec)
+    }
+}
+
+impl fmt::Display for ActionHotkeySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_for(TargetOs::Windows))
     }
 }

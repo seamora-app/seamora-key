@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use iced::mouse;
 use iced::overlay::menu;
 use iced::theme;
@@ -10,39 +12,108 @@ use iced::{
 };
 
 // =============================================================================
-// Seamora Key — Flat Light Theme Palette (zero shadows, crisp 1px borders)
+// Seamora Key — Flat Light & Dark Theme Palettes (zero shadows, crisp 1px borders)
 // =============================================================================
 
-pub const CANVAS_BG: Color = Color::from_rgb(0.969, 0.973, 0.980); // #F7F8FA
-pub const SURFACE_BG: Color = Color::WHITE; // #FFFFFF
-pub const SUBTLE_BG: Color = Color::from_rgb(0.953, 0.961, 0.973); // #F3F5F8
-pub const HOVER_BG: Color = Color::from_rgb(0.945, 0.957, 0.973); // #F1F4F8
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub canvas_bg: Color,
+    pub surface_bg: Color,
+    pub subtle_bg: Color,
+    pub hover_bg: Color,
+    pub border_hairline: Color,
+    pub border_control: Color,
+    pub divider: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub text_disabled: Color,
+    pub accent_blue: Color,
+    pub accent_hover: Color,
+    pub accent_soft: Color,
+    pub accent_selection: Color,
+    pub mode_vi_red: Color,
+    pub ok_text: Color,
+    pub ok_soft: Color,
+    pub ok_border: Color,
+    pub warn_text: Color,
+    pub warn_soft: Color,
+    pub warn_border: Color,
+    pub danger_text: Color,
+    pub danger_soft: Color,
+    pub danger_border: Color,
+}
 
-pub const BORDER_HAIRLINE: Color = Color::from_rgb(0.898, 0.910, 0.933); // #E5E8EE
-pub const BORDER_CONTROL: Color = Color::from_rgb(0.820, 0.839, 0.875); // #D1D6DF
-pub const DIVIDER: Color = Color::from_rgb(0.933, 0.941, 0.957); // #EEF0F4
+pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
+    canvas_bg: Color::from_rgb(0.969, 0.973, 0.980), // #F7F8FA
+    surface_bg: Color::WHITE,                        // #FFFFFF
+    subtle_bg: Color::from_rgb(0.953, 0.961, 0.973), // #F3F5F8
+    hover_bg: Color::from_rgb(0.945, 0.957, 0.973),  // #F1F4F8
+    border_hairline: Color::from_rgb(0.898, 0.910, 0.933), // #E5E8EE
+    border_control: Color::from_rgb(0.820, 0.839, 0.875), // #D1D6DF
+    divider: Color::from_rgb(0.933, 0.941, 0.957),   // #EEF0F4
+    text_primary: Color::from_rgb(0.067, 0.094, 0.153), // #111827
+    text_secondary: Color::from_rgb(0.294, 0.333, 0.388), // #4B5563
+    text_muted: Color::from_rgb(0.420, 0.447, 0.502), // #6B7280
+    text_disabled: Color::from_rgb(0.612, 0.639, 0.686), // #9CA3AF
+    accent_blue: Color::from_rgb(0.059, 0.424, 0.741), // #0F6CBD
+    accent_hover: Color::from_rgb(0.047, 0.353, 0.627), // #0C5AA0
+    accent_soft: Color::from_rgb(0.929, 0.961, 0.988), // #EDF5FC
+    accent_selection: Color::from_rgb(0.741, 0.851, 0.949), // #BDD9F2
+    mode_vi_red: Color::from_rgb(0.784, 0.118, 0.118), // #C81E1E
+    ok_text: Color::from_rgb(0.016, 0.471, 0.341),   // #047857
+    ok_soft: Color::from_rgb(0.925, 0.992, 0.961),   // #ECFDF5
+    ok_border: Color::from_rgb(0.655, 0.953, 0.816), // #A7F3D0
+    warn_text: Color::from_rgb(0.706, 0.325, 0.035), // #B45309
+    warn_soft: Color::from_rgb(1.000, 0.984, 0.922), // #FFFBEB
+    warn_border: Color::from_rgb(0.992, 0.902, 0.541), // #FDE68A
+    danger_text: Color::from_rgb(0.725, 0.110, 0.110), // #B91C1C
+    danger_soft: Color::from_rgb(0.996, 0.949, 0.949), // #FEF2F2
+    danger_border: Color::from_rgb(0.996, 0.792, 0.792), // #FECACA
+};
 
-pub const TEXT_PRIMARY: Color = Color::from_rgb(0.067, 0.094, 0.153); // #111827
-pub const TEXT_SECONDARY: Color = Color::from_rgb(0.294, 0.333, 0.388); // #4B5563
-pub const TEXT_MUTED: Color = Color::from_rgb(0.420, 0.447, 0.502); // #6B7280
-pub const TEXT_DISABLED: Color = Color::from_rgb(0.612, 0.639, 0.686); // #9CA3AF
+pub const DARK_PALETTE: ThemePalette = ThemePalette {
+    canvas_bg: Color::from_rgb(0.078, 0.090, 0.114), // #14171D
+    surface_bg: Color::from_rgb(0.110, 0.129, 0.161), // #1C2129
+    subtle_bg: Color::from_rgb(0.137, 0.161, 0.204), // #232934
+    hover_bg: Color::from_rgb(0.169, 0.200, 0.251),  // #2B3340
+    border_hairline: Color::from_rgb(0.176, 0.204, 0.259), // #2D3442
+    border_control: Color::from_rgb(0.247, 0.286, 0.357), // #3F495B
+    divider: Color::from_rgb(0.153, 0.176, 0.224),   // #272D39
+    text_primary: Color::from_rgb(0.953, 0.957, 0.965), // #F3F4F6
+    text_secondary: Color::from_rgb(0.780, 0.808, 0.855), // #C7CEDB
+    text_muted: Color::from_rgb(0.612, 0.639, 0.686), // #9CA3AF
+    text_disabled: Color::from_rgb(0.420, 0.447, 0.502), // #6B7280
+    accent_blue: Color::from_rgb(0.231, 0.620, 1.000), // #3B9EFF
+    accent_hover: Color::from_rgb(0.369, 0.698, 1.000), // #5EB2FF
+    accent_soft: Color::from_rgb(0.102, 0.184, 0.282), // #1A2F48
+    accent_selection: Color::from_rgb(0.161, 0.306, 0.482), // #294E7B
+    mode_vi_red: Color::from_rgb(0.937, 0.267, 0.267), // #EF4444
+    ok_text: Color::from_rgb(0.204, 0.827, 0.600),   // #34D399
+    ok_soft: Color::from_rgb(0.078, 0.204, 0.161),   // #143429
+    ok_border: Color::from_rgb(0.118, 0.357, 0.271), // #1E5B45
+    warn_text: Color::from_rgb(0.984, 0.749, 0.141), // #FBBF24
+    warn_soft: Color::from_rgb(0.224, 0.176, 0.082), // #392D15
+    warn_border: Color::from_rgb(0.420, 0.3176, 0.118), // #6B511E
+    danger_text: Color::from_rgb(0.973, 0.443, 0.443), // #F87171
+    danger_soft: Color::from_rgb(0.243, 0.114, 0.125), // #3E1D20
+    danger_border: Color::from_rgb(0.482, 0.180, 0.196), // #7B2E32
+};
 
-pub const ACCENT_BLUE: Color = Color::from_rgb(0.059, 0.424, 0.741); // #0F6CBD
-pub const ACCENT_HOVER: Color = Color::from_rgb(0.047, 0.353, 0.627); // #0C5AA0
-pub const ACCENT_SOFT: Color = Color::from_rgb(0.929, 0.961, 0.988); // #EDF5FC
-pub const ACCENT_SELECTION: Color = Color::from_rgb(0.741, 0.851, 0.949); // #BDD9F2
+static IS_DARK_MODE: AtomicBool = AtomicBool::new(false);
 
-pub const MODE_VI_RED: Color = Color::from_rgb(0.784, 0.118, 0.118); // #C81E1E
+pub fn set_dark_mode(dark: bool) {
+    IS_DARK_MODE.store(dark, Ordering::Release);
+}
 
-pub const OK_TEXT: Color = Color::from_rgb(0.016, 0.471, 0.341); // #047857
-pub const OK_SOFT: Color = Color::from_rgb(0.925, 0.992, 0.961); // #ECFDF5
-pub const OK_BORDER: Color = Color::from_rgb(0.655, 0.953, 0.816); // #A7F3D0
-
-pub const WARN_TEXT: Color = Color::from_rgb(0.706, 0.325, 0.035); // #B45309
-
-pub const DANGER_TEXT: Color = Color::from_rgb(0.725, 0.110, 0.110); // #B91C1C
-pub const DANGER_SOFT: Color = Color::from_rgb(0.996, 0.949, 0.949); // #FEF2F2
-pub const DANGER_BORDER: Color = Color::from_rgb(0.996, 0.792, 0.792); // #FECACA
+#[inline]
+pub fn p() -> &'static ThemePalette {
+    if IS_DARK_MODE.load(Ordering::Acquire) {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    }
+}
 
 /// OS built-in sans-serif UI font (`.SF NS` on macOS, `Segoe UI` on Windows).
 pub const FONT_REGULAR: Font = Font::DEFAULT;
@@ -52,15 +123,16 @@ pub const FONT_BOLD: Font = Font {
 };
 
 pub fn app_theme() -> Theme {
+    let pal = p();
     Theme::custom(
         "Seamora Key",
         theme::Palette {
-            background: CANVAS_BG,
-            text: TEXT_PRIMARY,
-            primary: ACCENT_BLUE,
-            success: OK_TEXT,
-            warning: WARN_TEXT,
-            danger: DANGER_TEXT,
+            background: pal.canvas_bg,
+            text: pal.text_primary,
+            primary: pal.accent_blue,
+            success: pal.ok_text,
+            warning: pal.warn_text,
+            danger: pal.danger_text,
         },
     )
 }
@@ -70,27 +142,30 @@ pub fn app_theme() -> Theme {
 // =============================================================================
 
 pub fn canvas_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(CANVAS_BG)),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(Background::Color(pal.canvas_bg)),
+        text_color: Some(pal.text_primary),
         ..Default::default()
     }
 }
 
 pub fn surface_bar_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(SURFACE_BG)),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(Background::Color(pal.surface_bg)),
+        text_color: Some(pal.text_primary),
         ..Default::default()
     }
 }
 
 pub fn card_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(SURFACE_BG)),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(Background::Color(pal.surface_bg)),
+        text_color: Some(pal.text_primary),
         border: Border {
-            color: BORDER_HAIRLINE,
+            color: pal.border_hairline,
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -100,25 +175,28 @@ pub fn card_style(_theme: &Theme) -> container::Style {
 }
 
 pub fn subrow_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(SUBTLE_BG)),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(Background::Color(pal.subtle_bg)),
+        text_color: Some(pal.text_primary),
         ..Default::default()
     }
 }
 
 pub fn subrow_accent_bar(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(BORDER_CONTROL)),
+        background: Some(Background::Color(pal.border_control)),
         ..Default::default()
     }
 }
 
 pub fn pill_track_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(SUBTLE_BG)),
+        background: Some(Background::Color(pal.subtle_bg)),
         border: Border {
-            color: BORDER_HAIRLINE,
+            color: pal.border_hairline,
             width: 1.0,
             radius: 6.0.into(),
         },
@@ -128,10 +206,11 @@ pub fn pill_track_style(_theme: &Theme) -> container::Style {
 }
 
 pub fn version_pill_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(SUBTLE_BG)),
+        background: Some(Background::Color(pal.subtle_bg)),
         border: Border {
-            color: BORDER_HAIRLINE,
+            color: pal.border_hairline,
             width: 1.0,
             radius: 999.0.into(),
         },
@@ -141,10 +220,11 @@ pub fn version_pill_style(_theme: &Theme) -> container::Style {
 }
 
 pub fn auto_saved_pill_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(OK_SOFT)),
+        background: Some(Background::Color(pal.ok_soft)),
         border: Border {
-            color: OK_BORDER,
+            color: pal.ok_border,
             width: 1.0,
             radius: 999.0.into(),
         },
@@ -154,10 +234,11 @@ pub fn auto_saved_pill_style(_theme: &Theme) -> container::Style {
 }
 
 pub fn kbd_pill_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(SUBTLE_BG)),
+        background: Some(Background::Color(pal.subtle_bg)),
         border: Border {
-            color: BORDER_HAIRLINE,
+            color: pal.border_hairline,
             width: 1.0,
             radius: 4.0.into(),
         },
@@ -167,10 +248,11 @@ pub fn kbd_pill_style(_theme: &Theme) -> container::Style {
 }
 
 pub fn perm_banner_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(DANGER_SOFT)),
+        background: Some(Background::Color(pal.danger_soft)),
         border: Border {
-            color: DANGER_BORDER,
+            color: pal.danger_border,
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -179,11 +261,41 @@ pub fn perm_banner_style(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn disabled_key_box_style(_theme: &Theme) -> container::Style {
+pub fn warn_banner_style(_theme: &Theme) -> container::Style {
+    let pal = p();
     container::Style {
-        background: Some(Background::Color(SUBTLE_BG)),
+        background: Some(Background::Color(pal.warn_soft)),
         border: Border {
-            color: BORDER_HAIRLINE,
+            color: pal.warn_border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        snap: true,
+        ..Default::default()
+    }
+}
+
+pub fn hud_card_style(_theme: &Theme) -> container::Style {
+    let pal = p();
+    container::Style {
+        background: Some(Background::Color(pal.surface_bg)),
+        text_color: Some(pal.text_primary),
+        border: Border {
+            color: pal.border_control,
+            width: 1.5,
+            radius: 10.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn disabled_key_box_style(_theme: &Theme) -> container::Style {
+    let pal = p();
+    container::Style {
+        background: Some(Background::Color(pal.subtle_bg)),
+        border: Border {
+            color: pal.border_hairline,
             width: 1.0,
             radius: 6.0.into(),
         },
@@ -344,7 +456,7 @@ impl<M> canvas::Program<M> for SeamRibbonMark {
 
 pub fn flat_divider(_theme: &Theme) -> rule::Style {
     rule::Style {
-        color: DIVIDER,
+        color: p().divider,
         radius: border::Radius::default(),
         fill_mode: rule::FillMode::Full,
         snap: true,
@@ -353,7 +465,7 @@ pub fn flat_divider(_theme: &Theme) -> rule::Style {
 
 pub fn border_divider(_theme: &Theme) -> rule::Style {
     rule::Style {
-        color: BORDER_HAIRLINE,
+        color: p().border_hairline,
         radius: border::Radius::default(),
         fill_mode: rule::FillMode::Full,
         snap: true,
@@ -365,12 +477,13 @@ pub fn border_divider(_theme: &Theme) -> rule::Style {
 // =============================================================================
 
 pub fn btn_primary(_theme: &Theme, status: button::Status) -> button::Style {
+    let pal = p();
     match status {
         button::Status::Active => button::Style {
-            background: Some(Background::Color(ACCENT_BLUE)),
+            background: Some(Background::Color(pal.accent_blue)),
             text_color: Color::WHITE,
             border: Border {
-                color: ACCENT_BLUE,
+                color: pal.accent_blue,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -378,10 +491,10 @@ pub fn btn_primary(_theme: &Theme, status: button::Status) -> button::Style {
             snap: true,
         },
         button::Status::Hovered | button::Status::Pressed => button::Style {
-            background: Some(Background::Color(ACCENT_HOVER)),
+            background: Some(Background::Color(pal.accent_hover)),
             text_color: Color::WHITE,
             border: Border {
-                color: ACCENT_HOVER,
+                color: pal.accent_hover,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -389,10 +502,10 @@ pub fn btn_primary(_theme: &Theme, status: button::Status) -> button::Style {
             snap: true,
         },
         button::Status::Disabled => button::Style {
-            background: Some(Background::Color(SUBTLE_BG)),
-            text_color: TEXT_DISABLED,
+            background: Some(Background::Color(pal.subtle_bg)),
+            text_color: pal.text_disabled,
             border: Border {
-                color: BORDER_HAIRLINE,
+                color: pal.border_hairline,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -403,12 +516,13 @@ pub fn btn_primary(_theme: &Theme, status: button::Status) -> button::Style {
 }
 
 pub fn btn_secondary(_theme: &Theme, status: button::Status) -> button::Style {
+    let pal = p();
     match status {
         button::Status::Active => button::Style {
-            background: Some(Background::Color(SURFACE_BG)),
-            text_color: TEXT_PRIMARY,
+            background: Some(Background::Color(pal.surface_bg)),
+            text_color: pal.text_primary,
             border: Border {
-                color: BORDER_CONTROL,
+                color: pal.border_control,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -416,10 +530,10 @@ pub fn btn_secondary(_theme: &Theme, status: button::Status) -> button::Style {
             snap: true,
         },
         button::Status::Hovered | button::Status::Pressed => button::Style {
-            background: Some(Background::Color(HOVER_BG)),
-            text_color: TEXT_PRIMARY,
+            background: Some(Background::Color(pal.hover_bg)),
+            text_color: pal.text_primary,
             border: Border {
-                color: TEXT_MUTED,
+                color: pal.text_muted,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -427,10 +541,10 @@ pub fn btn_secondary(_theme: &Theme, status: button::Status) -> button::Style {
             snap: true,
         },
         button::Status::Disabled => button::Style {
-            background: Some(Background::Color(SUBTLE_BG)),
-            text_color: TEXT_DISABLED,
+            background: Some(Background::Color(pal.subtle_bg)),
+            text_color: pal.text_disabled,
             border: Border {
-                color: BORDER_HAIRLINE,
+                color: pal.border_hairline,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -441,10 +555,11 @@ pub fn btn_secondary(_theme: &Theme, status: button::Status) -> button::Style {
 }
 
 pub fn btn_ghost(_theme: &Theme, status: button::Status) -> button::Style {
+    let pal = p();
     match status {
         button::Status::Active => button::Style {
             background: None,
-            text_color: TEXT_SECONDARY,
+            text_color: pal.text_secondary,
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 1.0,
@@ -454,8 +569,8 @@ pub fn btn_ghost(_theme: &Theme, status: button::Status) -> button::Style {
             snap: true,
         },
         button::Status::Hovered | button::Status::Pressed => button::Style {
-            background: Some(Background::Color(HOVER_BG)),
-            text_color: TEXT_PRIMARY,
+            background: Some(Background::Color(pal.hover_bg)),
+            text_color: pal.text_primary,
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 1.0,
@@ -466,7 +581,7 @@ pub fn btn_ghost(_theme: &Theme, status: button::Status) -> button::Style {
         },
         button::Status::Disabled => button::Style {
             background: None,
-            text_color: TEXT_DISABLED,
+            text_color: pal.text_disabled,
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 1.0,
@@ -479,10 +594,11 @@ pub fn btn_ghost(_theme: &Theme, status: button::Status) -> button::Style {
 }
 
 pub fn btn_link(_theme: &Theme, status: button::Status) -> button::Style {
+    let pal = p();
     let color = match status {
-        button::Status::Active => ACCENT_BLUE,
-        button::Status::Hovered | button::Status::Pressed => ACCENT_HOVER,
-        button::Status::Disabled => TEXT_DISABLED,
+        button::Status::Active => pal.accent_blue,
+        button::Status::Hovered | button::Status::Pressed => pal.accent_hover,
+        button::Status::Disabled => pal.text_disabled,
     };
     button::Style {
         background: None,
@@ -494,10 +610,11 @@ pub fn btn_link(_theme: &Theme, status: button::Status) -> button::Style {
 }
 
 pub fn btn_danger_ghost(_theme: &Theme, status: button::Status) -> button::Style {
+    let pal = p();
     match status {
         button::Status::Active => button::Style {
             background: None,
-            text_color: TEXT_SECONDARY,
+            text_color: pal.text_secondary,
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 1.0,
@@ -507,10 +624,10 @@ pub fn btn_danger_ghost(_theme: &Theme, status: button::Status) -> button::Style
             snap: true,
         },
         button::Status::Hovered | button::Status::Pressed => button::Style {
-            background: Some(Background::Color(DANGER_SOFT)),
-            text_color: DANGER_TEXT,
+            background: Some(Background::Color(pal.danger_soft)),
+            text_color: pal.danger_text,
             border: Border {
-                color: DANGER_BORDER,
+                color: pal.danger_border,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -519,7 +636,7 @@ pub fn btn_danger_ghost(_theme: &Theme, status: button::Status) -> button::Style
         },
         button::Status::Disabled => button::Style {
             background: None,
-            text_color: TEXT_DISABLED,
+            text_color: pal.text_disabled,
             border: Border::default(),
             shadow: Shadow::default(),
             snap: true,
@@ -528,12 +645,13 @@ pub fn btn_danger_ghost(_theme: &Theme, status: button::Status) -> button::Style
 }
 
 pub fn btn_icon(_theme: &Theme, status: button::Status) -> button::Style {
+    let pal = p();
     match status {
         button::Status::Active => button::Style {
-            background: Some(Background::Color(SURFACE_BG)),
-            text_color: TEXT_MUTED,
+            background: Some(Background::Color(pal.surface_bg)),
+            text_color: pal.text_muted,
             border: Border {
-                color: BORDER_HAIRLINE,
+                color: pal.border_hairline,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -541,10 +659,10 @@ pub fn btn_icon(_theme: &Theme, status: button::Status) -> button::Style {
             snap: true,
         },
         button::Status::Hovered | button::Status::Pressed => button::Style {
-            background: Some(Background::Color(HOVER_BG)),
-            text_color: TEXT_PRIMARY,
+            background: Some(Background::Color(pal.hover_bg)),
+            text_color: pal.text_primary,
             border: Border {
-                color: BORDER_CONTROL,
+                color: pal.border_control,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -552,10 +670,10 @@ pub fn btn_icon(_theme: &Theme, status: button::Status) -> button::Style {
             snap: true,
         },
         button::Status::Disabled => button::Style {
-            background: Some(Background::Color(SUBTLE_BG)),
-            text_color: TEXT_DISABLED,
+            background: Some(Background::Color(pal.subtle_bg)),
+            text_color: pal.text_disabled,
             border: Border {
-                color: BORDER_HAIRLINE,
+                color: pal.border_hairline,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -567,12 +685,13 @@ pub fn btn_icon(_theme: &Theme, status: button::Status) -> button::Style {
 
 pub fn btn_segment(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        let pal = p();
         if active {
             button::Style {
-                background: Some(Background::Color(SURFACE_BG)),
-                text_color: TEXT_PRIMARY,
+                background: Some(Background::Color(pal.surface_bg)),
+                text_color: pal.text_primary,
                 border: Border {
-                    color: BORDER_CONTROL,
+                    color: pal.border_control,
                     width: 1.0,
                     radius: 4.5.into(),
                 },
@@ -583,7 +702,11 @@ pub fn btn_segment(active: bool) -> impl Fn(&Theme, button::Status) -> button::S
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
                 background: None,
-                text_color: if hovered { TEXT_PRIMARY } else { TEXT_MUTED },
+                text_color: if hovered {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                },
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 1.0,
@@ -601,16 +724,17 @@ pub fn btn_mod_chip(
     enabled: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        let pal = p();
         if !enabled {
             return button::Style {
                 background: Some(Background::Color(if active {
-                    ACCENT_SOFT
+                    pal.accent_soft
                 } else {
-                    SUBTLE_BG
+                    pal.subtle_bg
                 })),
-                text_color: TEXT_DISABLED,
+                text_color: pal.text_disabled,
                 border: Border {
-                    color: BORDER_HAIRLINE,
+                    color: pal.border_hairline,
                     width: 1.0,
                     radius: 5.0.into(),
                 },
@@ -621,10 +745,14 @@ pub fn btn_mod_chip(
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         if active {
             button::Style {
-                background: Some(Background::Color(ACCENT_SOFT)),
-                text_color: ACCENT_BLUE,
+                background: Some(Background::Color(pal.accent_soft)),
+                text_color: pal.accent_blue,
                 border: Border {
-                    color: if hovered { ACCENT_HOVER } else { ACCENT_BLUE },
+                    color: if hovered {
+                        pal.accent_hover
+                    } else {
+                        pal.accent_blue
+                    },
                     width: 1.0,
                     radius: 5.0.into(),
                 },
@@ -634,17 +762,21 @@ pub fn btn_mod_chip(
         } else {
             button::Style {
                 background: Some(Background::Color(if hovered {
-                    HOVER_BG
+                    pal.hover_bg
                 } else {
-                    SURFACE_BG
+                    pal.surface_bg
                 })),
                 text_color: if hovered {
-                    TEXT_PRIMARY
+                    pal.text_primary
                 } else {
-                    TEXT_SECONDARY
+                    pal.text_secondary
                 },
                 border: Border {
-                    color: if hovered { TEXT_MUTED } else { BORDER_CONTROL },
+                    color: if hovered {
+                        pal.text_muted
+                    } else {
+                        pal.border_control
+                    },
                     width: 1.0,
                     radius: 5.0.into(),
                 },
@@ -660,26 +792,27 @@ pub fn btn_mod_chip(
 // =============================================================================
 
 pub fn flat_toggler(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let pal = p();
     let (bg, knob) = match status {
         toggler::Status::Active { is_toggled } => {
             if is_toggled {
-                (ACCENT_BLUE, Color::WHITE)
+                (pal.accent_blue, Color::WHITE)
             } else {
-                (BORDER_CONTROL, Color::WHITE)
+                (pal.border_control, Color::WHITE)
             }
         }
         toggler::Status::Hovered { is_toggled } => {
             if is_toggled {
-                (ACCENT_HOVER, Color::WHITE)
+                (pal.accent_hover, Color::WHITE)
             } else {
-                (TEXT_MUTED, Color::WHITE)
+                (pal.text_muted, Color::WHITE)
             }
         }
         toggler::Status::Disabled { is_toggled } => {
             if is_toggled {
-                (ACCENT_SELECTION, Color::WHITE)
+                (pal.accent_selection, Color::WHITE)
             } else {
-                (BORDER_HAIRLINE, SUBTLE_BG)
+                (pal.border_hairline, pal.subtle_bg)
             }
         }
     };
@@ -691,71 +824,81 @@ pub fn flat_toggler(_theme: &Theme, status: toggler::Status) -> toggler::Style {
         foreground: Background::Color(knob),
         foreground_border_width: 0.0,
         foreground_border_color: Color::TRANSPARENT,
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(pal.text_primary),
         border_radius: None,
         padding_ratio: 0.14,
     }
 }
 
 pub fn flat_checkbox(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let pal = p();
     match status {
         checkbox::Status::Active { is_checked } => checkbox::Style {
-            background: Background::Color(if is_checked { ACCENT_BLUE } else { SURFACE_BG }),
-            icon_color: Color::WHITE,
-            border: Border {
-                color: if is_checked {
-                    ACCENT_BLUE
-                } else {
-                    BORDER_CONTROL
-                },
-                width: 1.5,
-                radius: 4.0.into(),
-            },
-            text_color: Some(TEXT_PRIMARY),
-        },
-        checkbox::Status::Hovered { is_checked } => checkbox::Style {
-            background: Background::Color(if is_checked { ACCENT_HOVER } else { SURFACE_BG }),
-            icon_color: Color::WHITE,
-            border: Border {
-                color: if is_checked {
-                    ACCENT_HOVER
-                } else {
-                    ACCENT_BLUE
-                },
-                width: 1.5,
-                radius: 4.0.into(),
-            },
-            text_color: Some(TEXT_PRIMARY),
-        },
-        checkbox::Status::Disabled { is_checked } => checkbox::Style {
             background: Background::Color(if is_checked {
-                ACCENT_SELECTION
+                pal.accent_blue
             } else {
-                SUBTLE_BG
+                pal.surface_bg
             }),
             icon_color: Color::WHITE,
             border: Border {
-                color: BORDER_HAIRLINE,
+                color: if is_checked {
+                    pal.accent_blue
+                } else {
+                    pal.border_control
+                },
                 width: 1.5,
                 radius: 4.0.into(),
             },
-            text_color: Some(TEXT_DISABLED),
+            text_color: Some(pal.text_primary),
+        },
+        checkbox::Status::Hovered { is_checked } => checkbox::Style {
+            background: Background::Color(if is_checked {
+                pal.accent_hover
+            } else {
+                pal.surface_bg
+            }),
+            icon_color: Color::WHITE,
+            border: Border {
+                color: if is_checked {
+                    pal.accent_hover
+                } else {
+                    pal.accent_blue
+                },
+                width: 1.5,
+                radius: 4.0.into(),
+            },
+            text_color: Some(pal.text_primary),
+        },
+        checkbox::Status::Disabled { is_checked } => checkbox::Style {
+            background: Background::Color(if is_checked {
+                pal.accent_selection
+            } else {
+                pal.subtle_bg
+            }),
+            icon_color: Color::WHITE,
+            border: Border {
+                color: pal.border_hairline,
+                width: 1.5,
+                radius: 4.0.into(),
+            },
+            text_color: Some(pal.text_disabled),
         },
     }
 }
 
 pub fn flat_pick_list(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let pal = p();
     let border_color = match status {
-        pick_list::Status::Active => BORDER_CONTROL,
-        pick_list::Status::Hovered => TEXT_MUTED,
-        pick_list::Status::Opened { .. } => ACCENT_BLUE,
+        pick_list::Status::Active => pal.border_control,
+        pick_list::Status::Hovered => pal.text_muted,
+        pick_list::Status::Opened { .. } => pal.accent_blue,
     };
 
     pick_list::Style {
-        text_color: TEXT_PRIMARY,
-        placeholder_color: TEXT_MUTED,
-        handle_color: TEXT_MUTED,
-        background: Background::Color(SURFACE_BG),
+        text_color: pal.text_primary,
+        placeholder_color: pal.text_muted,
+        handle_color: pal.text_muted,
+        background: Background::Color(pal.surface_bg),
         border: Border {
             color: border_color,
             width: 1.0,
@@ -765,51 +908,54 @@ pub fn flat_pick_list(_theme: &Theme, status: pick_list::Status) -> pick_list::S
 }
 
 pub fn flat_menu(_theme: &Theme) -> menu::Style {
+    let pal = p();
     menu::Style {
-        background: Background::Color(SURFACE_BG),
+        background: Background::Color(pal.surface_bg),
         border: Border {
-            color: BORDER_CONTROL,
+            color: pal.border_control,
             width: 1.0,
             radius: 6.0.into(),
         },
-        text_color: TEXT_PRIMARY,
-        selected_text_color: ACCENT_BLUE,
-        selected_background: Background::Color(ACCENT_SOFT),
+        text_color: pal.text_primary,
+        selected_text_color: pal.accent_blue,
+        selected_background: Background::Color(pal.accent_soft),
         shadow: Shadow::default(),
     }
 }
 
 pub fn flat_editor(_theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let pal = p();
     let border_color = match status {
-        text_editor::Status::Active => BORDER_CONTROL,
-        text_editor::Status::Hovered => TEXT_MUTED,
-        text_editor::Status::Focused { .. } => ACCENT_BLUE,
-        text_editor::Status::Disabled => BORDER_HAIRLINE,
+        text_editor::Status::Active => pal.border_control,
+        text_editor::Status::Hovered => pal.text_muted,
+        text_editor::Status::Focused { .. } => pal.accent_blue,
+        text_editor::Status::Disabled => pal.border_hairline,
     };
 
     text_editor::Style {
-        background: Background::Color(SURFACE_BG),
+        background: Background::Color(pal.surface_bg),
         border: Border {
             color: border_color,
             width: 1.0,
             radius: 6.0.into(),
         },
-        placeholder: TEXT_DISABLED,
-        value: TEXT_PRIMARY,
-        selection: ACCENT_SELECTION,
+        placeholder: pal.text_disabled,
+        value: pal.text_primary,
+        selection: pal.accent_selection,
     }
 }
 
 pub fn flat_editor_readonly(_theme: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    let pal = p();
     text_editor::Style {
-        background: Background::Color(SUBTLE_BG),
+        background: Background::Color(pal.subtle_bg),
         border: Border {
-            color: BORDER_HAIRLINE,
+            color: pal.border_hairline,
             width: 1.0,
             radius: 6.0.into(),
         },
-        placeholder: TEXT_DISABLED,
-        value: TEXT_PRIMARY,
-        selection: ACCENT_SELECTION,
+        placeholder: pal.text_disabled,
+        value: pal.text_primary,
+        selection: pal.accent_selection,
     }
 }
