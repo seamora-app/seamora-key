@@ -9,19 +9,19 @@ cask "seamora-key" do
   name "Seamora Key"
   name "CacCac"
   desc "Lightweight, fast Vietnamese typing engine and text encoding converter in Rust"
-  homepage "https://seamora.app"
+  homepage "https://seamora.app/"
 
   livecheck do
     url :url
     strategy :github_latest
   end
 
-  depends_on macos: ">= :monterey"
+  depends_on macos: :monterey
 
   app "seamora-key.app"
 
-  uninstall quit:      "vn.key.seamora.app",
-            launchctl: "vn.key.seamora.app"
+  uninstall launchctl: "vn.key.seamora.app",
+            quit:      "vn.key.seamora.app"
 
   zap trash: [
     "~/Library/Application Support/seamora-key",

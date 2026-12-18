@@ -2,6 +2,22 @@
 
 **Seamora Key** (`vn.key.seamora.app`) is a lightweight, fast, cross-platform Vietnamese typing engine and text encoding converter for **macOS** and **Windows**, written in Rust (Edition 2024, MSRV `1.92`). It preserves behavioral parity with `VKey.Net` while adding modern Telex improvements, Smart Switch, Excluded Apps, and native macOS support.
 
+## Installation
+
+### macOS (Homebrew)
+
+```bash
+brew install --cask seamora-app/tap/seamora-key
+```
+
+Upgrade to new releases anytime:
+
+```bash
+brew upgrade --cask seamora-key
+```
+
+Direct `.dmg` downloads (Apple Silicon & Intel, Developer ID signed & Apple notarized) and portable Windows `.zip` builds (`x64` & `ARM64`) are also available on [GitHub Releases](https://github.com/seamora-app/seamora-key/releases/latest).
+
 ## Workspace Layout
 
 - `crates/seamora-core` — `#![forbid(unsafe_code)]` pure Rust core: 4-stage / 25-rule Vietnamese typing engine (Telex, Simple Telex 1 & 2, VNI), English word detector, per-app Smart Switch & Excluded Apps rules, 7-charset encoding converter (`Unicode NFC/NFD`, `TCVN3`, `VNI Windows`, `VIQR`, `CP1258`, `VISCII`), custom hotkey spec & Windows/macOS conflict tables, INI settings store, and bilingual VI/EN texts.
