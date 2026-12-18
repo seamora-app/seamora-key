@@ -2,10 +2,19 @@ use seamora_core::i18n::t;
 use seamora_core::settings::Options;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
 use seamora_voice_api::{Edition, VoiceStatus};
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{IconMenuItem, Menu, MenuId, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::icons;
+use crate::icons::{self, MenuIcons};
+
+/// Attach an action icon to a menu item: macOS uses native template mode (auto Light/Dark/hover),
+/// while Windows/Linux renders the pre-tinted RGBA icon directly.
+fn set_menu_action_icon(item: &IconMenuItem, icon: tray_icon::menu::Icon) {
+    #[cfg(target_os = "macos")]
+    item.set_icon_templated(Some(icon));
+    #[cfg(not(target_os = "macos"))]
+    item.set_icon(Some(icon));
+}
 
 pub struct TrayMenuIds {
     pub toggle: MenuId,
@@ -25,13 +34,15 @@ pub struct TrayController {
     eng_icon: Icon,
     viet_mono_icon: Icon,
     eng_mono_icon: Icon,
-    toggle_item: MenuItem,
-    voice_item: Option<MenuItem>,
-    show_item: MenuItem,
-    convert_item: MenuItem,
-    quick_convert_item: MenuItem,
-    secure_input_help_item: Option<MenuItem>,
-    exit_item: MenuItem,
+    menu_icons: MenuIcons,
+    toggle_item: IconMenuItem,
+    voice_item: Option<IconMenuItem>,
+    show_item: IconMenuItem,
+    convert_item: IconMenuItem,
+    quick_convert_item: IconMenuItem,
+    #[cfg(target_os = "macos")]
+    secure_input_help_item: IconMenuItem,
+    exit_item: IconMenuItem,
 }
 
 impl TrayController {
@@ -46,15 +57,23 @@ impl TrayController {
         let eng_icon = icons::en_tray_icon();
         let viet_mono_icon = icons::vn_mono_tray_icon();
         let eng_mono_icon = icons::en_mono_tray_icon();
+        let menu_icons = icons::menu_icons();
 
-        let toggle_item = MenuItem::new("", true, None);
-        let voice_item = edition.is_pro().then(|| MenuItem::new("", true, None));
-        let show_item = MenuItem::new("", true, None);
-        let convert_item = MenuItem::new("", true, None);
-        let quick_convert_item = MenuItem::new("", true, None);
-        let secure_input_help_item =
-            cfg!(target_os = "macos").then(|| MenuItem::new("", true, None));
-        let exit_item = MenuItem::new("", true, None);
+        let toggle_item = IconMenuItem::new("", true, None, None);
+        let voice_item = edition
+            .is_pro()
+            .then(|| IconMenuItem::new("", true, None, None));
+        let show_item = IconMenuItem::new("", true, None, None);
+        let convert_item = IconMenuItem::new("", true, None, None);
+        let quick_convert_item = IconMenuItem::new("", true, None, None);
+        #[cfg(target_os = "macos")]
+        let secure_input_help_item = IconMenuItem::new("", true, None, None);
+        let exit_item = IconMenuItem::new("", true, None, None);
+
+        set_menu_action_icon(&show_item, menu_icons.panel.clone());
+        set_menu_action_icon(&convert_item, menu_icons.convert.clone());
+        set_menu_action_icon(&quick_convert_item, menu_icons.clipboard.clone());
+        set_menu_action_icon(&exit_item, menu_icons.exit.clone());
 
         let ids = TrayMenuIds {
             toggle: toggle_item.id().clone(),
@@ -62,9 +81,10 @@ impl TrayController {
             show: show_item.id().clone(),
             convert: convert_item.id().clone(),
             quick_convert: quick_convert_item.id().clone(),
-            secure_input_help: secure_input_help_item
-                .as_ref()
-                .map(|item| item.id().clone()),
+            #[cfg(target_os = "macos")]
+            secure_input_help: Some(secure_input_help_item.id().clone()),
+            #[cfg(not(target_os = "macos"))]
+            secure_input_help: None,
             exit: exit_item.id().clone(),
         };
 
@@ -77,12 +97,23 @@ impl TrayController {
         menu.append(&convert_item).map_err(|e| e.to_string())?;
         menu.append(&quick_convert_item)
             .map_err(|e| e.to_string())?;
-        if let Some(ref item) = secure_input_help_item {
-            menu.append(item).map_err(|e| e.to_string())?;
-        }
+        #[cfg(target_os = "macos")]
+        menu.append(&secure_input_help_item)
+            .map_err(|e| e.to_string())?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
         menu.append(&exit_item).map_err(|e| e.to_string())?;
+
+        // macOS 27+ hides NSMenuItem images by default unless preferredImageVisibility = .visible.
+        #[cfg(target_os = "macos")]
+        {
+            use tray_icon::menu::ContextMenu;
+            // SAFETY: `menu` is a live `muda::Menu` created on the main thread and `ns_menu()`
+            // returns its backing `NSMenu*`.
+            unsafe {
+                seamora_platform::macos::dock::show_menu_item_images(menu.ns_menu());
+            }
+        }
 
         let initial_icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
             (true, true) => viet_mono_icon.clone(),
@@ -119,11 +150,13 @@ impl TrayController {
             eng_icon,
             viet_mono_icon,
             eng_mono_icon,
+            menu_icons,
             toggle_item,
             voice_item,
             show_item,
             convert_item,
             quick_convert_item,
+            #[cfg(target_os = "macos")]
             secure_input_help_item,
             exit_item,
         };
@@ -206,12 +239,21 @@ impl TrayController {
         } else {
             t(en, "Chuyển sang tiếng Việt", "Switch to Vietnamese")
         });
+        self.toggle_item.set_icon(Some(if opts.vietnamese {
+            self.menu_icons.flag_en.clone()
+        } else {
+            self.menu_icons.flag_vn.clone()
+        }));
         if let Some(ref item) = self.voice_item {
             let label = match voice_status {
                 VoiceStatus::Listening => t(en, "Dừng nhập bằng giọng nói", "Stop voice typing"),
                 _ => t(en, "Nhập liệu bằng giọng nói…", "Voice typing…"),
             };
             item.set_text(label);
+            match voice_status {
+                VoiceStatus::Listening => item.set_icon(Some(self.menu_icons.mic_stop.clone())),
+                _ => set_menu_action_icon(item, self.menu_icons.mic.clone()),
+            }
         }
         self.show_item
             .set_text(t(en, "Bảng điều khiển…", "Control panel…"));
@@ -222,7 +264,8 @@ impl TrayController {
             "Chuyển mã nhanh Clipboard",
             "Quick convert clipboard",
         ));
-        if let Some(ref item) = self.secure_input_help_item {
+        #[cfg(target_os = "macos")]
+        {
             if let Some(blocker) = secure_input_blocker {
                 let label = if blocker.is_background_stuck {
                     format!(
@@ -237,13 +280,16 @@ impl TrayController {
                 } else {
                     format!("Secure Input: {}…", blocker.app_name)
                 };
-                item.set_text(label);
+                self.secure_input_help_item.set_text(label);
+                self.secure_input_help_item
+                    .set_icon(Some(self.menu_icons.shield_alert.clone()));
             } else {
-                item.set_text(t(
+                self.secure_input_help_item.set_text(t(
                     en,
                     "Hướng dẫn gỡ kẹt Secure Input…",
                     "Secure Input troubleshooting…",
                 ));
+                set_menu_action_icon(&self.secure_input_help_item, self.menu_icons.shield.clone());
             }
         }
         self.exit_item.set_text(t(en, "Thoát", "Exit"));

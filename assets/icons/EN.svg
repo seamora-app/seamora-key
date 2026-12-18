@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <clipPath id="v2_en_clip">
+      <path d="M 90.51 64.00 L 421.49 64.00 C 463.38 64.00, 482.22 70.07, 495.00 81.00 C 505.93 93.78, 512.00 112.62, 512.00 154.51 L 512.00 357.49 C 512.00 399.38, 505.93 418.22, 495.00 431.00 C 482.22 441.93, 463.38 448.00, 421.49 448.00 L 90.51 448.00 C 48.62 448.00, 29.78 441.93, 17.00 431.00 C 6.07 418.22, 0.00 399.38, 0.00 357.49 L 0.00 154.51 C 0.00 112.62, 6.07 93.78, 17.00 81.00 C 29.78 70.07, 48.62 64.00, 90.51 64.00 Z"/>
+    </clipPath>
+    <linearGradient id="v2_en_red" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#DF2537"/>
+      <stop offset="100%" stop-color="#BC1628"/>
+    </linearGradient>
+    <linearGradient id="v2_en_navy" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1E52A6"/>
+      <stop offset="100%" stop-color="#0E2C66"/>
+    </linearGradient>
+    <linearGradient id="v2_en_silk" x1="0%" y1="0%" x2="100%" y2="20%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="34%" stop-color="#FFFFFF" stop-opacity="0.00"/>
+      <stop offset="64%" stop-color="#000000" stop-opacity="0.05"/>
+      <stop offset="86%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#v2_en_clip)">
+    <!-- 9 Crisp Alternating Red & White US Stripes (White directly under Canton) -->
+    <rect x="0" y="64.00" width="512" height="43.27" fill="url(#v2_en_red)"/>
+    <rect x="0" y="106.67" width="512" height="43.27" fill="#FFFFFF"/>
+    <rect x="0" y="149.33" width="512" height="43.27" fill="url(#v2_en_red)"/>
+    <rect x="0" y="192.00" width="512" height="43.27" fill="#FFFFFF"/>
+    <rect x="0" y="234.67" width="512" height="43.27" fill="url(#v2_en_red)"/>
+    <rect x="0" y="277.33" width="512" height="43.27" fill="#FFFFFF"/>
+    <rect x="0" y="320.00" width="512" height="43.27" fill="url(#v2_en_red)"/>
+    <rect x="0" y="362.67" width="512" height="43.27" fill="#FFFFFF"/>
+    <rect x="0" y="405.33" width="512" height="43.27" fill="url(#v2_en_red)"/>
+    <!-- Deep Old Glory Navy Canton -->
+    <rect x="0" y="64.00" width="268.00" height="213.33" fill="url(#v2_en_navy)"/>
+    <!-- Staggered 5-Star US Constellation -->
+    <path d="M 74.00 93.60 L 80.29 112.95 L 100.63 112.95 L 84.17 124.90 L 90.46 144.25 L 74.00 132.30 L 57.54 144.25 L 63.83 124.90 L 47.37 112.95 L 67.71 112.95 Z" fill="#FFFFFF"/>
+    <path d="M 194.00 93.60 L 200.29 112.95 L 220.63 112.95 L 204.17 124.90 L 210.46 144.25 L 194.00 132.30 L 177.54 144.25 L 183.83 124.90 L 167.37 112.95 L 187.71 112.95 Z" fill="#FFFFFF"/>
+    <path d="M 134.00 145.87 L 140.29 165.21 L 160.63 165.21 L 144.17 177.17 L 150.46 196.52 L 134.00 184.56 L 117.54 196.52 L 123.83 177.17 L 107.37 165.21 L 127.71 165.21 Z" fill="#FFFFFF"/>
+    <path d="M 74.00 198.13 L 80.29 217.48 L 100.63 217.48 L 84.17 229.44 L 90.46 248.79 L 74.00 236.83 L 57.54 248.79 L 63.83 229.44 L 47.37 217.48 L 67.71 217.48 Z" fill="#FFFFFF"/>
+    <path d="M 194.00 198.13 L 200.29 217.48 L 220.63 217.48 L 204.17 229.44 L 210.46 248.79 L 194.00 236.83 L 177.54 248.79 L 183.83 229.44 L 167.37 217.48 L 187.71 217.48 Z" fill="#FFFFFF"/>
+    <!-- Subtle silk flag luminance -->
+    <rect x="0" y="64" width="512" height="384" fill="url(#v2_en_silk)"/>
+  </g>
+  <!-- Crisp adaptive edge border so white stripes hold shape on light menu bars -->
+  <path d="M 88.85 69.00 L 423.15 69.00 C 461.95 69.00, 479.41 74.63, 491.25 84.75 C 501.37 96.59, 507.00 114.04, 507.00 152.85 L 507.00 359.15 C 507.00 397.95, 501.37 415.41, 491.25 427.25 C 479.41 437.37, 461.95 443.00, 423.15 443.00 L 88.85 443.00 C 50.04 443.00, 32.59 437.37, 20.75 427.25 C 10.63 415.41, 5.00 397.95, 5.00 359.15 L 5.00 152.85 C 5.00 114.04, 10.63 96.59, 20.75 84.75 C 32.59 74.63, 50.04 69.00, 88.85 69.00 Z" stroke="#0F172A" stroke-opacity="0.18" stroke-width="10"/>
+</svg>

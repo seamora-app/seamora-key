@@ -1,7 +1,14 @@
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindowCollectionBehavior};
+use std::ffi::c_void;
+
+use objc2::runtime::NSObjectProtocol;
+use objc2::{MainThreadMarker, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSMenu, NSWindowCollectionBehavior,
+};
 
 const NS_STATUS_WINDOW_LEVEL: isize = 25;
+/// `NSMenuItemImageVisibilityVisible` (introduced in macOS 27.0 SDK).
+const NS_MENU_ITEM_IMAGE_VISIBILITY_VISIBLE: isize = 1;
 
 /// Hide the Dock icon and Cmd+Tab entry when running as a macOS menu-bar accessory app.
 /// Safe no-op if called off the main thread.
@@ -36,6 +43,33 @@ pub fn configure_hud_window(title: &str) {
                         | NSWindowCollectionBehavior::IgnoresCycle,
                 );
             }
+        }
+    }
+}
+
+/// On macOS 27+, AppKit defaults `NSMenuItem.preferredImageVisibility` to `.automatic` (0) and
+/// hides menu item images unless `.visible` (1) is explicitly requested. Walk every item in the
+/// given `NSMenu*` and request `.visible` when the selector exists (safe no-op on macOS 12–26).
+///
+/// # Safety
+/// `ns_menu` must be null or point to a valid `NSMenu` instance on the main thread.
+pub unsafe fn show_menu_item_images(ns_menu: *mut c_void) {
+    if MainThreadMarker::new().is_none() || ns_menu.is_null() {
+        return;
+    }
+    let menu = unsafe { &*ns_menu.cast::<NSMenu>() };
+    apply_visible_images_recursive(menu);
+}
+
+fn apply_visible_images_recursive(menu: &NSMenu) {
+    for item in menu.itemArray().iter() {
+        if item.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+            let _: () = unsafe {
+                msg_send![&item, setPreferredImageVisibility: NS_MENU_ITEM_IMAGE_VISIBILITY_VISIBLE]
+            };
+        }
+        if let Some(sub) = item.submenu() {
+            apply_visible_images_recursive(&sub);
         }
     }
 }
