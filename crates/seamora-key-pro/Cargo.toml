@@ -13,5 +13,5 @@ seamora-platform.workspace = true
 seamora-voice.workspace = true
 iced.workspace = true
 
-[target.'cfg(target_os = "windows")'.build-dependencies]
+[build-dependencies]
 winresource.workspace = true

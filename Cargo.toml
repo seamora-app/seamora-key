@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2026.12.16"
+version = "2026.12.18"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Daniel Do <connect@seamora.app>"]

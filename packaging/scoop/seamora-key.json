@@ -1,12 +1,16 @@
 {
-  "version": "2026.12.16",
+  "version": "2026.12.18",
   "description": "Lightweight, fast Vietnamese typing engine (Telex/VNI) and RTF/HTML encoding converter written in Rust.",
   "homepage": "https://seamora.app",
   "license": "GPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://seamora.app/releases/v2026.12.16/seamora-key.exe",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      "url": "https://github.com/seamora-app/seamora-key/releases/download/v2026.12.18/seamora-key-2026.12.18-windows-x64.zip",
+      "hash": "b3a896468181a7d6694db9653885cf7644e2ad09eaaecf82bac35ad2240877dd"
+    },
+    "arm64": {
+      "url": "https://github.com/seamora-app/seamora-key/releases/download/v2026.12.18/seamora-key-2026.12.18-windows-arm64.zip",
+      "hash": "0e7dc007b6141982fe65cbc8054a38848fb974d6dc6bd5f3568781c5c67be0f4"
     }
   },
   "bin": "seamora-key.exe",
@@ -23,13 +27,15 @@
     "New-Item -ItemType File -Force -Path \"$dir\\seamora-key.portable\" | Out-Null"
   ],
   "checkver": {
-    "url": "https://seamora.app/releases",
-    "regex": "seamora-key[._-]v?([\\d.]+)"
+    "github": "https://github.com/seamora-app/seamora-key"
   },
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://seamora.app/releases/v$version/seamora-key.exe"
+        "url": "https://github.com/seamora-app/seamora-key/releases/download/v$version/seamora-key-$version-windows-x64.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/seamora-app/seamora-key/releases/download/v$version/seamora-key-$version-windows-arm64.zip"
       }
     }
   }

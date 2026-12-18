@@ -2483,7 +2483,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seamora-app"
-version = "2026.12.16"
+version = "2026.12.18"
 dependencies = [
  "arboard",
  "futures-channel",
@@ -2500,14 +2500,14 @@ dependencies = [
 
 [[package]]
 name = "seamora-core"
-version = "2026.12.16"
+version = "2026.12.18"
 dependencies = [
  "unicode-normalization",
 ]
 
 [[package]]
 name = "seamora-key"
-version = "2026.12.16"
+version = "2026.12.18"
 dependencies = [
  "iced",
  "seamora-app",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "seamora-key-pro"
-version = "2026.12.16"
+version = "2026.12.18"
 dependencies = [
  "iced",
  "seamora-app",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "seamora-platform"
-version = "2026.12.16"
+version = "2026.12.18"
 dependencies = [
  "global-hotkey",
  "libc",
@@ -2542,14 +2542,14 @@ dependencies = [
 
 [[package]]
 name = "seamora-voice"
-version = "2026.12.16"
+version = "2026.12.18"
 dependencies = [
  "seamora-voice-api",
 ]
 
 [[package]]
 name = "seamora-voice-api"
-version = "2026.12.16"
+version = "2026.12.18"
 
 [[package]]
 name = "self_cell"

@@ -14,6 +14,8 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-seamora-notary}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dev) MODE="dev" ;;
+    --arm64|--silicon) MODE="arm64" ;;
+    --x86_64|--intel) MODE="x86_64" ;;
     --universal) MODE="universal" ;;
     --edition)
       shift
@@ -30,7 +32,7 @@ while [[ $# -gt 0 ]]; do
     --notarize) DO_NOTARIZE="true" ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--dev | --universal] [--edition lite|pro|both] [--dmg] [--notarize]" >&2
+      echo "Usage: $0 [--dev | --arm64 | --x86_64 | --universal] [--edition lite|pro|both] [--dmg] [--notarize]" >&2
       exit 1
       ;;
   esac
@@ -95,6 +97,12 @@ build_one_edition() {
       "$TARGET_DIR/aarch64-apple-darwin/$PROFILE/$PKG_NAME" \
       "$TARGET_DIR/x86_64-apple-darwin/$PROFILE/$PKG_NAME" \
       -output "$BIN_PATH"
+  elif [[ "$MODE" == "arm64" ]]; then
+    cargo build -p "$PKG_NAME" --profile "$PROFILE" --target aarch64-apple-darwin
+    BIN_PATH="$TARGET_DIR/aarch64-apple-darwin/$PROFILE/$PKG_NAME"
+  elif [[ "$MODE" == "x86_64" ]]; then
+    cargo build -p "$PKG_NAME" --profile "$PROFILE" --target x86_64-apple-darwin
+    BIN_PATH="$TARGET_DIR/x86_64-apple-darwin/$PROFILE/$PKG_NAME"
   else
     cargo build -p "$PKG_NAME" --profile "$PROFILE"
     BIN_PATH="$TARGET_DIR/$PROFILE/$PKG_NAME"
@@ -144,9 +152,12 @@ build_one_edition() {
   local DMG_OUT=""
   if [[ "$MAKE_DMG" == "true" ]]; then
     local SUFFIX="universal"
-    if [[ "$MODE" == "dev" ]]; then
-      SUFFIX="$(uname -m)"
-    fi
+    case "$MODE" in
+      dev) SUFFIX="$(uname -m)" ;;
+      arm64) SUFFIX="macos-arm64" ;;
+      x86_64) SUFFIX="macos-x86_64" ;;
+      universal) SUFFIX="universal" ;;
+    esac
     local DMG_STAGE
     DMG_STAGE="$(mktemp -d)"
     cp -R "$APP_BUNDLE" "$DMG_STAGE/"
