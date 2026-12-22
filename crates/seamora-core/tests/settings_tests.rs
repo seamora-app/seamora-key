@@ -364,3 +364,47 @@ fn p1_p2_user_dict_external_macros_dynamic_tokens_and_settings_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rename_preserves_unknown_settings_and_startup_choice() {
+    let dir = temp_dir("rename-migration");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.ini");
+    let fixture = include_str!("fixtures/migration/settings.ini");
+    std::fs::write(&path, format!("\u{feff}{fixture}")).unwrap();
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup.clone());
+    let mut edited = (*store.current()).clone();
+    assert_eq!(edited.method, InputMethod::Vni);
+    edited.english_ui = true;
+    store.set(edited);
+    store.save().unwrap();
+    store.save().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("FutureSetting=Giá trị=x").count(), 1);
+    assert!(text.contains("[Future]\nMode=custom"));
+    let reopened = SettingsStore::open(dir.clone(), startup);
+    assert!(reopened.current().english_ui);
+    assert!(!reopened.current().startup);
+    assert_eq!(reopened.current().method, InputMethod::Vni);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn immediate_startup_change_only_updates_root_and_preserves_extensions() {
+    let dir = temp_dir("startup-extensions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.ini");
+    let extension = "[Future]\nStartup=False\nMethod=Vni\n";
+    let original = format!("\u{feff}# Tiếng Việt\nstartup = False\nStartup=False\n{extension}");
+    std::fs::write(&path, original).unwrap();
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup.clone());
+    store.apply_startup(true).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, format!("# Tiếng Việt\nStartup=True\n{extension}"));
+    let reopened = SettingsStore::open(dir.clone(), startup);
+    assert!(reopened.current().startup);
+    assert_eq!(reopened.current().method, InputMethod::SimpleTelex);
+    std::fs::remove_dir_all(dir).unwrap();
+}

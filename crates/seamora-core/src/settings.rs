@@ -398,6 +398,40 @@ fn parse_bool(map: &HashMap<String, String>, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+fn is_section(line: &str) -> bool {
+    line.trim().starts_with('[') && line.trim().ends_with(']')
+}
+
+// Only root settings belong to this version. Keep extensions and comments intact.
+fn merge_ini(existing: &str, updates: &[String]) -> String {
+    let mut written = vec![false; updates.len()];
+    let mut out = Vec::new();
+    let mut lines = existing.trim_start_matches('\u{feff}').lines().peekable();
+    while let Some(line) = lines.next_if(|line| !is_section(line)) {
+        if let Some((key, _)) = line.split_once('=')
+            && let Some(index) = updates.iter().position(|update| {
+                update
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key.trim()))
+            })
+        {
+            if !written[index] {
+                out.push(updates[index].as_str());
+                written[index] = true;
+            }
+        } else {
+            out.push(line);
+        }
+    }
+    for (index, update) in updates.iter().enumerate() {
+        if !written[index] {
+            out.push(update);
+        }
+    }
+    out.extend(lines);
+    out.join("\n") + "\n"
+}
+
 fn get_ci<'a>(map: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     map.iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(key))
@@ -747,7 +781,12 @@ impl SettingsStore {
         let first_run = !ini_exists && !self.shortcuts_file.exists();
         let mut d = HashMap::new();
         if ini_exists && let Ok(text) = fs::read_to_string(&self.settings_file) {
-            for line in text.strip_prefix('\u{FEFF}').unwrap_or(&text).lines() {
+            for line in text
+                .strip_prefix('\u{FEFF}')
+                .unwrap_or(&text)
+                .lines()
+                .take_while(|line| !is_section(line))
+            {
                 if let Some(i) = line.find('=')
                     && i > 0
                 {
@@ -916,9 +955,12 @@ impl SettingsStore {
             format!("MonochromeTrayIcon={}", format_bool(s.monochrome_tray_icon)),
             format!("ModeHud={}", format_bool(s.mode_hud)),
         ];
-        let mut content = lines.join("\n");
-        content.push('\n');
-        write_atomic(&self.settings_file, &content)
+        let existing = match fs::read_to_string(&self.settings_file) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err),
+        };
+        write_atomic(&self.settings_file, &merge_ini(&existing, &lines))
     }
 
     fn persist_startup(&self, enabled: bool) -> io::Result<()> {
@@ -936,24 +978,7 @@ impl SettingsStore {
             return self.write_ini(&persisted);
         }
         let text = fs::read_to_string(&self.settings_file)?;
-        let prefix = format!("{key_name}=");
-        let mut out_lines = Vec::new();
-        let mut found = false;
-        for line in text.lines() {
-            if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-                if !found {
-                    out_lines.push(format!("{key_name}={}", format_bool(enabled)));
-                    found = true;
-                }
-            } else {
-                out_lines.push(line.to_string());
-            }
-        }
-        if !found {
-            out_lines.push(format!("{key_name}={}", format_bool(enabled)));
-        }
-        let mut content = out_lines.join("\n");
-        content.push('\n');
-        write_atomic(&self.settings_file, &content)
+        let update = format!("{key_name}={}", format_bool(enabled));
+        write_atomic(&self.settings_file, &merge_ini(&text, &[update]))
     }
 }
