@@ -154,11 +154,16 @@ fn extension_message_downcast_and_opaque_debug() {
 fn no_extension_has_general_and_advanced_tabs_only_and_no_menu() {
     assert_eq!(
         visible_tabs(false),
-        vec![MainTab::General, MainTab::Advanced]
+        vec![MainTab::General, MainTab::Advanced, MainTab::About]
     );
     assert_eq!(
         visible_tabs(true),
-        vec![MainTab::General, MainTab::Extension, MainTab::Advanced]
+        vec![
+            MainTab::General,
+            MainTab::Extension,
+            MainTab::Advanced,
+            MainTab::About,
+        ]
     );
 
     let ext: Option<Box<dyn AppExtension>> = None;

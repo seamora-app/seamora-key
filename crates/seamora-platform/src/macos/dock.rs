@@ -10,12 +10,20 @@ const NS_STATUS_WINDOW_LEVEL: isize = 25;
 /// `NSMenuItemImageVisibilityVisible` (introduced in macOS 27.0 SDK).
 const NS_MENU_ITEM_IMAGE_VISIBILITY_VISIBLE: isize = 1;
 
-/// Hide the Dock icon and Cmd+Tab entry when running as a macOS menu-bar accessory app.
-/// Safe no-op if called off the main thread.
-pub fn set_activation_policy_accessory() {
+/// Switch macOS app presence between Dock/Cmd+Tab (`Regular`, when `show_in_dock` is true)
+/// and menu-bar-only (`Accessory`, when `show_in_dock` is false).
+/// Does nothing if already in the desired policy or called off the main thread.
+pub fn set_activation_policy(show_in_dock: bool) {
     if let Some(mtm) = MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let desired = if show_in_dock {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        if app.activationPolicy() != desired {
+            app.setActivationPolicy(desired);
+        }
     }
 }
 

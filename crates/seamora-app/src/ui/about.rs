@@ -2,19 +2,11 @@ use iced::widget::{button, column, container, row, rule, scrollable, space, text
 use iced::{Alignment, Element, Length};
 use seamora_core::i18n::{
     APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_SOURCE_URL, APP_VERSION,
-    APP_WEBSITE, about_description, t,
+    APP_WEBSITE, t,
 };
 
 use crate::app::Message;
-use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AboutTab {
-    #[default]
-    Overview,
-    Introduction,
-    OpenSource,
-}
+use crate::ui::theme::{self, FONT_BOLD};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AboutInfo {
@@ -24,6 +16,16 @@ pub struct AboutInfo {
 }
 
 const MAILTO_EMAIL: &str = "mailto:connect@seamora.app";
+
+const OPEN_SOURCE_LIBS: [(&str, &str); 7] = [
+    ("iced (0.14)", "MIT"),
+    ("tray-icon & muda", "MIT / Apache-2.0"),
+    ("global-hotkey", "MIT / Apache-2.0"),
+    ("unicode-normalization", "MIT / Apache-2.0 / Unicode-3.0"),
+    ("arboard, rfd, png, futures", "MIT / Apache-2.0"),
+    ("objc2 suite & libc", "MIT / Zlib / Apache-2.0"),
+    ("windows-sys & winresource", "MIT / Apache-2.0"),
+];
 
 pub fn edition_label(extension_edition: Option<&'static str>) -> &'static str {
     extension_edition
@@ -42,8 +44,26 @@ pub fn resolved_privacy_note(override_note: Option<String>, english: bool) -> St
     })
 }
 
-pub fn view(tab: AboutTab, english: bool, info: AboutInfo) -> Element<'static, Message> {
+fn identity_description(has_extension: bool, english: bool) -> &'static str {
+    if has_extension {
+        t(
+            english,
+            "Bộ gõ tiếng Việt của Seamora — gõ tiếng Việt và tiếng Anh liền mạch.",
+            "Vietnamese keyboard by Seamora for seamless Vietnamese and English typing.",
+        )
+    } else {
+        t(
+            english,
+            "Bộ gõ tiếng Việt mã nguồn mở của Seamora — gõ tiếng Việt và tiếng Anh liền mạch.",
+            "Open-source Vietnamese keyboard by Seamora for seamless Vietnamese and English typing.",
+        )
+    }
+}
+
+pub fn view<'a>(english: bool, info: AboutInfo) -> Element<'a, Message> {
     let pal = theme::p();
+
+    // --- Left Column: Identity Card + Information Card ---
     let edition_pill = container(
         text(edition_label(info.edition))
             .size(11)
@@ -63,13 +83,13 @@ pub fn view(tab: AboutTab, english: bool, info: AboutInfo) -> Element<'static, M
 
     let mut title_row = row![
         text(seamora_core::i18n::app_name(english))
-            .size(18)
+            .size(17)
             .font(FONT_BOLD)
             .color(pal.text_primary),
         edition_pill,
         version_pill,
     ]
-    .spacing(8)
+    .spacing(6)
     .align_y(Alignment::Center);
 
     if seamora_platform::paths::is_portable_mode() {
@@ -85,111 +105,47 @@ pub fn view(tab: AboutTab, english: bool, info: AboutInfo) -> Element<'static, M
         );
     }
 
-    let desc = text(about_description(english))
-        .size(12)
-        .color(pal.text_muted);
-
-    let is_overview = tab == AboutTab::Overview;
-    let is_intro = tab == AboutTab::Introduction;
-    let is_oss = tab == AboutTab::OpenSource;
-
-    let overview_btn = button(
-        text(t(english, "Thông tin", "Overview"))
-            .size(12)
-            .font(if is_overview { FONT_BOLD } else { FONT_REGULAR })
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([4, 8])
-    .style(theme::btn_segment(is_overview))
-    .on_press(Message::SetAboutTab(AboutTab::Overview));
-
-    let intro_btn = button(
-        text(t(english, "Giới thiệu", "Introduction"))
-            .size(12)
-            .font(if is_intro { FONT_BOLD } else { FONT_REGULAR })
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([4, 8])
-    .style(theme::btn_segment(is_intro))
-    .on_press(Message::SetAboutTab(AboutTab::Introduction));
-
-    let oss_btn = button(
-        text(t(english, "Mã nguồn mở", "Open Source"))
-            .size(12)
-            .font(if is_oss { FONT_BOLD } else { FONT_REGULAR })
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([4, 8])
-    .style(theme::btn_segment(is_oss))
-    .on_press(Message::SetAboutTab(AboutTab::OpenSource));
-
-    let tab_bar = container(row![overview_btn, intro_btn, oss_btn].spacing(2))
-        .width(Length::Fixed(356.0))
-        .padding(2)
-        .style(theme::pill_track_style);
-
-    let header = container(
-        column![theme::app_mark(42.0), title_row, desc, tab_bar]
-            .spacing(7)
-            .align_x(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([16, 18]);
-
-    let content: Element<'static, Message> = match tab {
-        AboutTab::Overview => overview_content(english, info),
-        AboutTab::Introduction => introduction_content(english, info.has_extension),
-        AboutTab::OpenSource => open_source_content(english),
-    };
-
-    let footer = container(
+    let identity_top = container(
         row![
-            button(text(t(english, "Kiểm tra bản mới…", "Check for updates…")).size(12))
-                .padding([6, 12])
-                .style(theme::btn_secondary)
-                .on_press(Message::CheckUpdatesManual),
-            space::horizontal(),
-            button(text(t(english, "Đóng", "Close")).size(12.5).font(FONT_BOLD))
-                .padding([6, 18])
-                .style(theme::btn_primary)
-                .on_press(Message::CloseAbout),
+            theme::app_mark(40.0),
+            column![
+                title_row,
+                text(identity_description(info.has_extension, english))
+                    .size(11.5)
+                    .color(pal.text_muted),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
         ]
+        .spacing(12)
         .align_y(Alignment::Center),
     )
+    .padding([12, 13]);
+
+    let update_row = container(
+        button(text(t(english, "Kiểm tra bản mới…", "Check for updates…")).size(12))
+            .padding([5, 11])
+            .style(theme::btn_secondary)
+            .on_press(Message::CheckUpdatesManual),
+    )
+    .padding([8, 13]);
+
+    let identity_card = container(column![
+        identity_top,
+        rule::horizontal(1).style(theme::flat_divider),
+        update_row,
+    ])
     .width(Length::Fill)
-    .padding([10, 16])
-    .style(theme::surface_bar_style);
+    .style(theme::card_style);
 
-    let root = column![
-        header,
-        content,
-        rule::horizontal(1).style(theme::border_divider),
-        footer,
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    container(root)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::canvas_style)
-        .into()
-}
-
-fn overview_content(english: bool, info: AboutInfo) -> Element<'static, Message> {
-    let mut meta_col = column![meta_row(
-        t(english, "Bản quyền", "Copyright"),
-        APP_COPYRIGHT
-    )];
+    let mut info_col = column![
+        section_header(t(english, "THÔNG TIN", "INFORMATION")),
+        rule::horizontal(1).style(theme::flat_divider),
+        meta_row(t(english, "Bản quyền", "Copyright"), APP_COPYRIGHT),
+    ];
 
     if !info.has_extension {
-        meta_col = meta_col
+        info_col = info_col
             .push(rule::horizontal(1).style(theme::flat_divider))
             .push(link_row(
                 t(english, "Giấy phép", "License"),
@@ -204,7 +160,7 @@ fn overview_content(english: bool, info: AboutInfo) -> Element<'static, Message>
             ));
     }
 
-    meta_col = meta_col
+    info_col = info_col
         .push(rule::horizontal(1).style(theme::flat_divider))
         .push(link_row(
             t(english, "Trang web", "Website"),
@@ -216,257 +172,120 @@ fn overview_content(english: bool, info: AboutInfo) -> Element<'static, Message>
             t(english, "Liên hệ", "Email"),
             APP_EMAIL,
             MAILTO_EMAIL,
-        ))
-        .push(rule::horizontal(1).style(theme::flat_divider))
-        .push(meta_row(
-            t(english, "Bộ máy gõ", "Typing engine"),
-            t(
-                english,
-                "Kế thừa từ VKey (Vũ Xuân Hạ)",
-                "Based on VKey (Vu Xuan Ha)",
-            ),
-        ))
-        .push(rule::horizontal(1).style(theme::flat_divider))
-        .push(meta_row(
-            t(english, "Nền tảng", "Platform"),
-            "Rust · Windows & macOS",
         ));
 
-    let meta_card = container(meta_col)
+    let info_card = container(info_col)
         .width(Length::Fill)
         .style(theme::card_style);
 
+    let left_col = column![identity_card, info_card]
+        .spacing(10)
+        .width(Length::FillPortion(46));
+
+    // --- Right Column: Privacy Card + Origin Card + Open-Source Libraries Card ---
     let privacy_card = container(column![
         section_header(t(english, "QUYỀN RIÊNG TƯ", "PRIVACY")),
         rule::horizontal(1).style(theme::flat_divider),
         container(
             text(resolved_privacy_note(info.privacy_note, english))
                 .size(11.5)
-                .color(theme::p().text_primary),
+                .color(pal.text_primary),
         )
-        .padding([8, 13]),
+        .padding([7, 13]),
     ])
     .width(Length::Fill)
     .style(theme::card_style);
 
-    let note = text(t(
+    let origin_card = container(column![
+        section_header(t(english, "NGUỒN GỐC & NỀN TẢNG", "ORIGIN & PLATFORMS")),
+        rule::horizontal(1).style(theme::flat_divider),
+        container(
+            column![
+                text(t(
+                    english,
+                    "Kế thừa nhân VKey (.NET) của tác giả Vũ Xuân Hạ, được viết lại hoàn toàn bằng Rust cho hiệu năng gốc.",
+                    "Evolved from the VKey (.NET) engine by Vu Xuan Ha, rewritten from scratch in Rust for native performance.",
+                ))
+                .size(11.5)
+                .color(pal.text_primary),
+                text(t(
+                    english,
+                    "Dự án được xây dựng 100% bằng coding agent — từ kiến trúc, bộ máy gõ, giao diện đến kiểm thử.",
+                    "Built 100% with coding agents — from architecture and typing engine to desktop UI and tests.",
+                ))
+                .size(11.5)
+                .color(pal.text_muted),
+            ]
+            .spacing(4),
+        )
+        .padding([7, 13]),
+        rule::horizontal(1).style(theme::flat_divider),
+        meta_row(
+            t(english, "Nền tảng hỗ trợ", "Supported platforms"),
+            "Windows · macOS (Apple Silicon & Intel)",
+        ),
+    ])
+    .width(Length::Fill)
+    .style(theme::card_style);
+
+    let mut libs_col = column![section_header(t(
         english,
-        "Sử dụng các thư viện mã nguồn mở tương thích (MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0, MPL-2.0, Unicode-3.0) và phông chữ gốc của hệ điều hành.",
-        "Built with compatible open-source libraries (MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0, MPL-2.0, Unicode-3.0) and native system fonts.",
-    ))
-    .size(11)
-    .color(theme::p().text_muted);
+        "THƯ VIỆN MÃ NGUỒN MỞ (RUST)",
+        "OPEN-SOURCE LIBRARIES (RUST)",
+    ))];
 
-    let list = column![meta_card, privacy_card, note]
-        .spacing(8)
-        .padding([0, 18]);
-
-    scrollable(container(list).padding(iced::Padding {
-        top: 0.0,
-        right: 0.0,
-        bottom: 12.0,
-        left: 0.0,
-    }))
-    .height(Length::Fill)
-    .into()
-}
-
-fn introduction_content(english: bool, has_extension: bool) -> Element<'static, Message> {
-    let about_text = if has_extension {
-        t(
-            english,
-            "CakCak là bộ gõ tiếng Việt của Seamora, giúp bạn gõ tiếng Việt và tiếng Anh trong cùng một ứng dụng.",
-            "CakCak is a Vietnamese keyboard by Seamora. You can type Vietnamese and English in the same app.",
-        )
-    } else {
-        t(
-            english,
-            "CakCak là bộ gõ tiếng Việt mã nguồn mở của Seamora, giúp bạn gõ tiếng Việt và tiếng Anh trong cùng một ứng dụng.",
-            "CakCak is an open-source Vietnamese keyboard by Seamora. You can type Vietnamese and English in the same app.",
-        )
-    };
-    let meaning_card = container(column![
-        section_header(t(english, "VỀ ỨNG DỤNG", "ABOUT THE APP")),
-        rule::horizontal(1).style(theme::flat_divider),
-        intro_paragraphs(vec![about_text]),
-    ])
-    .width(Length::Fill)
-    .style(theme::card_style);
-
-    let origin_card = container(column![
-        section_header(t(english, "NGUỒN GỐC & PHÁT TRIỂN", "ORIGIN & DEVELOPMENT")),
-        rule::horizontal(1).style(theme::flat_divider),
-        intro_paragraphs(vec![
-            t(
-                english,
-                "Ứng dụng được phát triển từ nhân VKey viết bằng .NET do tác giả Vũ Xuân Hạ xây dựng cho Windows, sau đó được viết lại hoàn toàn bằng ngôn ngữ Rust để tối ưu hiệu năng và hoạt động mượt mà trên nhiều hệ điều hành.",
-                "Evolved from the VKey (.NET) engine originally built for Windows by Vu Xuan Ha, the application has been rewritten from scratch in Rust for native performance and cross-platform reliability.",
-            ),
-            t(
-                english,
-                "Toàn bộ dự án được xây dựng 100% bằng coding agent — từ kiến trúc, bộ máy xử lý tiếng Việt, giao diện cho đến kiểm thử tự động.",
-                "The entire project is developed 100% using coding agents — spanning architecture, the Vietnamese typing engine, desktop UI, and automated testing.",
-            ),
-        ]),
-    ])
-    .width(Length::Fill)
-    .style(theme::card_style);
-
-    let roadmap_card = container(column![
-        section_header(t(english, "NỀN TẢNG & ĐỊNH HƯỚNG", "PLATFORMS & ROADMAP")),
-        rule::horizontal(1).style(theme::flat_divider),
-        intro_paragraphs(vec![t(
-            english,
-            "• Đa nền tảng: Hiện hỗ trợ Windows và macOS (Apple Silicon & Intel), dự kiến mở rộng sang Linux trong thời gian tới.",
-            "• Cross-platform: Currently supports Windows and macOS (Apple Silicon & Intel), with Linux support planned for upcoming releases.",
-        )]),
-    ])
-    .width(Length::Fill)
-    .style(theme::card_style);
-
-    let list = column![meaning_card, origin_card, roadmap_card]
-        .spacing(8)
-        .padding([0, 18]);
-
-    scrollable(container(list).padding(iced::Padding {
-        top: 0.0,
-        right: 0.0,
-        bottom: 12.0,
-        left: 0.0,
-    }))
-    .height(Length::Fill)
-    .into()
-}
-
-fn intro_paragraphs(paragraphs: Vec<&'static str>) -> Element<'static, Message> {
-    let mut col = column![].spacing(6);
-    for p in paragraphs {
-        col = col.push(text(p).size(12).color(theme::p().text_primary));
+    for (name, license) in OPEN_SOURCE_LIBS {
+        libs_col = libs_col
+            .push(rule::horizontal(1).style(theme::flat_divider))
+            .push(library_row(name, license));
     }
-    container(col).padding([9, 13]).into()
+
+    libs_col = libs_col
+        .push(rule::horizontal(1).style(theme::flat_divider))
+        .push(
+            container(
+                text(t(
+                    english,
+                    "Cùng các phụ thuộc tương thích (BSD, ISC, BSL-1.0, MPL-2.0) và phông chữ gốc của hệ điều hành.",
+                    "Plus compatible transitive libraries (BSD, ISC, BSL-1.0, MPL-2.0) and native system fonts.",
+                ))
+                .size(10.5)
+                .color(pal.text_muted),
+            )
+            .padding([5, 13]),
+        );
+
+    let libs_card = container(libs_col)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+    let right_col = column![privacy_card, origin_card, libs_card]
+        .spacing(8)
+        .width(Length::FillPortion(54));
+
+    let grid = row![left_col, right_col]
+        .spacing(12)
+        .align_y(Alignment::Start)
+        .width(Length::Fill);
+
+    scrollable(container(grid).width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-fn open_source_content(english: bool) -> Element<'static, Message> {
-    let origin_card = container(column![
-        section_header(t(english, "NGUỒN THAM CHIẾU", "ACKNOWLEDGMENTS")),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "VKey (.NET)",
-            t(
-                english,
-                "Vũ Xuân Hạ — Nguồn tham chiếu lõi gõ & chuyển mã",
-                "Vu Xuan Ha — Original typing engine & converter reference",
-            ),
-            "Ref",
-        ),
-    ])
-    .width(Length::Fill)
-    .style(theme::card_style);
-
-    let libs_card = container(column![
-        section_header(t(
-            english,
-            "THƯ VIỆN MÃ NGUỒN MỞ (RUST)",
-            "OPEN-SOURCE LIBRARIES (RUST)"
-        )),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "iced (0.14)",
-            t(
-                english,
-                "Giao diện người dùng (tiny-skia)",
-                "Desktop GUI framework (tiny-skia)"
-            ),
-            "MIT",
-        ),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "tray-icon & muda",
-            t(
-                english,
-                "Biểu tượng khay hệ thống & menu",
-                "System tray icon & native menus"
-            ),
-            "MIT / Apache-2.0",
-        ),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "global-hotkey",
-            t(
-                english,
-                "Đăng ký phím tắt toàn hệ thống",
-                "Global system hotkey registration"
-            ),
-            "MIT / Apache-2.0",
-        ),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "unicode-normalization",
-            t(
-                english,
-                "Chuẩn hóa Unicode NFC/NFD",
-                "Unicode NFC/NFD normalization"
-            ),
-            "MIT / Apache-2.0 / Unicode-3.0",
-        ),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "arboard, rfd, png, futures",
-            t(
-                english,
-                "Clipboard, hộp thoại tệp, giải mã PNG, kênh bất đồng bộ",
-                "Clipboard, native file dialogs, PNG decoding, async channels",
-            ),
-            "MIT / Apache-2.0",
-        ),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "objc2 suite & libc",
-            t(
-                english,
-                "Tích hợp hệ thống macOS",
-                "macOS Cocoa / CoreGraphics / POSIX bindings"
-            ),
-            "MIT / Zlib / Apache-2.0",
-        ),
-        rule::horizontal(1).style(theme::flat_divider),
-        credit_row(
-            "windows-sys & winresource",
-            t(
-                english,
-                "Tích hợp Win32 API & tài nguyên Windows",
-                "Windows API & executable resources"
-            ),
-            "MIT / Apache-2.0",
-        ),
-    ])
-    .width(Length::Fill)
-    .style(theme::card_style);
-
-    let list = column![origin_card, libs_card].spacing(8).padding([0, 18]);
-
-    scrollable(container(list).padding(iced::Padding {
-        top: 0.0,
-        right: 0.0,
-        bottom: 12.0,
-        left: 0.0,
-    }))
-    .height(Length::Fill)
-    .into()
-}
-
-fn section_header(title: &'static str) -> Element<'static, Message> {
+fn section_header<'a>(title: &'static str) -> Element<'a, Message> {
     container(
         text(title)
             .size(10.5)
             .font(FONT_BOLD)
             .color(theme::p().text_muted),
     )
-    .padding([6, 12])
+    .padding([5, 13])
     .into()
 }
 
-fn meta_row(label: &'static str, value: &'static str) -> Element<'static, Message> {
+fn meta_row<'a>(label: &'static str, value: &'static str) -> Element<'a, Message> {
     let pal = theme::p();
     container(
         row![
@@ -474,18 +293,18 @@ fn meta_row(label: &'static str, value: &'static str) -> Element<'static, Messag
             space::horizontal(),
             text(value).size(12).color(pal.text_primary),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center),
     )
-    .padding([8, 13])
+    .padding([7, 13])
     .into()
 }
 
-fn link_row(
+fn link_row<'a>(
     label: &'static str,
     display: &'static str,
     url: &'static str,
-) -> Element<'static, Message> {
+) -> Element<'a, Message> {
     container(
         row![
             text(label).size(12).color(theme::p().text_muted),
@@ -495,36 +314,58 @@ fn link_row(
                 .style(theme::btn_link)
                 .on_press(Message::OpenExternalUrl(url)),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center),
     )
-    .padding([8, 13])
+    .padding([7, 13])
     .into()
 }
 
-fn credit_row(
-    name: &'static str,
-    desc: &'static str,
-    license: &'static str,
-) -> Element<'static, Message> {
+fn library_row<'a>(name: &'static str, license: &'static str) -> Element<'a, Message> {
     let pal = theme::p();
     let badge = container(text(license).size(10).color(pal.text_muted))
-        .padding([2, 6])
+        .padding([1, 6])
         .style(theme::version_pill_style);
 
     container(
         row![
-            column![
-                text(name).size(12).font(FONT_BOLD).color(pal.text_primary),
-                text(desc).size(11).color(pal.text_muted),
-            ]
-            .spacing(1)
-            .width(Length::Fill),
+            text(name)
+                .size(11.5)
+                .font(FONT_BOLD)
+                .color(pal.text_primary)
+                .width(Length::Fill),
             badge,
         ]
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .padding([7, 12])
+    .padding([4, 13])
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_description_does_not_claim_open_source() {
+        for english in [false, true] {
+            let with_ext = identity_description(true, english).to_lowercase();
+            assert!(!with_ext.contains("open-source"));
+            assert!(!with_ext.contains("open source"));
+            assert!(!with_ext.contains("mã nguồn mở"));
+        }
+    }
+
+    #[test]
+    fn edition_and_privacy_helpers_preserve_defaults_and_overrides() {
+        assert_eq!(edition_label(None), "Lite");
+        assert_eq!(edition_label(Some("   ")), "Lite");
+        assert_eq!(edition_label(Some("Pro")), "Pro");
+        assert!(resolved_privacy_note(None, true).contains("offline"));
+        assert_eq!(
+            resolved_privacy_note(Some("Custom".to_string()), true),
+            "Custom"
+        );
+    }
 }

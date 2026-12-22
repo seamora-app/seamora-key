@@ -37,6 +37,7 @@ use seamora_platform::{
     check_permissions, configure_background_app_on_main_thread,
     configure_hud_window_on_main_thread, is_process_elevated, open_accessibility_settings,
     open_external_url, paths, platform_startup, prompt_accessibility_permission, restart_as_admin,
+    set_dock_presence_on_main_thread,
 };
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -48,7 +49,7 @@ use crate::extension::{
 use crate::icons;
 use crate::tray::{TrayController, TrayMenuIds};
 pub use crate::tray::{TrayMenuLayout, tray_menu_layout};
-use crate::ui::about::{AboutInfo, AboutTab};
+use crate::ui::about::AboutInfo;
 use crate::ui::converter::{ConverterState, ConverterTab, SourceCharsetChoice};
 use crate::ui::dialog::{ConfirmAction, DialogKind, DialogState};
 use crate::ui::excluded_apps::{
@@ -154,9 +155,23 @@ enum WindowKind {
     Converter,
     Shortcuts,
     ExcludedApps,
-    About,
     Dialog,
     ModeHud,
+}
+
+fn is_normal_window(kind: WindowKind) -> bool {
+    match kind {
+        WindowKind::Main
+        | WindowKind::Converter
+        | WindowKind::Shortcuts
+        | WindowKind::ExcludedApps
+        | WindowKind::Dialog => true,
+        WindowKind::ModeHud => false,
+    }
+}
+
+fn has_normal_window<'a>(kinds: impl IntoIterator<Item = &'a WindowKind>) -> bool {
+    kinds.into_iter().any(|&kind| is_normal_window(kind))
 }
 
 #[derive(Debug, Clone)]
@@ -219,11 +234,8 @@ pub enum Message {
     OpenConverter,
     HideToTray,
     ExitApp,
-    OpenAbout,
-    SetAboutTab(AboutTab),
     OpenExternalUrl(&'static str),
     CheckUpdatesManual,
-    CloseAbout,
     OpenShortcuts,
     OpenExcludedApps,
     OpenAccessibilitySettings,
@@ -608,7 +620,6 @@ pub struct App {
     shortcuts_editor: ShortcutsEditorState,
     excluded_apps_editor: ExcludedAppsEditorState,
     converter_state: ConverterState,
-    about_tab: AboutTab,
     dialog_state: Option<DialogState>,
 }
 
@@ -719,7 +730,6 @@ impl App {
                 initial_user_dict,
             ),
             converter_state: ConverterState::default(),
-            about_tab: AboutTab::Overview,
             dialog_state: None,
         };
 
@@ -742,9 +752,6 @@ impl App {
                     "{name} — {}",
                     t(en, "Ứng dụng & Từ điển", "Apps & Dictionary")
                 )
-            }
-            Some(WindowKind::About) => {
-                format!("{}{name}", t(en, "Thông tin về ", "About "))
             }
             Some(WindowKind::Dialog) => name.to_string(),
             Some(WindowKind::ModeHud) => MODE_HUD_WINDOW_TITLE.to_string(),
@@ -810,35 +817,45 @@ impl App {
                 {
                     tasks.push(self.open_or_focus(WindowKind::Main));
                 }
+                self.sync_dock_presence();
                 Task::batch(tasks)
             }
 
             Message::Bridge(ev) => self.handle_bridge_event(ev),
 
-            Message::WindowOpened(id) => {
-                if self.windows.get(&id) == Some(&WindowKind::ModeHud) {
+            Message::WindowOpened(id) => match self.windows.get(&id).copied() {
+                Some(WindowKind::ModeHud) => {
                     // Make the HUD click-through, non-activating, and visible over full-screen spaces (P2.2).
                     configure_hud_window_on_main_thread(MODE_HUD_WINDOW_TITLE);
-                    return Task::none();
+                    Task::none()
                 }
-                activate_app_on_main_thread();
-                window::gain_focus(id)
-            }
+                Some(_) => {
+                    self.sync_dock_presence();
+                    activate_app_on_main_thread();
+                    window::gain_focus(id)
+                }
+                None => Task::none(),
+            },
 
             Message::WindowCloseRequested(id) => {
-                if let Some(kind) = self.windows.remove(&id)
-                    && kind == WindowKind::Dialog
-                {
-                    self.dialog_state = None;
+                if let Some(kind) = self.windows.remove(&id) {
+                    if kind == WindowKind::Dialog {
+                        self.dialog_state = None;
+                    }
+                    if is_normal_window(kind) {
+                        self.sync_dock_presence();
+                    }
                 }
                 window::close(id)
             }
 
             Message::WindowClosed(id) => {
-                if let Some(kind) = self.windows.remove(&id)
-                    && kind == WindowKind::Dialog
-                {
+                let removed = self.windows.remove(&id);
+                if removed == Some(WindowKind::Dialog) {
                     self.dialog_state = None;
+                }
+                if removed != Some(WindowKind::ModeHud) {
+                    self.sync_dock_presence();
                 }
                 Task::none()
             }
@@ -1086,14 +1103,6 @@ impl App {
                 iced::exit()
             }
 
-            Message::OpenAbout => {
-                self.about_tab = AboutTab::Overview;
-                self.open_or_focus(WindowKind::About)
-            }
-            Message::SetAboutTab(tab) => {
-                self.about_tab = tab;
-                Task::none()
-            }
             Message::OpenExternalUrl(url) => {
                 open_external_url(url);
                 Task::none()
@@ -1103,7 +1112,6 @@ impl App {
                 open_external_url(&url);
                 Task::none()
             }
-            Message::CloseAbout => self.close_kind(WindowKind::About),
 
             Message::OpenShortcuts => {
                 let text = format_shortcuts_text(&self.store.current().shortcut_map);
@@ -1585,9 +1593,23 @@ impl App {
                             })
                         }
                     });
+                let about_info = if self.main_tab == MainTab::About {
+                    let en = self.cached_opts.english_ui;
+                    let edition = self.call_ext_ref(|ext| ext.edition());
+                    let privacy_note = self.call_ext_ref(|ext| ext.privacy_note(en)).flatten();
+                    let has_extension = self.has_extension();
+                    Some(AboutInfo {
+                        has_extension,
+                        edition: if has_extension { edition } else { None },
+                        privacy_note: if has_extension { privacy_note } else { None },
+                    })
+                } else {
+                    None
+                };
                 main_window::view(
                     &self.cached_opts,
                     extension_tab,
+                    about_info,
                     self.cached_save_enabled,
                     self.startup_saved_notice,
                     self.main_tab,
@@ -1616,18 +1638,6 @@ impl App {
                 &self.recent_esc_words,
                 self.cached_opts.english_ui,
             ),
-            Some(WindowKind::About) => {
-                let en = self.cached_opts.english_ui;
-                let edition = self.call_ext_ref(|ext| ext.edition());
-                let privacy_note = self.call_ext_ref(|ext| ext.privacy_note(en)).flatten();
-                let has_extension = self.has_extension();
-                let info = AboutInfo {
-                    has_extension,
-                    edition: if has_extension { edition } else { None },
-                    privacy_note: if has_extension { privacy_note } else { None },
-                };
-                about::view(self.about_tab, en, info)
-            }
             Some(WindowKind::Dialog) => match &self.dialog_state {
                 Some(d) => ui_dialog::view(d),
                 None => iced::widget::text("").into(),
@@ -2766,6 +2776,10 @@ impl App {
         self.close_kind(WindowKind::Dialog)
     }
 
+    fn sync_dock_presence(&self) {
+        set_dock_presence_on_main_thread(has_normal_window(self.windows.values()));
+    }
+
     fn open_or_focus(&mut self, kind: WindowKind) -> Task<Message> {
         let mut ext_task = Task::none();
         if kind == WindowKind::Main {
@@ -2778,8 +2792,11 @@ impl App {
                 self.notifying_panel_opened = false;
             }
         }
-        activate_app_on_main_thread();
         if let Some((&id, _)) = self.windows.iter().find(|(_, k)| **k == kind) {
+            if is_normal_window(kind) {
+                self.sync_dock_presence();
+                activate_app_on_main_thread();
+            }
             return Task::batch([
                 ext_task,
                 window::minimize(id, false),
@@ -2812,7 +2829,6 @@ impl App {
             WindowKind::Converter => Size::new(630.0, 625.0),
             WindowKind::Shortcuts => Size::new(560.0, 490.0),
             WindowKind::ExcludedApps => Size::new(620.0, 500.0),
-            WindowKind::About => Size::new(460.0, 500.0),
             WindowKind::Dialog => Size::new(480.0, 265.0),
             WindowKind::ModeHud => Size::new(172.0, 44.0),
         };
@@ -2829,12 +2845,19 @@ impl App {
         };
         let (id, task) = window::open(settings);
         self.windows.insert(id, kind);
+        if is_normal_window(kind) {
+            self.sync_dock_presence();
+            activate_app_on_main_thread();
+        }
         Task::batch([ext_task, task.map(Message::WindowOpened)])
     }
 
     fn close_kind(&mut self, kind: WindowKind) -> Task<Message> {
         if let Some((&id, _)) = self.windows.iter().find(|(_, k)| **k == kind) {
             self.windows.remove(&id);
+            if is_normal_window(kind) {
+                self.sync_dock_presence();
+            }
             return window::close(id);
         }
         Task::none()
@@ -2919,5 +2942,29 @@ mod tests {
             tracker.on_timeout(1, t0 + Duration::from_millis(220), true),
             TrayClickOutcome::None
         );
+    }
+
+    #[test]
+    fn dock_presence_requires_at_least_one_normal_window() {
+        assert!(!has_normal_window(&[]));
+        assert!(!has_normal_window(&[WindowKind::ModeHud]));
+
+        for kind in [
+            WindowKind::Main,
+            WindowKind::Converter,
+            WindowKind::Shortcuts,
+            WindowKind::ExcludedApps,
+            WindowKind::Dialog,
+        ] {
+            assert!(is_normal_window(kind));
+            assert!(has_normal_window(&[kind]));
+            assert!(has_normal_window(&[WindowKind::ModeHud, kind]));
+        }
+
+        assert!(!is_normal_window(WindowKind::ModeHud));
+        assert!(has_normal_window(&[
+            WindowKind::Main,
+            WindowKind::Converter
+        ]));
     }
 }

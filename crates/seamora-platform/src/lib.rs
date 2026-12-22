@@ -168,8 +168,21 @@ pub fn restart_as_admin(tray_mode: bool) -> io::Result<()> {
 pub fn configure_background_app_on_main_thread() {
     #[cfg(target_os = "macos")]
     {
-        macos::dock::set_activation_policy_accessory();
+        macos::dock::set_activation_policy(false);
         macos::hook::register_wake_observers_on_main_thread();
+    }
+}
+
+/// Show the app in the macOS Dock and Cmd+Tab (`show_in_dock = true`) or return to a
+/// menu-bar-only accessory (`show_in_dock = false`). Main thread only; no-op on other OSes.
+pub fn set_dock_presence_on_main_thread(show_in_dock: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::dock::set_activation_policy(show_in_dock);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = show_in_dock;
     }
 }
 

@@ -15,6 +15,7 @@ use seamora_core::viet::InputMethod;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
 
 use crate::app::Message;
+use crate::ui::about::{self, AboutInfo};
 use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,14 +24,20 @@ pub enum MainTab {
     General,
     Extension,
     Advanced,
+    About,
 }
 
 /// Ordered control-panel tabs shown in the main window header.
 pub fn visible_tabs(has_extension: bool) -> Vec<MainTab> {
     if has_extension {
-        vec![MainTab::General, MainTab::Extension, MainTab::Advanced]
+        vec![
+            MainTab::General,
+            MainTab::Extension,
+            MainTab::Advanced,
+            MainTab::About,
+        ]
     } else {
-        vec![MainTab::General, MainTab::Advanced]
+        vec![MainTab::General, MainTab::Advanced, MainTab::About]
     }
 }
 
@@ -79,9 +86,47 @@ impl fmt::Display for ThemeItem {
     }
 }
 
-const LETTERS: [char; 26] = [
-    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
-    'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HotkeyKeyItem(char);
+
+impl fmt::Display for HotkeyKeyItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == ' ' {
+            f.write_str("Space")
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
+}
+
+const HOTKEY_KEYS: [HotkeyKeyItem; 27] = [
+    HotkeyKeyItem(' '),
+    HotkeyKeyItem('A'),
+    HotkeyKeyItem('B'),
+    HotkeyKeyItem('C'),
+    HotkeyKeyItem('D'),
+    HotkeyKeyItem('E'),
+    HotkeyKeyItem('F'),
+    HotkeyKeyItem('G'),
+    HotkeyKeyItem('H'),
+    HotkeyKeyItem('I'),
+    HotkeyKeyItem('J'),
+    HotkeyKeyItem('K'),
+    HotkeyKeyItem('L'),
+    HotkeyKeyItem('M'),
+    HotkeyKeyItem('N'),
+    HotkeyKeyItem('O'),
+    HotkeyKeyItem('P'),
+    HotkeyKeyItem('Q'),
+    HotkeyKeyItem('R'),
+    HotkeyKeyItem('S'),
+    HotkeyKeyItem('T'),
+    HotkeyKeyItem('U'),
+    HotkeyKeyItem('V'),
+    HotkeyKeyItem('W'),
+    HotkeyKeyItem('X'),
+    HotkeyKeyItem('Y'),
+    HotkeyKeyItem('Z'),
 ];
 
 fn count_active_advanced(opts: &Options, os: TargetOs) -> usize {
@@ -142,6 +187,7 @@ pub fn hud_view(vietnamese: bool, english: bool) -> Element<'static, Message> {
 pub fn view<'a>(
     opts: &'a Options,
     extension_tab: Option<ExtensionTabView<'a>>,
+    about_info: Option<AboutInfo>,
     save_enabled: bool,
     startup_saved_notice: bool,
     active_tab: MainTab,
@@ -157,7 +203,7 @@ pub fn view<'a>(
     let os = TargetOs::current();
 
     // -------------------------------------------------------------------------
-    // Header Bar: Brand + Version | Segmented Tabs | Tools + Theme + VI/EN + About
+    // Header Bar: Brand + Version | Segmented Tabs | Tools + Theme + VI/EN
     // -------------------------------------------------------------------------
     let version_pill = container(
         text(format!("v{APP_VERSION}"))
@@ -195,6 +241,7 @@ pub fn view<'a>(
     let is_general = active_tab == MainTab::General;
     let is_extension = active_tab == MainTab::Extension;
     let is_advanced = active_tab == MainTab::Advanced;
+    let is_about = active_tab == MainTab::About;
     let adv_active_count = count_active_advanced(opts, os);
     let adv_tab_label = if adv_active_count > 0 {
         format!("{} ({adv_active_count})", t(en, "Nâng cao", "Advanced"))
@@ -239,6 +286,15 @@ pub fn view<'a>(
                 .on_press(Message::SetMainTab(MainTab::Advanced))
                 .into()
             }
+            MainTab::About => button(
+                text(t(en, "Giới thiệu", "About"))
+                    .size(12)
+                    .font(if is_about { FONT_BOLD } else { FONT_REGULAR }),
+            )
+            .padding([4, 13])
+            .style(theme::btn_segment(is_about))
+            .on_press(Message::SetMainTab(MainTab::About))
+            .into(),
         };
         nav_row = nav_row.push(btn);
     }
@@ -300,24 +356,13 @@ pub fn view<'a>(
         .padding(2)
         .style(theme::pill_track_style);
 
-    let info_btn = button(
-        container(text("i").size(13).font(FONT_BOLD))
-            .width(Length::Fixed(26.0))
-            .height(Length::Fixed(26.0))
-            .center_x(Length::Fixed(26.0))
-            .center_y(Length::Fixed(26.0)),
-    )
-    .padding(0)
-    .style(theme::btn_icon)
-    .on_press(Message::OpenAbout);
-
     let header_bar = container(
         row![
             identity,
             space::horizontal(),
             nav_tabs,
             space::horizontal(),
-            row![convert_btn, theme_picker, lang_pill, info_btn]
+            row![convert_btn, theme_picker, lang_pill]
                 .spacing(6)
                 .align_y(Alignment::Center),
         ]
@@ -484,6 +529,7 @@ pub fn view<'a>(
             None => general_tab(opts, os, en),
         },
         MainTab::Advanced => advanced_tab(opts, os, is_elevated, en),
+        MainTab::About => about::view(en, about_info.unwrap_or_default()),
     };
     body_col = body_col.push(tab_content);
 
@@ -859,13 +905,12 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         chip_shift = chip_shift.on_press(Message::ToggleHotkeyShift(!opts.hotkey.shift));
     }
 
+    let selected_key = HotkeyKeyItem(opts.hotkey.key.to_ascii_uppercase());
     let hk_key_widget: Element<'a, Message> = if hk_on {
-        pick_list(
-            LETTERS.as_slice(),
-            Some(opts.hotkey.key),
-            Message::SetHotkeyKey,
-        )
-        .width(Length::Fixed(54.0))
+        pick_list(HOTKEY_KEYS.as_slice(), Some(selected_key), |item| {
+            Message::SetHotkeyKey(item.0)
+        })
+        .width(Length::Fixed(84.0))
         .padding([4, 8])
         .text_size(12)
         .style(theme::flat_pick_list)
@@ -873,12 +918,12 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
         .into()
     } else {
         container(
-            text(opts.hotkey.key.to_string())
+            text(selected_key.to_string())
                 .size(12)
                 .color(pal.text_disabled),
         )
-        .width(Length::Fixed(54.0))
-        .center_x(Length::Fixed(54.0))
+        .width(Length::Fixed(84.0))
+        .center_x(Length::Fixed(84.0))
         .padding([4, 8])
         .style(theme::disabled_key_box_style)
         .into()
@@ -1497,4 +1542,37 @@ fn setting_toggle_row<'a>(
     )
     .padding([8, 13])
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_tabs_order_with_and_without_extension() {
+        assert_eq!(
+            visible_tabs(false),
+            vec![MainTab::General, MainTab::Advanced, MainTab::About]
+        );
+        assert_eq!(
+            visible_tabs(true),
+            vec![
+                MainTab::General,
+                MainTab::Extension,
+                MainTab::Advanced,
+                MainTab::About,
+            ]
+        );
+    }
+
+    #[test]
+    fn hotkey_keys_start_with_space_followed_by_alphabet() {
+        assert_eq!(HOTKEY_KEYS.len(), 27);
+        assert_eq!(HOTKEY_KEYS[0], HotkeyKeyItem(' '));
+        assert_eq!(HOTKEY_KEYS[0].to_string(), "Space");
+        for (idx, letter) in ('A'..='Z').enumerate() {
+            assert_eq!(HOTKEY_KEYS[idx + 1], HotkeyKeyItem(letter));
+            assert_eq!(HOTKEY_KEYS[idx + 1].to_string(), letter.to_string());
+        }
+    }
 }
