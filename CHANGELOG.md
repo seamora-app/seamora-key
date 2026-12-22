@@ -6,7 +6,7 @@ Tất cả thay đổi đáng chú ý của **CakCak** (`vn.key.seamora.app`) đ
 
 ## Chưa phát hành
 
-- Kiểu gõ mặc định là **Telex**; mặc định bật "Cho phép dùng f, z, w, j làm phụ âm đầu". Cài đặt đã lưu của người dùng cũ được giữ nguyên.
+- Kiểu gõ mặc định là **Telex**. Cài đặt đã lưu của người dùng cũ được giữ nguyên.
 - macOS: khi có cửa sổ đang mở, CakCak hiện trên Dock và trong trình chuyển ứng dụng (Cmd+Tab); đóng hết cửa sổ thì trở về chỉ còn trên thanh menu.
 - Phím tắt tùy chỉnh có thêm phím **Space** (ví dụ Ctrl + Space), kèm cảnh báo khi trùng phím tắt hệ thống.
 - Biểu tượng trên thanh menu có thêm dấu chấm than khi Secure Input đang chặn bộ gõ.

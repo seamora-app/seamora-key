@@ -21,7 +21,7 @@ Automated tests (`cargo test --workspace --release`) already cover all 25 typing
    - **macOS:** Starts directly on the Menu Bar (0 windows open, **no Dock icon**, absent from `Cmd+Tab`).
    - **Windows:** Starts directly in the System Tray (0 windows open, no taskbar button).
 2. **Single-instance guard:** Launch a second instance of `CakCak` → bilingual duplicate-instance notice appears and the second process exits cleanly.
-3. **First-run defaults:** Confirm `settings.ini` and `shortcuts.ini` are created with defaults (`Telex`, `AllowConsonantZfwj=True`, `UnicodeNfc`, `Vietnamese`, `AutoEnglish=True`, `FlexibleTone=True`, `RepeatKeyUndo=True`, `EscRestore=True`, `StartToTray=True`, `Startup=True`).
+3. **First-run defaults:** Confirm `settings.ini` and `shortcuts.ini` are created with defaults (`Telex`, `AllowConsonantZfwj=False`, `UnicodeNfc`, `Vietnamese`, `AutoEnglish=True`, `FlexibleTone=True`, `RepeatKeyUndo=True`, `EscRestore=True`, `StartToTray=True`, `Startup=True`).
 4. **True Portable Mode (P2.1):**
    - Create an empty `seamora-key.portable` file next to the binary (or run `CakCak --portable`).
    - Verify the green `Portable` pill badge appears in Control Panel and About.

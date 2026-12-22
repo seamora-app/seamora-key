@@ -1879,12 +1879,12 @@ fn p1_user_dictionary_preserves_domain_terms_and_dynamic_multiline_shortcuts() {
 }
 
 #[test]
-fn shipped_defaults_telex_with_zfwj_w_behavior() {
+fn shipped_defaults_telex_w_behavior() {
     use seamora_core::settings::Options;
 
     let defaults = Options::defaults();
     assert_eq!(defaults.method, InputMethod::Telex);
-    assert!(defaults.allow_consonant_zfwj);
+    assert!(!defaults.allow_consonant_zfwj);
     let opts = defaults.as_typing_options();
 
     let sim = |seq: &str| -> String {
@@ -1906,9 +1906,12 @@ fn shipped_defaults_telex_with_zfwj_w_behavior() {
         out
     };
 
-    assert_eq!(sim("w"), "w");
-    assert_eq!(sim("w "), "w ");
-    assert_eq!(sim("W"), "W");
+    assert_eq!(sim("w"), "ư");
+    assert_eq!(sim("W"), "Ư");
+    assert_eq!(sim("wng "), "ưng ");
+    assert_eq!(sim("for "), "for ");
+    assert_eq!(sim("was "), "was ");
+    assert_eq!(sim("fix "), "fix ");
     assert_eq!(sim("uw"), "ư");
     assert_eq!(sim("nhw"), "như");
     assert_eq!(sim("tw"), "tư");
