@@ -6,7 +6,7 @@ use seamora_core::i18n::PRODUCT_NAME;
 static PORTABLE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Initialize Portable Mode detection (P2.1).
-/// Activates when `--portable` is passed or `seamora-key.portable` exists next to the executable,
+/// Activates when `--portable` is passed or `cakcak.portable` (legacy `seamora-key.portable`) exists next to the executable,
 /// redirecting all INI files and logs to `<exe_dir>/config/`.
 pub fn init_portable_mode(cli_portable: bool) -> bool {
     PORTABLE_DIR
@@ -14,7 +14,7 @@ pub fn init_portable_mode(cli_portable: bool) -> bool {
             let exe = std::env::current_exe().ok()?;
             let dir = exe.parent()?;
             let marker = dir.join("seamora-key.portable");
-            if cli_portable || marker.exists() {
+            if cli_portable || marker.exists() || dir.join("cakcak.portable").exists() {
                 Some(dir.join("config"))
             } else {
                 None
@@ -98,15 +98,4 @@ pub fn hook_log_path() -> PathBuf {
 
 pub fn lock_file_path() -> PathBuf {
     config_dir().join(format!("{PRODUCT_NAME}.lock"))
-}
-
-/// Separate INI configuration file owned exclusively by the Pro voice module so Lite
-/// never reads, parses, or overwrites Pro voice settings when saving `settings.ini`.
-pub fn voice_config_path() -> PathBuf {
-    config_dir().join("voice.ini")
-}
-
-/// Dedicated subdirectory under the shared config directory for Pro voice runtime data/cache.
-pub fn voice_data_dir() -> PathBuf {
-    config_dir().join("voice")
 }

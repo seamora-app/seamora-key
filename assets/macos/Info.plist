@@ -7,9 +7,9 @@
 	<key>CFBundleDisplayName</key>
 	<string>CakCak</string>
 	<key>CFBundleExecutable</key>
-	<string>seamora-key</string>
+	<string>CakCak</string>
 	<key>CFBundleIconFile</key>
-	<string>seamora-key</string>
+	<string>cakcak</string>
 	<key>CFBundleIdentifier</key>
 	<string>vn.key.seamora.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

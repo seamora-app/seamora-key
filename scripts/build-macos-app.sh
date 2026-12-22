@@ -6,7 +6,6 @@ DIST="$ROOT/dist"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 MODE="dev"
-EDITION="lite"
 MAKE_DMG="false"
 DO_NOTARIZE="false"
 NOTARY_PROFILE="${NOTARY_PROFILE:-seamora-notary}"
@@ -17,35 +16,16 @@ while [[ $# -gt 0 ]]; do
     --arm64|--silicon) MODE="arm64" ;;
     --x86_64|--intel) MODE="x86_64" ;;
     --universal) MODE="universal" ;;
-    --edition)
-      shift
-      if [[ $# -eq 0 ]]; then
-        echo "ERROR: --edition requires a value (lite | pro | both)" >&2
-        exit 1
-      fi
-      EDITION="$1"
-      ;;
-    --edition=*)
-      EDITION="${1#*=}"
-      ;;
     --dmg) MAKE_DMG="true" ;;
     --notarize) DO_NOTARIZE="true" ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--dev | --arm64 | --x86_64 | --universal] [--edition lite|pro|both] [--dmg] [--notarize]" >&2
+      echo "Usage: $0 [--dev | --arm64 | --x86_64 | --universal] [--dmg] [--notarize]" >&2
       exit 1
       ;;
   esac
   shift
 done
-
-case "$EDITION" in
-  lite|pro|both) ;;
-  *)
-    echo "Unknown edition: $EDITION (expected lite, pro, or both)" >&2
-    exit 1
-    ;;
-esac
 
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$ROOT"
@@ -63,34 +43,20 @@ if [[ -z "$SIGN_ID" ]]; then
   fi
 fi
 
-build_one_edition() {
-  local ed="$1"
-  local PKG_NAME PROFILE PLIST ENTITLEMENTS VOL_PREFIX
-
-  if [[ "$ed" == "pro" ]]; then
-    PKG_NAME="seamora-key-pro"
-    PROFILE="release-pro"
-    PLIST="$ROOT/assets/macos/Info.pro.plist"
-    ENTITLEMENTS="$ROOT/assets/macos/entitlements.pro.plist"
-    VOL_PREFIX="Seamora Key Pro"
-  else
-    PKG_NAME="seamora-key"
-    PROFILE="release-lite"
-    PLIST="$ROOT/assets/macos/Info.plist"
-    ENTITLEMENTS="$ROOT/assets/macos/entitlements.plist"
-    VOL_PREFIX="CakCak"
-  fi
-
-  local APP_BUNDLE="$DIST/$PKG_NAME.app"
+build_cakcak() {
+  local PKG_NAME="cakcak" PROFILE="distribution" VOL_PREFIX="CakCak"
+  local PLIST="$ROOT/assets/macos/Info.plist"
+  local ENTITLEMENTS="$ROOT/assets/macos/entitlements.plist"
+  local APP_BUNDLE="$DIST/CakCak.app"
   local VERSION BUILD_NUMBER
   VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
   BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
 
-  echo "==> Building $PKG_NAME v$VERSION (build $BUILD_NUMBER, edition: $ed, profile: $PROFILE, mode: $MODE)..."
+  echo "==> Building $PKG_NAME v$VERSION (build $BUILD_NUMBER, profile: $PROFILE, mode: $MODE)..."
   local BIN_PATH
   if [[ "$MODE" == "universal" ]]; then
-    cargo build -p "$PKG_NAME" --profile "$PROFILE" --target aarch64-apple-darwin
-    cargo build -p "$PKG_NAME" --profile "$PROFILE" --target x86_64-apple-darwin
+    cargo build --locked -p "$PKG_NAME" --profile "$PROFILE" --target aarch64-apple-darwin
+    cargo build --locked -p "$PKG_NAME" --profile "$PROFILE" --target x86_64-apple-darwin
     mkdir -p "$DIST"
     BIN_PATH="$DIST/$PKG_NAME-universal"
     lipo -create \
@@ -98,13 +64,13 @@ build_one_edition() {
       "$TARGET_DIR/x86_64-apple-darwin/$PROFILE/$PKG_NAME" \
       -output "$BIN_PATH"
   elif [[ "$MODE" == "arm64" ]]; then
-    cargo build -p "$PKG_NAME" --profile "$PROFILE" --target aarch64-apple-darwin
+    cargo build --locked -p "$PKG_NAME" --profile "$PROFILE" --target aarch64-apple-darwin
     BIN_PATH="$TARGET_DIR/aarch64-apple-darwin/$PROFILE/$PKG_NAME"
   elif [[ "$MODE" == "x86_64" ]]; then
-    cargo build -p "$PKG_NAME" --profile "$PROFILE" --target x86_64-apple-darwin
+    cargo build --locked -p "$PKG_NAME" --profile "$PROFILE" --target x86_64-apple-darwin
     BIN_PATH="$TARGET_DIR/x86_64-apple-darwin/$PROFILE/$PKG_NAME"
   else
-    cargo build -p "$PKG_NAME" --profile "$PROFILE"
+    cargo build --locked -p "$PKG_NAME" --profile "$PROFILE"
     BIN_PATH="$TARGET_DIR/$PROFILE/$PKG_NAME"
   fi
 
@@ -126,8 +92,8 @@ build_one_edition() {
 
   rm -rf "$APP_BUNDLE"
   mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-  cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$PKG_NAME"
-  chmod +x "$APP_BUNDLE/Contents/MacOS/$PKG_NAME"
+  cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/CakCak"
+  chmod +x "$APP_BUNDLE/Contents/MacOS/CakCak"
   cp "$PLIST" "$APP_BUNDLE/Contents/Info.plist"
   cp "$ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
   iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/$PKG_NAME.icns"
@@ -147,7 +113,7 @@ build_one_edition() {
   codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
   echo "==> Built: $APP_BUNDLE"
-  shasum -a 256 "$APP_BUNDLE/Contents/MacOS/$PKG_NAME"
+  shasum -a 256 "$APP_BUNDLE/Contents/MacOS/CakCak"
 
   local DMG_OUT=""
   if [[ "$MAKE_DMG" == "true" ]]; then
@@ -204,9 +170,4 @@ build_one_edition() {
   fi
 }
 
-if [[ "$EDITION" == "both" ]]; then
-  build_one_edition "lite"
-  build_one_edition "pro"
-else
-  build_one_edition "$EDITION"
-fi
+build_cakcak

@@ -1,8 +1,15 @@
 # Changelog
 
-Tất cả thay đổi đáng chú ý của **Seamora Key** (`vn.key.seamora.app`) được ghi nhận tại đây.
+Tất cả thay đổi đáng chú ý của **CakCak** (`vn.key.seamora.app`) được ghi nhận tại đây.
 
 ---
+
+## Chưa phát hành
+
+- Đổi tên bộ gõ thành CakCak. Giữ định danh ứng dụng, cấu hình, khóa chạy đơn và đăng ký khởi động cũ.
+- Bỏ hai bản Lite/Pro và các thành phần giọng nói trong workspace bộ gõ. Gói mới chỉ chứa bộ gõ.
+- Giữ khóa INI chưa biết khi lưu. Hỗ trợ cả hai marker portable.
+- Đóng gói CakCak cho macOS và Windows. Giữ manifest lịch sử của bản 2026.12.18.
 
 ## [2026.12.18] — 2026-12-18 (Build 20261218)
 

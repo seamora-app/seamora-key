@@ -19,13 +19,7 @@ fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn task_name_for(slug: &str) -> String {
-    if slug.eq_ignore_ascii_case("seamora-key-pro") {
-        "SeamoraKeyProAutostart".to_string()
-    } else {
-        "SeamoraKeyAutostart".to_string()
-    }
-}
+const STARTUP_TASK: &str = "SeamoraKeyAutostart";
 
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -172,30 +166,20 @@ fn create_elevated_scheduled_task(task_name: &str, exe_path: &str, args: &str) -
 }
 
 /// Manages Current-User Windows Startup via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
-/// optionally removing the sibling edition's Run value when enabling so Lite & Pro never both autostart.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowsStartup {
     value_name: &'static str,
-    sibling_value_name: Option<&'static str>,
 }
 
 impl Default for WindowsStartup {
     fn default() -> Self {
         Self {
             value_name: PRODUCT_NAME,
-            sibling_value_name: None,
         }
     }
 }
 
 impl WindowsStartup {
-    pub const fn for_edition(value_name: &'static str, sibling_value_name: &'static str) -> Self {
-        Self {
-            value_name,
-            sibling_value_name: Some(sibling_value_name),
-        }
-    }
-
     fn read_value(name: &str) -> Option<String> {
         let subkey = to_wide_z(RUN_SUBKEY);
         let value_name = to_wide_z(name);
@@ -244,8 +228,7 @@ impl WindowsStartup {
 
 impl StartupAdapter for WindowsStartup {
     fn is_enabled(&self) -> bool {
-        Self::read_value(self.value_name).is_some()
-            || query_scheduled_task_exists(&task_name_for(self.value_name))
+        Self::read_value(self.value_name).is_some() || query_scheduled_task_exists(STARTUP_TASK)
     }
 
     fn set_enabled(&self, enabled: bool) -> io::Result<()> {
@@ -274,7 +257,7 @@ impl StartupAdapter for WindowsStartup {
             let command = format!("\"{}\" --tray", exe.to_string_lossy());
             let already_matches = Self::read_value(self.value_name)
                 .is_some_and(|existing| existing.eq_ignore_ascii_case(&command));
-            let write_res = if already_matches {
+            if already_matches {
                 Ok(())
             } else {
                 let wide = to_wide_z(&command);
@@ -294,14 +277,7 @@ impl StartupAdapter for WindowsStartup {
                 } else {
                     Err(io::Error::from_raw_os_error(set_rc as i32))
                 }
-            };
-            if write_res.is_ok()
-                && let Some(sibling) = self.sibling_value_name
-            {
-                let sibling_wide = to_wide_z(sibling);
-                let _ = unsafe { RegDeleteValueW(hkey, sibling_wide.as_ptr()) };
             }
-            write_res
         } else {
             let del_rc = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
             // Ignore ERROR_FILE_NOT_FOUND (2) when already absent.
@@ -317,21 +293,18 @@ impl StartupAdapter for WindowsStartup {
     }
 
     fn set_enabled_with_elevation(&self, enabled: bool, run_as_admin: bool) -> io::Result<()> {
-        let own_task = task_name_for(self.value_name);
+        let own_task = STARTUP_TASK;
         if enabled && run_as_admin {
             let exe = std::env::current_exe()?;
             let exe_str = exe.to_string_lossy();
-            if !scheduled_task_matches(&own_task, &exe_str) {
-                create_elevated_scheduled_task(&own_task, &exe_str, "--tray")?;
-            }
-            if let Some(sibling) = self.sibling_value_name {
-                delete_scheduled_task(&task_name_for(sibling));
+            if !scheduled_task_matches(own_task, &exe_str) {
+                create_elevated_scheduled_task(own_task, &exe_str, "--tray")?;
             }
             // Remove HKCU Run entry so Windows does not launch a second non-elevated instance.
             let _ = self.set_enabled(false);
             Ok(())
         } else {
-            delete_scheduled_task(&own_task);
+            delete_scheduled_task(own_task);
             self.set_enabled(enabled)
         }
     }

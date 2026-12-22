@@ -1,78 +1,56 @@
-name: seamora-key CI
+name: CakCak CI
 
 on:
   push:
     branches: [main]
   pull_request:
 
-defaults:
-  run:
-    working-directory: seamora-key
+permissions:
+  contents: read
 
 jobs:
-  check:
-    name: Format, Clippy & Lite Dependency Firewall
-    runs-on: macos-latest
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release -p seamora-core
+      - run: python3 scripts/test-packages.py
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Verify Lite dependency firewall
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --release
+      - name: Check keyboard dependencies
+        shell: bash
         run: |
-          TREE="$(cargo tree -p seamora-key)"
-          echo "$TREE" | grep -E "seamora-voice v|wgpu|naga" && { echo "ERROR: Forbidden crate found in Lite dependency graph!"; exit 1; } || true
-
-  test-core:
-    name: Core Typing & Corpus Tests (~886k assertions)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p seamora-core -p seamora-voice-api -p seamora-voice --release
-
-  build-macos:
-    name: macOS Universal Lite & Pro (.app)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - run: cargo test --workspace --release
-      - run: ./scripts/build-macos-app.sh --universal --edition both
-      - run: |
-          cd dist
-          zip -ry seamora-key-macos-universal.app.zip seamora-key.app
-          zip -ry seamora-key-pro-macos-universal.app.zip seamora-key-pro.app
+          tree="$(cargo tree --locked -p cakcak --prefix none)"
+          if grep -E '^(seamora-voice(-api)?|seamora-key-pro|wgpu|naga|cpal|tokio|reqwest) v' <<< "$tree"; then
+            echo "Unexpected keyboard dependency"
+            exit 1
+          fi
+      - name: Package universal macOS keyboard
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          ./scripts/build-macos-app.sh --universal --dmg
+      - name: Package Windows keyboard
+        if: runner.os == 'Windows'
+        run: ./scripts/build-windows.ps1 -SkipTests
       - uses: actions/upload-artifact@v4
         with:
-          name: seamora-key-macos-universal-lite
-          path: seamora-key/dist/seamora-key-macos-universal.app.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: seamora-key-macos-universal-pro
-          path: seamora-key/dist/seamora-key-pro-macos-universal.app.zip
-
-  build-windows:
-    name: Windows x86_64 Lite & Pro (.exe)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: pwsh
-        run: .\scripts\build-windows.ps1 -Edition Both
-      - uses: actions/upload-artifact@v4
-        with:
-          name: seamora-key-windows-x64-lite
+          name: cakcak-${{ matrix.os }}
+          if-no-files-found: error
           path: |
-            seamora-key/dist/seamora-key.exe
-            seamora-key/dist/seamora-key.exe@Hash.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: seamora-key-windows-x64-pro
-          path: |
-            seamora-key/dist/seamora-key-pro.exe
-            seamora-key/dist/seamora-key-pro.exe@Hash.txt
+            dist/cakcak-*-universal.dmg*
+            dist/cakcak-*-windows-*.zip*

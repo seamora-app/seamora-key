@@ -43,7 +43,7 @@ fn list_running_apps_macos() -> Vec<RunningAppInfo> {
         let Some(bundle) = app.bundleIdentifier().map(|s| s.to_string()) else {
             continue;
         };
-        if bundle == BUNDLE_ID || bundle == "vn.key.seamora.pro" {
+        if bundle == BUNDLE_ID {
             continue;
         }
         let key = bundle.to_ascii_lowercase();
@@ -209,7 +209,7 @@ fn list_running_apps_windows() -> Vec<RunningAppInfo> {
         let low = exe.to_ascii_lowercase();
         if low.is_empty()
             || low == "seamora-key.exe"
-            || low == "seamora-key-pro.exe"
+            || low == "cakcak.exe"
             || low == "applicationframehost.exe"
             || low == "explorer.exe"
         {

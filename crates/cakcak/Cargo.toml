@@ -1,16 +1,14 @@
 [package]
-name = "seamora-key-pro"
+name = "cakcak"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Seamora Key Pro — Vietnamese keyboard, encoding converter, and voice typing edition for Windows and macOS"
+description = "CakCak — Compact Vietnamese keyboard and encoding converter for Windows and macOS"
 
 [dependencies]
 seamora-app.workspace = true
-seamora-platform.workspace = true
-seamora-voice.workspace = true
 iced.workspace = true
 
 [build-dependencies]

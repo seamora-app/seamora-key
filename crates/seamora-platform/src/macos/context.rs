@@ -8,10 +8,8 @@ use seamora_core::settings::{Options, SettingsStore};
 
 use crate::traits::{DeliveryMode, SecureInputInfo};
 
-const BUNDLE_ID_PRO: &str = "vn.key.seamora.pro";
-
 fn is_own_family_bundle(bundle_id: Option<&str>) -> bool {
-    matches!(bundle_id, Some(id) if id == BUNDLE_ID || id == BUNDLE_ID_PRO)
+    matches!(bundle_id, Some(id) if id == BUNDLE_ID)
 }
 
 /// Lowercased bundle ID prefixes of inline-autocomplete / async-buffer hosts where
@@ -304,25 +302,13 @@ impl MacOsContextCache {
 
     /// Safe to call from the `CGEventTap` background thread.
     pub fn is_target_allowed(&self) -> bool {
-        if !self.is_text_injection_allowed() {
+        if self.is_own_app.load(Ordering::Acquire)
+            || self.is_excluded_app.load(Ordering::Acquire)
+            || is_secure_event_input_enabled()
+        {
             return false;
         }
         if !self.latin_input_source.load(Ordering::Acquire) {
-            return false;
-        }
-        true
-    }
-
-    /// Checks OS security & app guards for non-keyboard text injection (e.g. Pro voice typing):
-    /// blocks own app, excluded apps, and macOS Secure Event Input (password fields / Keychain).
-    pub fn is_text_injection_allowed(&self) -> bool {
-        if self.is_own_app.load(Ordering::Acquire) {
-            return false;
-        }
-        if self.is_excluded_app.load(Ordering::Acquire) {
-            return false;
-        }
-        if is_secure_event_input_enabled() {
             return false;
         }
         true

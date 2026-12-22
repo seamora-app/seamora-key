@@ -33,16 +33,11 @@ use seamora_platform::{
     PlatformInputHook, SingleInstanceGuard, activate_app_on_main_thread, check_hotkey_conflicts,
     check_permissions, configure_background_app_on_main_thread,
     configure_hud_window_on_main_thread, is_process_elevated, open_accessibility_settings,
-    open_external_url, paths, platform_startup_for, prompt_accessibility_permission,
-    restart_as_admin,
-};
-use seamora_voice_api::{
-    Edition, NoopVoiceController, VoiceController, VoiceEvent, VoicePermissionStatus, VoiceStatus,
+    open_external_url, paths, platform_startup, prompt_accessibility_permission, restart_as_admin,
 };
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
-use crate::AppConfig;
 use crate::icons;
 use crate::tray::{TrayController, TrayMenuIds};
 use crate::ui::about::AboutTab;
@@ -64,7 +59,6 @@ pub enum PlatformBridgeEvent {
     Menu(MenuEvent),
     HotKey(GlobalHotKeyEvent),
     Hook(HookEvent),
-    Voice(VoiceEvent),
     TrayClickTimeout(u64),
     HudTimeout(u64),
     #[cfg(target_os = "macos")]
@@ -79,12 +73,10 @@ struct BridgeChannel {
 static BRIDGE: OnceLock<BridgeChannel> = OnceLock::new();
 static START_SILENT: OnceLock<bool> = OnceLock::new();
 static INSTANCE_GUARD: OnceLock<Mutex<Option<SingleInstanceGuard>>> = OnceLock::new();
-static APP_CONFIG: OnceLock<Mutex<Option<AppConfig>>> = OnceLock::new();
 
-pub fn init_globals(silent: bool, guard: SingleInstanceGuard, config: AppConfig) {
+pub fn init_globals(silent: bool, guard: SingleInstanceGuard) {
     let _ = START_SILENT.set(silent);
     let _ = INSTANCE_GUARD.set(Mutex::new(Some(guard)));
-    let _ = APP_CONFIG.set(Mutex::new(Some(config)));
 
     let (tx, rx) = futures_channel::mpsc::unbounded();
     let _ = BRIDGE.set(BridgeChannel {
@@ -412,10 +404,6 @@ fn convert_rich_payload(
 }
 
 pub struct App {
-    edition: Edition,
-    voice: Arc<dyn VoiceController>,
-    voice_status: VoiceStatus,
-    voice_permission: VoicePermissionStatus,
     store: Arc<SettingsStore>,
     cached_opts: Options,
     cached_save_enabled: bool,
@@ -449,27 +437,12 @@ pub struct App {
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
-        let config = APP_CONFIG
-            .get()
-            .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
-            .unwrap_or_else(|| AppConfig {
-                edition: Edition::Lite,
-                voice: Arc::new(NoopVoiceController),
-            });
-        let edition = config.edition;
-        let voice = config.voice;
-
         let startup: Arc<dyn seamora_core::settings::StartupAdapter> = if paths::is_portable_mode()
         {
             // True Portable Mode (P2.1): keep OS Registry / Task Scheduler / LaunchAgents untouched.
             Arc::new(seamora_core::settings::MemoryStartupAdapter::new(false))
         } else {
-            platform_startup_for(
-                edition.bundle_id(),
-                edition.sibling_bundle_id(),
-                edition.binary_slug(),
-                edition.sibling_binary_slug(),
-            )
+            platform_startup()
         };
         let store = Arc::new(SettingsStore::open(paths::config_dir(), startup));
         let cur = store.current();
@@ -482,8 +455,7 @@ impl App {
         let permission = check_permissions();
         let is_elevated = is_process_elevated();
 
-        let tx_opt = bridge_tx();
-        let tx_hook = tx_opt.clone();
+        let tx_hook = bridge_tx();
         let sink: seamora_platform::traits::HookEventSink = Arc::new(move |ev| {
             if let Some(tx) = &tx_hook {
                 let _ = tx.unbounded_send(PlatformBridgeEvent::Hook(ev));
@@ -495,24 +467,8 @@ impl App {
             Err(e) => (None, false, Some(e)),
         };
 
-        if voice.is_available() {
-            let tx_voice = tx_opt;
-            let voice_sink: seamora_voice_api::VoiceEventSink = Arc::new(move |ev| {
-                if let Some(tx) = &tx_voice {
-                    let _ = tx.unbounded_send(PlatformBridgeEvent::Voice(ev));
-                }
-            });
-            let _ = voice.start(voice_sink);
-        }
-        let voice_status = voice.status();
-        let voice_permission = voice.permission_status();
-
         let cached_opts = (*cur).clone();
         let app = Self {
-            edition,
-            voice,
-            voice_status,
-            voice_permission,
             store,
             cached_opts,
             cached_save_enabled: false,
@@ -553,7 +509,7 @@ impl App {
 
     pub fn title(&self, id: window::Id) -> String {
         let en = self.store.current().english_ui;
-        let name = self.edition.display_name(en);
+        let name = seamora_core::i18n::app_name(en);
         match self.windows.get(&id) {
             Some(WindowKind::Main) => name.to_string(),
             Some(WindowKind::Converter) => {
@@ -600,13 +556,7 @@ impl App {
                 let opts = self.store.current();
                 sync_theme_palette(opts.theme_mode);
                 self.competing_imes = detect_competing_imes();
-                match TrayController::create(
-                    self.edition,
-                    &opts,
-                    self.hook_ok,
-                    self.permission,
-                    self.voice_status,
-                ) {
+                match TrayController::create(&opts, self.hook_ok, self.permission) {
                     Ok((tray, ids)) => {
                         self.tray = Some(tray);
                         self.menu_ids = Some(ids);
@@ -865,7 +815,6 @@ impl App {
             Message::RestartAsAdmin => {
                 // Explicitly drop the single-instance lock BEFORE relaunching elevated so the
                 // elevated process never races against our still-open Win32 mutex handle.
-                self.voice.shutdown();
                 self.hotkey_manager.take();
                 self.hook.take();
                 if let Some(m) = INSTANCE_GUARD.get()
@@ -958,7 +907,6 @@ impl App {
             Message::CloseConverter => self.close_kind(WindowKind::Converter),
             Message::HideToTray => self.close_kind(WindowKind::Main),
             Message::ExitApp => {
-                self.voice.shutdown();
                 self.tray.take();
                 self.hotkey_manager.take();
                 self.hook.take();
@@ -1447,7 +1395,6 @@ impl App {
         };
         match self.windows.get(&id) {
             Some(WindowKind::Main) => main_window::view(
-                self.edition,
                 &self.cached_opts,
                 self.cached_save_enabled,
                 self.startup_saved_notice,
@@ -1457,8 +1404,6 @@ impl App {
                 self.secure_input_blocker.as_ref(),
                 active_imes,
                 self.is_elevated,
-                self.voice_status,
-                self.voice_permission,
                 self.hook_error.as_deref(),
             ),
             Some(WindowKind::Converter) => ui_converter::view(
@@ -1478,9 +1423,7 @@ impl App {
                 &self.recent_esc_words,
                 self.cached_opts.english_ui,
             ),
-            Some(WindowKind::About) => {
-                about::view(self.edition, self.about_tab, self.cached_opts.english_ui)
-            }
+            Some(WindowKind::About) => about::view(self.about_tab, self.cached_opts.english_ui),
             Some(WindowKind::Dialog) => match &self.dialog_state {
                 Some(d) => ui_dialog::view(d),
                 None => iced::widget::text("").into(),
@@ -1518,7 +1461,6 @@ impl App {
                 self.active_app_excluded.as_deref(),
                 self.elevation_required_app.as_deref(),
                 self.secure_input_blocker.as_ref(),
-                self.voice_status,
             );
         }
     }
@@ -1630,34 +1572,6 @@ impl App {
                     Task::none()
                 }
             }
-            PlatformBridgeEvent::Voice(voice_ev) => match voice_ev {
-                VoiceEvent::StatusChanged(status) => {
-                    self.voice_status = status;
-                    self.refresh_tray();
-                    Task::none()
-                }
-                VoiceEvent::PermissionChanged(perm) => {
-                    self.voice_permission = perm;
-                    self.refresh_tray();
-                    Task::none()
-                }
-                VoiceEvent::TextReady(text) => {
-                    if let Some(hook) = &self.hook
-                        && hook.inject_text(&text).is_err()
-                    {
-                        let en = self.store.current().english_ui;
-                        self.hook_error =
-                            Some(injection_failed_notice(TargetOs::current(), en).to_string());
-                    }
-                    Task::none()
-                }
-                VoiceEvent::Error(err) => {
-                    self.voice_status = VoiceStatus::Error;
-                    self.hook_error = Some(err);
-                    self.refresh_tray();
-                    Task::none()
-                }
-            },
             PlatformBridgeEvent::Hook(hook_ev) => match hook_ev {
                 HookEvent::ModeToggled => {
                     self.tray_clicks.on_external_mode_change();
@@ -1765,11 +1679,6 @@ impl App {
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
                     self.show_mode_hud_if_enabled()
-                } else if ids.voice.as_ref().is_some_and(|id| *id == menu_ev.id) {
-                    if self.edition.is_pro() {
-                        self.main_tab = MainTab::Voice;
-                    }
-                    self.open_or_focus(WindowKind::Main)
                 } else if menu_ev.id == ids.show {
                     self.open_or_focus(WindowKind::Main)
                 } else if menu_ev.id == ids.convert {

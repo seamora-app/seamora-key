@@ -4,7 +4,6 @@ use seamora_core::i18n::{
     APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_VERSION, APP_WEBSITE,
     about_description, t,
 };
-use seamora_voice_api::Edition;
 
 use crate::app::Message;
 use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR};
@@ -19,22 +18,18 @@ pub enum AboutTab {
 
 const MAILTO_EMAIL: &str = "mailto:connect@seamora.app";
 
-pub fn view(edition: Edition, tab: AboutTab, english: bool) -> Element<'static, Message> {
+pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
     let pal = theme::p();
     let version_pill = container(
-        text(if edition.is_pro() {
-            format!("v{APP_VERSION} · Pro")
-        } else {
-            format!("v{APP_VERSION}")
-        })
-        .size(11)
-        .color(pal.text_muted),
+        text(format!("v{APP_VERSION}"))
+            .size(11)
+            .color(pal.text_muted),
     )
     .padding([2, 8])
     .style(theme::version_pill_style);
 
     let mut title_row = row![
-        text(edition.display_name(english))
+        text(seamora_core::i18n::app_name(english))
             .size(18)
             .font(FONT_BOLD)
             .color(pal.text_primary),
@@ -236,11 +231,6 @@ fn introduction_content(english: bool) -> Element<'static, Message> {
                 english,
                 "• Đa nền tảng: Hiện hỗ trợ Windows và macOS (Apple Silicon & Intel), dự kiến mở rộng sang Linux trong thời gian tới.",
                 "• Cross-platform: Currently supports Windows and macOS (Apple Silicon & Intel), with Linux support planned for upcoming releases.",
-            ),
-            t(
-                english,
-                "• Nhập liệu bằng giọng nói: Định hướng bổ sung khả năng nhập liệu bằng giọng nói thay vì chỉ gõ phím, tiếp tục tinh thần nhập liệu liền mạch.",
-                "• Voice input: Future releases aim to add voice dictation alongside or instead of typing, extending the seamless input experience.",
             ),
         ]),
     ])

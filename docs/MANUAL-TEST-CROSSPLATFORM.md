@@ -1,6 +1,6 @@
-# seamora-key — Cross-Platform Manual Test Checklist
+# CakCak — Cross-Platform Manual Test Checklist
 
-Use this checklist to verify `seamora-key` (`vn.key.seamora.app`, Lite & Pro) on real **macOS** and **Windows** desktops.
+Use this checklist to verify `CakCak` (`vn.key.seamora.app`) on real **macOS** and **Windows** desktops.
 Automated tests (`cargo test --workspace --release`) already cover all 25 typing rules, ~886k corpus assertions, 7-charset live & batch encoding conversion, RTF/HTML rich-text preservation, Vietnamese accounting amount-to-words, hotkey parsing/conflict tables, settings/dictionary persistence, and `HookProcessor` state machine logic.
 
 ---
@@ -17,13 +17,13 @@ Automated tests (`cargo test --workspace --release`) already cover all 25 typing
 
 ## 1. Startup, Single-Instance, Portable Mode & Resource Budget
 
-1. **Normal tray launch (`seamora-key --tray`):**
+1. **Normal tray launch (`CakCak --tray`):**
    - **macOS:** Starts directly on the Menu Bar (0 windows open, **no Dock icon**, absent from `Cmd+Tab`).
    - **Windows:** Starts directly in the System Tray (0 windows open, no taskbar button).
-2. **Single-instance guard:** Launch a second instance of `seamora-key` → bilingual duplicate-instance notice appears and the second process exits cleanly.
+2. **Single-instance guard:** Launch a second instance of `CakCak` → bilingual duplicate-instance notice appears and the second process exits cleanly.
 3. **First-run defaults:** Confirm `settings.ini` and `shortcuts.ini` are created with defaults (`SimpleTelex`, `UnicodeNfc`, `Vietnamese`, `AutoEnglish=True`, `FlexibleTone=True`, `RepeatKeyUndo=True`, `EscRestore=True`, `StartToTray=True`, `Startup=True`).
 4. **True Portable Mode (P2.1):**
-   - Create an empty `seamora-key.portable` file next to the binary (or run `seamora-key --portable`).
+   - Create an empty `seamora-key.portable` file next to the binary (or run `CakCak --portable`).
    - Verify the green `Portable` pill badge appears in Control Panel and About.
    - Save settings & shortcuts → verify all files (`settings.ini`, `shortcuts.ini`, `excluded_apps.ini`, `app_profiles.ini`, `user_english.txt`, `hook.log`) are stored strictly inside `<exe_dir>/config/` with zero writes to `%LOCALAPPDATA%` / `~/Library/Application Support`.
 5. **Idle resource budget:** When hidden to tray/menu bar, confirm 0 open windows, RSS ≤ 20 MB, and idle CPU ~0%.
@@ -33,7 +33,7 @@ Automated tests (`cargo test --workspace --release`) already cover all 25 typing
 ## 2. macOS Permissions, Sleep/Wake, Secure Input & IME Conflict Diagnostics (P1.3)
 
 1. **Accessibility permission flow:**
-   - Launch `seamora-key.app` **before** granting Accessibility permission → Control Panel opens automatically with red Accessibility banner (`Open System Settings` / `Recheck`), no crash.
+   - Launch `CakCak.app` **before** granting Accessibility permission → Control Panel opens automatically with red Accessibility banner (`Open System Settings` / `Recheck`), no crash.
    - Grant Accessibility in **Privacy & Security → Accessibility** → within 1–2 seconds the banner clears and Vietnamese typing works **without restarting**.
 2. **Sleep/Wake & Screen Lock recovery:**
    - Lock the Mac (`Ctrl+Cmd+Q`) or close/reopen the MacBook lid (sleep/wake).
@@ -142,3 +142,10 @@ Type the core suite in each app:
    - Click symbols in the 16-symbol grid (`₫`, `°`, `±`, `²`, `³`, `×`, `÷`, `—`, `≤`, `≥`, `≠`, `→`, …) → confirms immediate clipboard copy.
 4. **About & Manual Update Check (P2.4):**
    - Open About (`i`), verify version, edition badge, and click **Check for updates…** → opens browser to `https://seamora.app/releases?v=...` only on explicit click (0 background network traffic).
+
+
+## Keyboard upgrade
+
+- Install over a previous keyboard build with autostart on, then repeat with it off. Verify the path, shortcuts, personal dictionary, exclusions, app rules and single-instance behavior.
+- Verify that a separate login item remains unchanged. Check both portable markers independently. Portable startup must not modify OS login entries.
+- Verify CakCak has no microphone prompt, voice menu or voice configuration writes. Test the signed macOS upgrade with Accessibility already granted and with access revoked.

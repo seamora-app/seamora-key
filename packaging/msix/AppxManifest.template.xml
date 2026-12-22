@@ -13,7 +13,7 @@
       ProcessorArchitecture="{{ARCH}}" />
 
   <Properties>
-    <DisplayName>Seamora Key</DisplayName>
+    <DisplayName>CakCak</DisplayName>
     <PublisherDisplayName>Seamora</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -31,10 +31,10 @@
   <Applications>
     <Application
         Id="SeamoraKey"
-        Executable="seamora-key.exe"
+        Executable="CakCak.exe"
         EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-          DisplayName="Seamora Key"
+          DisplayName="CakCak"
           Description="Bộ gõ tiếng Việt và công cụ chuyển mã văn bản nhỏ gọn, nhanh viết bằng Rust."
           BackgroundColor="transparent"
           Square150x150Logo="Assets\Square150x150Logo.png"
@@ -47,12 +47,12 @@
       <Extensions>
         <desktop:Extension
             Category="windows.startupTask"
-            Executable="seamora-key.exe"
+            Executable="CakCak.exe"
             EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask
               TaskId="SeamoraKeyStartup"
               Enabled="false"
-              DisplayName="Seamora Key" />
+              DisplayName="CakCak" />
         </desktop:Extension>
       </Extensions>
     </Application>

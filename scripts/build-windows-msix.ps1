@@ -1,7 +1,7 @@
 param(
     [string]$Version = "2026.12.18.0",
-    [string]$X64Exe = "dist\seamora-key.exe",
-    [string]$Arm64Exe = "dist\seamora-key-arm64.exe",
+    [string]$X64Exe = "dist\CakCak.exe",
+    [string]$Arm64Exe = "dist\CakCak-arm64.exe",
     [string]$OutDir = "dist\msix"
 )
 
@@ -37,7 +37,7 @@ try {
         }
         $Dir = Join-Path $StageRoot $Arch
         New-Item -ItemType Directory -Force -Path (Join-Path $Dir "Assets") | Out-Null
-        Copy-Item -Force $ExePath (Join-Path $Dir "seamora-key.exe")
+        Copy-Item -Force $ExePath (Join-Path $Dir "CakCak.exe")
         Copy-Item -Force (Join-Path $Root "LICENSE") (Join-Path $Dir "LICENSE")
         Copy-Item -Force (Join-Path $AssetsSrc "*") (Join-Path $Dir "Assets\")
 
@@ -56,7 +56,7 @@ try {
         & $MakePri new /pr $Dir /cf $PriCfg /mn $ManifestPath /of (Join-Path $Dir "resources.pri") /o | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "makepri new failed for $Arch" }
 
-        $OutMsix = Join-Path $OutFull "SeamoraKey_${Version}_${Arch}.msix"
+        $OutMsix = Join-Path $OutFull "CakCak_${Version}_${Arch}.msix"
         & $MakeAppx pack /d $Dir /p $OutMsix /o /v | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed for $Arch" }
         return $OutMsix
@@ -77,7 +77,7 @@ try {
     $MapPath = Join-Path $StageRoot "bundle.map"
     [System.IO.File]::WriteAllLines($MapPath, $MapLines, (New-Object System.Text.UTF8Encoding($false)))
 
-    $BundleOut = Join-Path $OutFull "seamora-key-$Version.msixbundle"
+    $BundleOut = Join-Path $OutFull "cakcak-$Version.msixbundle"
     & $MakeAppx bundle /f $MapPath /p $BundleOut /o /v | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "makeappx bundle failed" }
 

@@ -21,9 +21,7 @@ use seamora_core::hotkey::{HotkeySpec, TargetOs};
 use seamora_core::os_hotkeys::{HotkeyAdvice, MacOsHotkeys, WindowsHotkeys};
 use seamora_core::settings::{SettingsStore, StartupAdapter};
 
-use crate::traits::{
-    HookEventSink, PermissionStatus, SecureInputInfo, TextInjectError, TextInjector,
-};
+use crate::traits::{HookEventSink, PermissionStatus, SecureInputInfo};
 
 /// Cross-platform single-instance lock guard.
 pub struct SingleInstanceGuard {
@@ -54,7 +52,7 @@ impl SingleInstanceGuard {
     }
 }
 
-/// Platform startup registration adapter for the current OS (default Lite identity).
+/// Platform startup registration adapter for the current OS.
 pub fn platform_startup() -> Arc<dyn StartupAdapter> {
     #[cfg(target_os = "macos")]
     {
@@ -66,42 +64,6 @@ pub fn platform_startup() -> Arc<dyn StartupAdapter> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Arc::new(seamora_core::settings::MemoryStartupAdapter::new(false))
-    }
-}
-
-/// Edition-aware startup registration adapter that cleanly disables the sibling edition's
-/// autostart entry when enabling this edition (preventing Lite & Pro from both launching at login).
-pub fn platform_startup_for(
-    bundle_id: &'static str,
-    sibling_bundle_id: &'static str,
-    binary_slug: &'static str,
-    sibling_binary_slug: &'static str,
-) -> Arc<dyn StartupAdapter> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (binary_slug, sibling_binary_slug);
-        Arc::new(macos::startup::MacOsStartup::for_edition(
-            bundle_id,
-            sibling_bundle_id,
-        ))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = (bundle_id, sibling_bundle_id);
-        Arc::new(windows::startup::WindowsStartup::for_edition(
-            binary_slug,
-            sibling_binary_slug,
-        ))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (
-            bundle_id,
-            sibling_bundle_id,
-            binary_slug,
-            sibling_binary_slug,
-        );
         Arc::new(seamora_core::settings::MemoryStartupAdapter::new(false))
     }
 }
@@ -317,29 +279,5 @@ impl PlatformInputHook {
         {
             None
         }
-    }
-
-    /// Inject finalized Unicode text into the active app using OS security guards and resetting
-    /// any in-progress keyboard typing word buffer.
-    pub fn inject_text(&self, text: &str) -> Result<(), TextInjectError> {
-        #[cfg(target_os = "macos")]
-        {
-            self.hook.inject_text(&self.app_ctx, text)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hook.inject_text(text)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            let _ = text;
-            Err(TextInjectError::NotRunning)
-        }
-    }
-}
-
-impl TextInjector for PlatformInputHook {
-    fn inject_text(&self, text: &str) -> Result<(), TextInjectError> {
-        PlatformInputHook::inject_text(self, text)
     }
 }

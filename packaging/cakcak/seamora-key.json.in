@@ -1,0 +1,29 @@
+{
+  "version": "@VERSION@",
+  "description": "Lightweight, fast Vietnamese typing engine (Telex/VNI) and RTF/HTML encoding converter written in Rust.",
+  "homepage": "https://seamora.app",
+  "license": "GPL-3.0-or-later",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/seamora-app/seamora-key/releases/download/cakcak-@VERSION@/cakcak-@VERSION@-windows-x64.zip",
+      "hash": "@WIN_X64@"
+    },
+    "arm64": {
+      "url": "https://github.com/seamora-app/seamora-key/releases/download/cakcak-@VERSION@/cakcak-@VERSION@-windows-arm64.zip",
+      "hash": "@WIN_ARM64@"
+    }
+  },
+  "bin": "CakCak.exe",
+  "shortcuts": [
+    [
+      "CakCak.exe",
+      "CakCak"
+    ]
+  ],
+  "persist": [
+    "config"
+  ],
+  "post_install": [
+    "New-Item -ItemType File -Force -Path \"$dir\\seamora-key.portable\" | Out-Null"
+  ]
+}

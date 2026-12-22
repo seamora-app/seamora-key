@@ -2,12 +2,9 @@
 resolver = "3"
 members = [
     "crates/seamora-core",
-    "crates/seamora-voice-api",
     "crates/seamora-platform",
     "crates/seamora-app",
-    "crates/seamora-voice",
-    "crates/seamora-key",
-    "crates/seamora-key-pro",
+    "crates/cakcak",
 ]
 
 [workspace.package]
@@ -19,10 +16,8 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 seamora-core = { path = "crates/seamora-core" }
-seamora-voice-api = { path = "crates/seamora-voice-api" }
 seamora-platform = { path = "crates/seamora-platform" }
 seamora-app = { path = "crates/seamora-app" }
-seamora-voice = { path = "crates/seamora-voice" }
 unicode-normalization = "0.1"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool", "crisp", "advanced-shaping", "canvas"] }
 tray-icon = "0.28"
@@ -47,8 +42,7 @@ codegen-units = 1
 strip = "symbols"
 panic = "unwind"
 
-# Profile 1: Lite edition — aggressively minimized bundle size while keeping core typing hot-path at O3.
-[profile.release-lite]
+[profile.distribution]
 inherits = "release"
 opt-level = "s"
 lto = "fat"
@@ -56,14 +50,5 @@ codegen-units = 1
 strip = "symbols"
 panic = "unwind"
 
-[profile.release-lite.package.seamora-core]
+[profile.distribution.package.seamora-core]
 opt-level = 3
-
-# Profile 2: Pro edition — tuned for low-latency runtime throughput and voice extension modules.
-[profile.release-pro]
-inherits = "release"
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-panic = "unwind"

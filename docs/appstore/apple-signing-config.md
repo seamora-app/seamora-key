@@ -73,11 +73,11 @@ xcrun notarytool history --keychain-profile "seamora-notary"
 ### Kiểm tra sau khi ký & công chứng
 
 ```bash
-codesign --verify --deep --strict --verbose=2 dist/seamora-key.app
-xcrun stapler validate dist/seamora-key.app
-xcrun stapler validate dist/seamora-key-<VERSION>-universal.dmg
-spctl --assess -vv --type execute dist/seamora-key.app
-spctl --assess -vv --type open --context context:primary-signature dist/seamora-key-<VERSION>-universal.dmg
+codesign --verify --deep --strict --verbose=2 dist/CakCak.app
+xcrun stapler validate dist/CakCak.app
+xcrun stapler validate dist/cakcak-<VERSION>-universal.dmg
+spctl --assess -vv --type execute dist/CakCak.app
+spctl --assess -vv --type open --context context:primary-signature dist/cakcak-<VERSION>-universal.dmg
 ```
 
 ### Khôi phục cấu hình trên máy Mac mới (hoặc CI Runner)

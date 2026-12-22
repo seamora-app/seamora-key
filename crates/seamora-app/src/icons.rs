@@ -34,10 +34,6 @@ const MENU_CONVERT_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_
 const MENU_CLIPBOARD_PNG: &[u8] =
     include_bytes!("../../../assets/icons/menu/menu_clipboard_36.png");
 #[cfg(target_os = "macos")]
-const MENU_MIC_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_mic_36.png");
-#[cfg(target_os = "macos")]
-const MENU_MIC_STOP_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_mic_stop_36.png");
-#[cfg(target_os = "macos")]
 const MENU_SHIELD_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_shield_36.png");
 #[cfg(target_os = "macos")]
 const MENU_EXIT_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_exit_36.png");
@@ -52,10 +48,6 @@ const MENU_PANEL_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_pa
 const MENU_CONVERT_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_convert.png");
 #[cfg(not(target_os = "macos"))]
 const MENU_CLIPBOARD_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_clipboard.png");
-#[cfg(not(target_os = "macos"))]
-const MENU_MIC_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_mic.png");
-#[cfg(not(target_os = "macos"))]
-const MENU_MIC_STOP_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_mic_stop.png");
 #[cfg(not(target_os = "macos"))]
 const MENU_EXIT_PNG: &[u8] = include_bytes!("../../../assets/icons/menu/menu_exit.png");
 
@@ -299,8 +291,6 @@ pub fn window_icon() -> Option<iced::window::Icon> {
 pub struct MenuIcons {
     pub flag_vn: tray_icon::menu::Icon,
     pub flag_en: tray_icon::menu::Icon,
-    pub mic: tray_icon::menu::Icon,
-    pub mic_stop: tray_icon::menu::Icon,
     pub panel: tray_icon::menu::Icon,
     pub convert: tray_icon::menu::Icon,
     pub clipboard: tray_icon::menu::Icon,
@@ -352,8 +342,6 @@ pub fn menu_icons() -> MenuIcons {
     MenuIcons {
         flag_vn: menu_rgba_icon(MENU_FLAG_VN_PNG),
         flag_en: menu_rgba_icon(MENU_FLAG_EN_PNG),
-        mic: menu_action_icon(MENU_MIC_PNG),
-        mic_stop: menu_tinted_icon(MENU_MIC_STOP_PNG, [0xDC, 0x26, 0x26]),
         panel: menu_action_icon(MENU_PANEL_PNG),
         convert: menu_action_icon(MENU_CONVERT_PNG),
         clipboard: menu_action_icon(MENU_CLIPBOARD_PNG),
@@ -371,8 +359,6 @@ pub fn menu_icons() -> MenuIcons {
 pub struct WinMenuBitmaps {
     pub flag_vn: seamora_platform::windows::tray_menu::WinMenuBitmap,
     pub flag_en: seamora_platform::windows::tray_menu::WinMenuBitmap,
-    pub mic: seamora_platform::windows::tray_menu::WinMenuBitmap,
-    pub mic_stop: seamora_platform::windows::tray_menu::WinMenuBitmap,
     pub panel: seamora_platform::windows::tray_menu::WinMenuBitmap,
     pub convert: seamora_platform::windows::tray_menu::WinMenuBitmap,
     pub clipboard: seamora_platform::windows::tray_menu::WinMenuBitmap,
@@ -411,8 +397,6 @@ pub fn win_menu_bitmaps() -> WinMenuBitmaps {
     WinMenuBitmaps {
         flag_vn: win_menu_bitmap(MENU_FLAG_VN_PNG, None, size),
         flag_en: win_menu_bitmap(MENU_FLAG_EN_PNG, None, size),
-        mic: win_menu_bitmap(MENU_MIC_PNG, slate, size),
-        mic_stop: win_menu_bitmap(MENU_MIC_STOP_PNG, Some([0xDC, 0x26, 0x26]), size),
         panel: win_menu_bitmap(MENU_PANEL_PNG, slate, size),
         convert: win_menu_bitmap(MENU_CONVERT_PNG, slate, size),
         clipboard: win_menu_bitmap(MENU_CLIPBOARD_PNG, slate, size),
@@ -483,16 +467,6 @@ mod tests {
             (
                 "clipboard",
                 MENU_CLIPBOARD_PNG,
-                if cfg!(target_os = "macos") { 36 } else { 32 },
-            ),
-            (
-                "mic",
-                MENU_MIC_PNG,
-                if cfg!(target_os = "macos") { 36 } else { 32 },
-            ),
-            (
-                "mic_stop",
-                MENU_MIC_STOP_PNG,
                 if cfg!(target_os = "macos") { 36 } else { 32 },
             ),
             #[cfg(target_os = "macos")]

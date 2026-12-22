@@ -1,7 +1,6 @@
 use seamora_core::i18n::t;
 use seamora_core::settings::Options;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
-use seamora_voice_api::{Edition, VoiceStatus};
 use tray_icon::menu::{IconMenuItem, Menu, MenuId, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -24,7 +23,6 @@ fn set_menu_action_icon(item: &IconMenuItem, icon: tray_icon::menu::Icon) {
 
 pub struct TrayMenuIds {
     pub toggle: MenuId,
-    pub voice: Option<MenuId>,
     pub show: MenuId,
     pub convert: MenuId,
     pub quick_convert: MenuId,
@@ -34,7 +32,6 @@ pub struct TrayMenuIds {
 
 /// Owns the native system tray / macOS menu bar icon and its bilingual context menu.
 pub struct TrayController {
-    edition: Edition,
     tray: TrayIcon,
     viet_icon: Icon,
     eng_icon: Icon,
@@ -59,10 +56,7 @@ pub struct TrayController {
     win_menu_bitmaps: WinMenuBitmaps,
     #[cfg(target_os = "windows")]
     win_pos_toggle: u32,
-    #[cfg(target_os = "windows")]
-    win_pos_voice: Option<u32>,
     toggle_item: IconMenuItem,
-    voice_item: Option<IconMenuItem>,
     show_item: IconMenuItem,
     convert_item: IconMenuItem,
     quick_convert_item: IconMenuItem,
@@ -73,11 +67,9 @@ pub struct TrayController {
 
 impl TrayController {
     pub fn create(
-        edition: Edition,
         opts: &Options,
         hook_ok: bool,
         permission: PermissionStatus,
-        voice_status: VoiceStatus,
     ) -> Result<(Self, TrayMenuIds), String> {
         let viet_icon = icons::vn_tray_icon();
         let eng_icon = icons::en_tray_icon();
@@ -99,9 +91,6 @@ impl TrayController {
         let win_menu_bitmaps = icons::win_menu_bitmaps();
 
         let toggle_item = IconMenuItem::new("", true, None, None);
-        let voice_item = edition
-            .is_pro()
-            .then(|| IconMenuItem::new("", true, None, None));
         let show_item = IconMenuItem::new("", true, None, None);
         let convert_item = IconMenuItem::new("", true, None, None);
         let quick_convert_item = IconMenuItem::new("", true, None, None);
@@ -119,7 +108,6 @@ impl TrayController {
 
         let ids = TrayMenuIds {
             toggle: toggle_item.id().clone(),
-            voice: voice_item.as_ref().map(|item| item.id().clone()),
             show: show_item.id().clone(),
             convert: convert_item.id().clone(),
             quick_convert: quick_convert_item.id().clone(),
@@ -132,9 +120,6 @@ impl TrayController {
 
         let menu = Menu::new();
         menu.append(&toggle_item).map_err(|e| e.to_string())?;
-        if let Some(ref item) = voice_item {
-            menu.append(item).map_err(|e| e.to_string())?;
-        }
         menu.append(&show_item).map_err(|e| e.to_string())?;
         menu.append(&convert_item).map_err(|e| e.to_string())?;
         menu.append(&quick_convert_item)
@@ -160,17 +145,13 @@ impl TrayController {
         // Windows HiDPI menu icons: attach native DPI-scaled PARGB32 `HBITMAP`s directly to the
         // `HMENU` (`SM_CXSMICON × SM_CYSMICON`) instead of `muda`'s hardcoded 16×16 bitmaps.
         #[cfg(target_os = "windows")]
-        let (win_hmenu, win_pos_toggle, win_pos_voice) = {
+        let (win_hmenu, win_pos_toggle) = {
             use seamora_platform::windows::tray_menu::set_hmenu_item_bitmap;
             use tray_icon::menu::ContextMenu;
 
             let hmenu = menu.hpopupmenu();
             let pos_toggle = 0u32;
-            let (pos_voice, base) = if voice_item.is_some() {
-                (Some(1u32), 2u32)
-            } else {
-                (None, 1u32)
-            };
+            let base = 1u32;
             unsafe {
                 set_hmenu_item_bitmap(hmenu, base, &win_menu_bitmaps.panel);
                 set_hmenu_item_bitmap(hmenu, base + 1, &win_menu_bitmaps.convert);
@@ -178,7 +159,7 @@ impl TrayController {
                 // base + 3 is the separator item
                 set_hmenu_item_bitmap(hmenu, base + 4, &win_menu_bitmaps.exit);
             }
-            (hmenu, pos_toggle, pos_voice)
+            (hmenu, pos_toggle)
         };
 
         #[cfg(target_os = "macos")]
@@ -202,12 +183,12 @@ impl TrayController {
         };
 
         let mut builder = TrayIconBuilder::new()
-            .with_id(format!("{}-tray", edition.binary_slug()))
+            .with_id(format!("{}-tray", seamora_core::i18n::PRODUCT_NAME))
             .with_menu(Box::new(menu))
-            .with_tooltip(edition.display_name(opts.english_ui))
+            .with_tooltip(seamora_core::i18n::app_name(opts.english_ui))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
-            .with_autosave_name(format!("{}.tray", edition.bundle_id()));
+            .with_autosave_name(format!("{}.tray", seamora_core::i18n::BUNDLE_ID));
         #[cfg(target_os = "macos")]
         {
             builder = if opts.monochrome_tray_icon {
@@ -223,7 +204,6 @@ impl TrayController {
         let tray = builder.build().map_err(|e| e.to_string())?;
 
         let ctrl = Self {
-            edition,
             tray,
             viet_icon,
             eng_icon,
@@ -247,10 +227,7 @@ impl TrayController {
             win_menu_bitmaps,
             #[cfg(target_os = "windows")]
             win_pos_toggle,
-            #[cfg(target_os = "windows")]
-            win_pos_voice,
             toggle_item,
-            voice_item,
             show_item,
             convert_item,
             quick_convert_item,
@@ -258,7 +235,7 @@ impl TrayController {
             secure_input_help_item,
             exit_item,
         };
-        ctrl.refresh(opts, hook_ok, permission, None, None, None, voice_status);
+        ctrl.refresh(opts, hook_ok, permission, None, None, None);
         Ok((ctrl, ids))
     }
 
@@ -271,7 +248,6 @@ impl TrayController {
         excluded_app: Option<&str>,
         elevation_app: Option<&str>,
         secure_input_blocker: Option<&SecureInputInfo>,
-        voice_status: VoiceStatus,
     ) {
         let en = opts.english_ui;
         #[cfg(target_os = "macos")]
@@ -325,8 +301,6 @@ impl TrayController {
             format!(" ({}: {app})", t(en, "cần quyền Admin", "Admin required"))
         } else if let Some(app) = excluded_app {
             format!(" ({}: {app})", t(en, "loại trừ", "excluded"))
-        } else if voice_status == VoiceStatus::Listening {
-            format!(" ({})", t(en, "đang nghe", "listening"))
         } else {
             String::new()
         };
@@ -337,7 +311,7 @@ impl TrayController {
         };
         let tooltip = format!(
             "{} — {mode_text}{status_suffix}",
-            self.edition.display_name(en)
+            seamora_core::i18n::app_name(en)
         );
         let _ = self.tray.set_tooltip(Some(tooltip));
 
@@ -364,32 +338,6 @@ impl TrayController {
                 self.win_pos_toggle,
                 bmp,
             );
-        }
-        if let Some(ref item) = self.voice_item {
-            let label = match voice_status {
-                VoiceStatus::Listening => t(en, "Dừng nhập bằng giọng nói", "Stop voice typing"),
-                _ => t(en, "Nhập liệu bằng giọng nói…", "Voice typing…"),
-            };
-            item.set_text(label);
-            #[cfg(not(target_os = "windows"))]
-            match voice_status {
-                VoiceStatus::Listening => item.set_icon(Some(self.menu_icons.mic_stop.clone())),
-                _ => set_menu_action_icon(item, self.menu_icons.mic.clone()),
-            }
-            #[cfg(target_os = "windows")]
-            if let Some(pos) = self.win_pos_voice {
-                let bmp = match voice_status {
-                    VoiceStatus::Listening => &self.win_menu_bitmaps.mic_stop,
-                    _ => &self.win_menu_bitmaps.mic,
-                };
-                unsafe {
-                    seamora_platform::windows::tray_menu::set_hmenu_item_bitmap(
-                        self.win_hmenu,
-                        pos,
-                        bmp,
-                    );
-                }
-            }
         }
         self.show_item
             .set_text(t(en, "Bảng điều khiển…", "Control panel…"));

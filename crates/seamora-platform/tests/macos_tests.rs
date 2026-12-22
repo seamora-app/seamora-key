@@ -142,63 +142,18 @@ fn delivery_mode_matches_browsers_and_keeps_safari_webapps_direct() {
 }
 
 #[test]
-fn macos_startup_handoff_removes_sibling_edition_plist() {
+fn keyboard_startup_leaves_other_agents_untouched() {
     use seamora_platform::macos::startup::MacOsStartup;
-    use seamora_platform::paths;
-
-    let dir = std::env::temp_dir().join(format!("seamora-launch-agents-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let lite = MacOsStartup::for_edition("vn.key.seamora.app", "vn.key.seamora.pro");
-    let pro = MacOsStartup::for_edition("vn.key.seamora.pro", "vn.key.seamora.app");
-
-    lite.set_enabled_in(
-        &dir,
-        "/Applications/seamora-key.app/Contents/MacOS/seamora-key",
-        true,
-    )
-    .unwrap();
-    assert!(lite.is_enabled_in(&dir));
-    assert!(!pro.is_enabled_in(&dir));
-
-    // Enabling Pro automatically hands off autostart by removing Lite's LaunchAgent plist.
-    pro.set_enabled_in(
-        &dir,
-        "/Applications/seamora-key-pro.app/Contents/MacOS/seamora-key-pro",
-        true,
-    )
-    .unwrap();
-    assert!(pro.is_enabled_in(&dir));
-    assert!(!lite.is_enabled_in(&dir));
-    let pro_plist = std::fs::read_to_string(dir.join("vn.key.seamora.pro.plist")).unwrap();
-    assert!(pro_plist.contains("<string>vn.key.seamora.pro</string>"));
-    assert!(pro_plist.contains("seamora-key-pro"));
-
-    // Switching back to Lite removes Pro's plist cleanly.
-    lite.set_enabled_in(
-        &dir,
-        "/Applications/seamora-key.app/Contents/MacOS/seamora-key",
-        true,
-    )
-    .unwrap();
-    assert!(lite.is_enabled_in(&dir));
-    assert!(!pro.is_enabled_in(&dir));
-
-    // Shared config dir hosts `voice.ini` separately from `settings.ini`.
-    assert_eq!(
-        paths::voice_config_path().parent(),
-        paths::settings_path().parent()
-    );
-    assert_eq!(
-        paths::voice_config_path()
-            .file_name()
-            .and_then(|s| s.to_str()),
-        Some("voice.ini")
-    );
-    assert_eq!(
-        paths::voice_data_dir().file_name().and_then(|s| s.to_str()),
-        Some("voice")
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = std::env::temp_dir().join(format!("cakcak-startup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("app.seamora.key.plist");
+    std::fs::write(&other, "unchanged").unwrap();
+    let startup = MacOsStartup::default();
+    let exe = "/Applications/CakCak.app/Contents/MacOS/CakCak";
+    for enabled in [true, false] {
+        startup.set_enabled_in(&dir, exe, enabled).unwrap();
+        assert_eq!(startup.is_enabled_in(&dir), enabled);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "unchanged");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

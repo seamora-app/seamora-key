@@ -5,31 +5,19 @@ use std::path::{Path, PathBuf};
 use seamora_core::i18n::BUNDLE_ID;
 use seamora_core::settings::StartupAdapter;
 
-/// Manages Current-User Login Startup on macOS via `~/Library/LaunchAgents/<label>.plist`,
-/// optionally removing the sibling edition's LaunchAgent when enabling so Lite & Pro never both autostart.
+/// Manages Current-User Login Startup on macOS via `~/Library/LaunchAgents/<label>.plist`.
 #[derive(Debug, Clone, Copy)]
 pub struct MacOsStartup {
     label: &'static str,
-    sibling_label: Option<&'static str>,
 }
 
 impl Default for MacOsStartup {
     fn default() -> Self {
-        Self {
-            label: BUNDLE_ID,
-            sibling_label: None,
-        }
+        Self { label: BUNDLE_ID }
     }
 }
 
 impl MacOsStartup {
-    pub const fn for_edition(label: &'static str, sibling_label: &'static str) -> Self {
-        Self {
-            label,
-            sibling_label: Some(sibling_label),
-        }
-    }
-
     pub fn launch_agents_dir() -> io::Result<PathBuf> {
         let home = std::env::var("HOME")
             .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "HOME not set"))?;
@@ -108,9 +96,6 @@ impl MacOsStartup {
                 let _ = fs::remove_file(&tmp);
                 return res;
             }
-        }
-        if let Some(sibling) = self.sibling_label {
-            let _ = Self::remove_if_exists(&Self::plist_path_in(dir, sibling));
         }
         Ok(())
     }
