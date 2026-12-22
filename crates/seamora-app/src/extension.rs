@@ -1,5 +1,5 @@
 //! Generic extension point allowing a downstream binary to embed `seamora-app` as a library
-//! while adding a custom control-panel tab, tray submenu, and lifecycle hooks.
+//! while adding a custom control-panel tab, checkable tray item, and lifecycle hooks.
 
 use std::any::Any;
 use std::fmt;
@@ -116,16 +116,11 @@ impl Default for ExtensionUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuEntry {
-    Label(String),
-    Action { id: &'static str, label: String },
-    Separator,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionMenu {
-    pub title: String,
-    pub entries: Vec<MenuEntry>,
+    pub id: &'static str,
+    pub label: String,
+    pub checked: bool,
+    pub enabled: bool,
 }
 
 /// Namespace an extension menu action id so it cannot collide with host tray menu ids.
@@ -139,7 +134,7 @@ pub fn parse_extension_menu_id(raw: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// Returns `true` when the native extension submenu needs to be created, rebuilt, or removed.
+/// Returns `true` when the native extension menu item needs to be created, updated, or removed.
 pub fn extension_menu_changed(
     previous: Option<&ExtensionMenu>,
     next: Option<&ExtensionMenu>,

@@ -1,10 +1,10 @@
 use seamora_core::i18n::t;
 use seamora_core::settings::Options;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
-use tray_icon::menu::{IconMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuId, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::extension::{ExtensionMenu, MenuEntry, extension_menu_changed, extension_menu_id};
+use crate::extension::{ExtensionMenu, extension_menu_changed, extension_menu_id};
 use crate::icons;
 #[cfg(not(target_os = "windows"))]
 use crate::icons::MenuIcons;
@@ -12,7 +12,7 @@ use crate::icons::MenuIcons;
 use crate::icons::WinMenuBitmaps;
 
 /// Top-level native tray menu slot indices for macOS and Windows, with or without an extension
-/// submenu.
+/// item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrayMenuLayout {
     pub toggle_pos: usize,
@@ -21,18 +21,18 @@ pub struct TrayMenuLayout {
     pub quick_convert_pos: usize,
     pub secure_input_help_pos: Option<usize>,
     pub first_separator_pos: usize,
-    pub extension_submenu_pos: Option<usize>,
+    pub extension_item_pos: Option<usize>,
     pub extension_separator_pos: Option<usize>,
     pub exit_pos: usize,
     pub total_items: usize,
 }
 
 /// Pure menu-position arithmetic for both macOS (which includes the Secure Input item) and
-/// Windows/Linux, with and without an extension submenu.
+/// Windows/Linux, with and without an extension item.
 pub const fn tray_menu_layout(is_macos: bool, has_extension_menu: bool) -> TrayMenuLayout {
     let secure_input_help_pos = if is_macos { Some(4) } else { None };
     let first_separator_pos = if is_macos { 5 } else { 4 };
-    let (extension_submenu_pos, extension_separator_pos, exit_pos) = if has_extension_menu {
+    let (extension_item_pos, extension_separator_pos, exit_pos) = if has_extension_menu {
         (
             Some(first_separator_pos + 1),
             Some(first_separator_pos + 2),
@@ -48,7 +48,7 @@ pub const fn tray_menu_layout(is_macos: bool, has_extension_menu: bool) -> TrayM
         quick_convert_pos: 3,
         secure_input_help_pos,
         first_separator_pos,
-        extension_submenu_pos,
+        extension_item_pos,
         extension_separator_pos,
         exit_pos,
         total_items: exit_pos + 1,
@@ -66,29 +66,101 @@ fn set_menu_action_icon(item: &IconMenuItem, icon: tray_icon::menu::Icon) {
     item.set_icon(Some(icon));
 }
 
-fn populate_extension_submenu(submenu: &Submenu, spec: &ExtensionMenu) {
-    submenu.set_text(&spec.title);
-    while submenu.remove_at(0).is_some() {}
-    for entry in &spec.entries {
-        match entry {
-            MenuEntry::Label(label) => {
-                let item = MenuItem::new(label, false, None);
-                let _ = submenu.append(&item);
+fn new_extension_check_item(spec: &ExtensionMenu) -> CheckMenuItem {
+    CheckMenuItem::with_id(
+        extension_menu_id(spec.id),
+        &spec.label,
+        spec.enabled,
+        spec.checked,
+        None,
+    )
+}
+
+struct ExtensionItemSlot {
+    id: &'static str,
+    item: CheckMenuItem,
+    separator: PredefinedMenuItem,
+}
+
+struct TrayIconSet {
+    viet: Icon,
+    eng: Icon,
+    #[cfg(target_os = "macos")]
+    viet_mono: Icon,
+    #[cfg(target_os = "macos")]
+    eng_mono: Icon,
+    #[cfg(not(target_os = "macos"))]
+    viet_mono_dark: Icon,
+    #[cfg(not(target_os = "macos"))]
+    eng_mono_dark: Icon,
+    #[cfg(not(target_os = "macos"))]
+    viet_mono_light: Icon,
+    #[cfg(not(target_os = "macos"))]
+    eng_mono_light: Icon,
+}
+
+impl TrayIconSet {
+    fn normal() -> Self {
+        Self {
+            viet: icons::vn_tray_icon(),
+            eng: icons::en_tray_icon(),
+            #[cfg(target_os = "macos")]
+            viet_mono: icons::vn_mono_tray_icon(),
+            #[cfg(target_os = "macos")]
+            eng_mono: icons::en_mono_tray_icon(),
+            #[cfg(not(target_os = "macos"))]
+            viet_mono_dark: icons::vn_mono_tray_icon_for_dark_bg(true),
+            #[cfg(not(target_os = "macos"))]
+            eng_mono_dark: icons::en_mono_tray_icon_for_dark_bg(true),
+            #[cfg(not(target_os = "macos"))]
+            viet_mono_light: icons::vn_mono_tray_icon_for_dark_bg(false),
+            #[cfg(not(target_os = "macos"))]
+            eng_mono_light: icons::en_mono_tray_icon_for_dark_bg(false),
+        }
+    }
+
+    fn badged() -> Self {
+        Self {
+            viet: icons::vn_badged_tray_icon(),
+            eng: icons::en_badged_tray_icon(),
+            #[cfg(target_os = "macos")]
+            viet_mono: icons::vn_mono_badged_tray_icon(),
+            #[cfg(target_os = "macos")]
+            eng_mono: icons::en_mono_badged_tray_icon(),
+            #[cfg(not(target_os = "macos"))]
+            viet_mono_dark: icons::vn_mono_badged_tray_icon_for_dark_bg(true),
+            #[cfg(not(target_os = "macos"))]
+            eng_mono_dark: icons::en_mono_badged_tray_icon_for_dark_bg(true),
+            #[cfg(not(target_os = "macos"))]
+            viet_mono_light: icons::vn_mono_badged_tray_icon_for_dark_bg(false),
+            #[cfg(not(target_os = "macos"))]
+            eng_mono_light: icons::en_mono_badged_tray_icon_for_dark_bg(false),
+        }
+    }
+
+    fn select(&self, opts: &Options) -> Icon {
+        #[cfg(target_os = "macos")]
+        {
+            match (opts.vietnamese, opts.monochrome_tray_icon) {
+                (true, true) => self.viet_mono.clone(),
+                (false, true) => self.eng_mono.clone(),
+                (true, false) => self.viet.clone(),
+                (false, false) => self.eng.clone(),
             }
-            MenuEntry::Action { id, label } => {
-                let item = MenuItem::with_id(extension_menu_id(id), label, true, None);
-                let _ = submenu.append(&item);
-            }
-            MenuEntry::Separator => {
-                let _ = submenu.append(&PredefinedMenuItem::separator());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let dark_tb = seamora_platform::conflicts::is_system_taskbar_dark();
+            match (opts.vietnamese, opts.monochrome_tray_icon, dark_tb) {
+                (true, true, true) => self.viet_mono_dark.clone(),
+                (false, true, true) => self.eng_mono_dark.clone(),
+                (true, true, false) => self.viet_mono_light.clone(),
+                (false, true, false) => self.eng_mono_light.clone(),
+                (true, false, _) => self.viet.clone(),
+                (false, false, _) => self.eng.clone(),
             }
         }
     }
-}
-
-struct ExtensionSubmenuSlot {
-    submenu: Submenu,
-    separator: PredefinedMenuItem,
 }
 
 pub struct TrayMenuIds {
@@ -104,20 +176,8 @@ pub struct TrayMenuIds {
 pub struct TrayController {
     tray: TrayIcon,
     menu: Menu,
-    viet_icon: Icon,
-    eng_icon: Icon,
-    #[cfg(target_os = "macos")]
-    viet_mono_icon: Icon,
-    #[cfg(target_os = "macos")]
-    eng_mono_icon: Icon,
-    #[cfg(not(target_os = "macos"))]
-    viet_mono_dark_icon: Icon,
-    #[cfg(not(target_os = "macos"))]
-    eng_mono_dark_icon: Icon,
-    #[cfg(not(target_os = "macos"))]
-    viet_mono_light_icon: Icon,
-    #[cfg(not(target_os = "macos"))]
-    eng_mono_light_icon: Icon,
+    normal_icons: TrayIconSet,
+    badged_icons: TrayIconSet,
     #[cfg(not(target_os = "windows"))]
     menu_icons: MenuIcons,
     // Declared AFTER `tray` and `menu` so the `HMENU` is destroyed before our GDI `HBITMAP`s.
@@ -133,7 +193,7 @@ pub struct TrayController {
     quick_convert_item: IconMenuItem,
     #[cfg(target_os = "macos")]
     secure_input_help_item: IconMenuItem,
-    ext_slot: Option<ExtensionSubmenuSlot>,
+    ext_slot: Option<ExtensionItemSlot>,
     last_extension_menu: Option<ExtensionMenu>,
     exit_item: IconMenuItem,
 }
@@ -145,20 +205,8 @@ impl TrayController {
         permission: PermissionStatus,
         extension_menu: Option<ExtensionMenu>,
     ) -> Result<(Self, TrayMenuIds), String> {
-        let viet_icon = icons::vn_tray_icon();
-        let eng_icon = icons::en_tray_icon();
-        #[cfg(target_os = "macos")]
-        let viet_mono_icon = icons::vn_mono_tray_icon();
-        #[cfg(target_os = "macos")]
-        let eng_mono_icon = icons::en_mono_tray_icon();
-        #[cfg(not(target_os = "macos"))]
-        let viet_mono_dark_icon = icons::vn_mono_tray_icon_for_dark_bg(true);
-        #[cfg(not(target_os = "macos"))]
-        let eng_mono_dark_icon = icons::en_mono_tray_icon_for_dark_bg(true);
-        #[cfg(not(target_os = "macos"))]
-        let viet_mono_light_icon = icons::vn_mono_tray_icon_for_dark_bg(false);
-        #[cfg(not(target_os = "macos"))]
-        let eng_mono_light_icon = icons::en_mono_tray_icon_for_dark_bg(false);
+        let normal_icons = TrayIconSet::normal();
+        let badged_icons = TrayIconSet::badged();
         #[cfg(not(target_os = "windows"))]
         let menu_icons = icons::menu_icons();
         #[cfg(target_os = "windows")]
@@ -205,12 +253,15 @@ impl TrayController {
             .map_err(|e| e.to_string())?;
 
         let ext_slot = if let Some(spec) = &extension_menu {
-            let submenu = Submenu::new(&spec.title, true);
-            populate_extension_submenu(&submenu, spec);
+            let item = new_extension_check_item(spec);
             let separator = PredefinedMenuItem::separator();
-            menu.append(&submenu).map_err(|e| e.to_string())?;
+            menu.append(&item).map_err(|e| e.to_string())?;
             menu.append(&separator).map_err(|e| e.to_string())?;
-            Some(ExtensionSubmenuSlot { submenu, separator })
+            Some(ExtensionItemSlot {
+                id: spec.id,
+                item,
+                separator,
+            })
         } else {
             None
         };
@@ -252,25 +303,7 @@ impl TrayController {
             (hmenu, layout.toggle_pos as u32)
         };
 
-        #[cfg(target_os = "macos")]
-        let initial_icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
-            (true, true) => viet_mono_icon.clone(),
-            (false, true) => eng_mono_icon.clone(),
-            (true, false) => viet_icon.clone(),
-            (false, false) => eng_icon.clone(),
-        };
-        #[cfg(not(target_os = "macos"))]
-        let initial_icon = {
-            let dark_tb = seamora_platform::conflicts::is_system_taskbar_dark();
-            match (opts.vietnamese, opts.monochrome_tray_icon, dark_tb) {
-                (true, true, true) => viet_mono_dark_icon.clone(),
-                (false, true, true) => eng_mono_dark_icon.clone(),
-                (true, true, false) => viet_mono_light_icon.clone(),
-                (false, true, false) => eng_mono_light_icon.clone(),
-                (true, false, _) => viet_icon.clone(),
-                (false, false, _) => eng_icon.clone(),
-            }
-        };
+        let initial_icon = normal_icons.select(opts);
 
         let mut builder = TrayIconBuilder::new()
             .with_id(format!("{}-tray", seamora_core::i18n::PRODUCT_NAME))
@@ -296,20 +329,8 @@ impl TrayController {
         let mut ctrl = Self {
             tray,
             menu,
-            viet_icon,
-            eng_icon,
-            #[cfg(target_os = "macos")]
-            viet_mono_icon,
-            #[cfg(target_os = "macos")]
-            eng_mono_icon,
-            #[cfg(not(target_os = "macos"))]
-            viet_mono_dark_icon,
-            #[cfg(not(target_os = "macos"))]
-            eng_mono_dark_icon,
-            #[cfg(not(target_os = "macos"))]
-            viet_mono_light_icon,
-            #[cfg(not(target_os = "macos"))]
-            eng_mono_light_icon,
+            normal_icons,
+            badged_icons,
             #[cfg(not(target_os = "windows"))]
             menu_icons,
             #[cfg(target_os = "windows")]
@@ -364,14 +385,14 @@ impl TrayController {
         secure_input_blocker: Option<&SecureInputInfo>,
     ) {
         let en = opts.english_ui;
+        let icon_set = if secure_input_blocker.is_some() {
+            &self.badged_icons
+        } else {
+            &self.normal_icons
+        };
+        let icon = icon_set.select(opts);
         #[cfg(target_os = "macos")]
         {
-            let icon = match (opts.vietnamese, opts.monochrome_tray_icon) {
-                (true, true) => self.viet_mono_icon.clone(),
-                (false, true) => self.eng_mono_icon.clone(),
-                (true, false) => self.viet_icon.clone(),
-                (false, false) => self.eng_icon.clone(),
-            };
             if opts.monochrome_tray_icon {
                 let _ = self.tray.set_icon_templated(Some(icon));
             } else {
@@ -380,15 +401,6 @@ impl TrayController {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let dark_tb = seamora_platform::conflicts::is_system_taskbar_dark();
-            let icon = match (opts.vietnamese, opts.monochrome_tray_icon, dark_tb) {
-                (true, true, true) => self.viet_mono_dark_icon.clone(),
-                (false, true, true) => self.eng_mono_dark_icon.clone(),
-                (true, true, false) => self.viet_mono_light_icon.clone(),
-                (false, true, false) => self.eng_mono_light_icon.clone(),
-                (true, false, _) => self.viet_icon.clone(),
-                (false, false, _) => self.eng_icon.clone(),
-            };
             let _ = self.tray.set_icon(Some(icon));
         }
 
@@ -499,38 +511,60 @@ impl TrayController {
 
     pub fn refresh_extension_menu(&mut self, next: Option<ExtensionMenu>) {
         if !extension_menu_changed(self.last_extension_menu.as_ref(), next.as_ref()) {
+            // `muda` toggles a `CheckMenuItem`'s native checkmark on click before the app decides,
+            // so always re-apply the authoritative state even when the model did not change.
+            if let (Some(slot), Some(spec)) = (&self.ext_slot, &next) {
+                slot.item.set_checked(spec.checked);
+            }
             return;
         }
         match &next {
             Some(spec) => {
-                let inserted = if let Some(slot) = &self.ext_slot {
-                    populate_extension_submenu(&slot.submenu, spec);
-                    false
+                let mut layout_mutated = false;
+                if let Some(slot) = &mut self.ext_slot {
+                    if slot.id == spec.id {
+                        slot.item.set_text(&spec.label);
+                        slot.item.set_enabled(spec.enabled);
+                        slot.item.set_checked(spec.checked);
+                    } else {
+                        let layout = tray_menu_layout(cfg!(target_os = "macos"), true);
+                        let item = new_extension_check_item(spec);
+                        let _ = self.menu.remove(&slot.item);
+                        if let Some(item_pos) = layout.extension_item_pos {
+                            let _ = self.menu.insert(&item, item_pos);
+                        }
+                        slot.id = spec.id;
+                        slot.item = item;
+                        layout_mutated = true;
+                    }
                 } else {
                     let layout = tray_menu_layout(cfg!(target_os = "macos"), true);
-                    let submenu = Submenu::new(&spec.title, true);
-                    populate_extension_submenu(&submenu, spec);
+                    let item = new_extension_check_item(spec);
                     let separator = PredefinedMenuItem::separator();
-                    if let (Some(sub_pos), Some(sep_pos)) =
-                        (layout.extension_submenu_pos, layout.extension_separator_pos)
+                    if let (Some(item_pos), Some(sep_pos)) =
+                        (layout.extension_item_pos, layout.extension_separator_pos)
                     {
-                        let _ = self.menu.insert(&submenu, sub_pos);
+                        let _ = self.menu.insert(&item, item_pos);
                         let _ = self.menu.insert(&separator, sep_pos);
                     }
-                    self.ext_slot = Some(ExtensionSubmenuSlot { submenu, separator });
-                    true
-                };
+                    self.ext_slot = Some(ExtensionItemSlot {
+                        id: spec.id,
+                        item,
+                        separator,
+                    });
+                    layout_mutated = true;
+                }
                 #[cfg(target_os = "windows")]
-                if inserted {
+                if layout_mutated {
                     self.sync_windows_exit_bitmap(true);
                 }
                 #[cfg(not(target_os = "windows"))]
-                let _ = inserted;
+                let _ = layout_mutated;
             }
             None => {
                 if let Some(slot) = self.ext_slot.take() {
                     let _ = self.menu.remove(&slot.separator);
-                    let _ = self.menu.remove(&slot.submenu);
+                    let _ = self.menu.remove(&slot.item);
                     #[cfg(target_os = "windows")]
                     self.sync_windows_exit_bitmap(false);
                 }

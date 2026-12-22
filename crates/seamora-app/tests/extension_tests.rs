@@ -11,8 +11,7 @@ use seamora_app::app::{
 };
 use seamora_app::extension::{
     AppExtension, ExtensionContext, ExtensionMenu, ExtensionMessage, ExtensionSender,
-    ExtensionUpdate, HostEvent, MenuEntry, extension_menu_changed, extension_menu_id,
-    parse_extension_menu_id,
+    ExtensionUpdate, HostEvent, extension_menu_changed, extension_menu_id, parse_extension_menu_id,
 };
 use seamora_core::settings::{Options, SettingsStore};
 use seamora_host_policy::hotkey::{HookCallbackDecision, RawKeyEvent};
@@ -91,15 +90,10 @@ impl AppExtension for MockExtension {
 
     fn menu(&self, _options: &Options) -> Option<ExtensionMenu> {
         Some(ExtensionMenu {
-            title: "Extra".to_string(),
-            entries: vec![
-                MenuEntry::Label("Ready".to_string()),
-                MenuEntry::Separator,
-                MenuEntry::Action {
-                    id: "open",
-                    label: "Open".to_string(),
-                },
-            ],
+            id: "toggle",
+            label: "Extra".to_string(),
+            checked: false,
+            enabled: true,
         })
     }
 
@@ -182,7 +176,7 @@ fn no_extension_has_general_and_advanced_tabs_only_and_no_menu() {
             quick_convert_pos: 3,
             secure_input_help_pos: Some(4),
             first_separator_pos: 5,
-            extension_submenu_pos: None,
+            extension_item_pos: None,
             extension_separator_pos: None,
             exit_pos: 6,
             total_items: 7,
@@ -197,7 +191,7 @@ fn no_extension_has_general_and_advanced_tabs_only_and_no_menu() {
             quick_convert_pos: 3,
             secure_input_help_pos: Some(4),
             first_separator_pos: 5,
-            extension_submenu_pos: Some(6),
+            extension_item_pos: Some(6),
             extension_separator_pos: Some(7),
             exit_pos: 8,
             total_items: 9,
@@ -214,7 +208,7 @@ fn no_extension_has_general_and_advanced_tabs_only_and_no_menu() {
             quick_convert_pos: 3,
             secure_input_help_pos: None,
             first_separator_pos: 4,
-            extension_submenu_pos: None,
+            extension_item_pos: None,
             extension_separator_pos: None,
             exit_pos: 5,
             total_items: 6,
@@ -229,7 +223,7 @@ fn no_extension_has_general_and_advanced_tabs_only_and_no_menu() {
             quick_convert_pos: 3,
             secure_input_help_pos: None,
             first_separator_pos: 4,
-            extension_submenu_pos: Some(5),
+            extension_item_pos: Some(5),
             extension_separator_pos: Some(6),
             exit_pos: 7,
             total_items: 8,
@@ -239,40 +233,45 @@ fn no_extension_has_general_and_advanced_tabs_only_and_no_menu() {
 
 #[test]
 fn menu_id_namespace_round_trip_and_diffing() {
-    let namespaced = extension_menu_id("open_settings");
-    assert_eq!(namespaced, "ext:open_settings");
-    assert_eq!(parse_extension_menu_id(&namespaced), Some("open_settings"));
+    let namespaced = extension_menu_id("toggle_feature");
+    assert_eq!(namespaced, "ext:toggle_feature");
+    assert_eq!(parse_extension_menu_id(&namespaced), Some("toggle_feature"));
     assert_eq!(parse_extension_menu_id("ext:nested:id"), Some("nested:id"));
     assert_eq!(parse_extension_menu_id("ext:"), None);
     assert_eq!(parse_extension_menu_id("toggle"), None);
     assert_eq!(parse_extension_menu_id(""), None);
 
     let m1 = ExtensionMenu {
-        title: "Tools".to_string(),
-        entries: vec![
-            MenuEntry::Label("Idle".to_string()),
-            MenuEntry::Separator,
-            MenuEntry::Action {
-                id: "run",
-                label: "Run".to_string(),
-            },
-        ],
+        id: "toggle",
+        label: "Extra feature".to_string(),
+        checked: false,
+        enabled: true,
     };
     let m1_same = m1.clone();
-    let m2_title = ExtensionMenu {
-        title: "Tools (Active)".to_string(),
+    let m2_id = ExtensionMenu {
+        id: "toggle_alt",
         ..m1.clone()
     };
-    let m2_entry = ExtensionMenu {
-        title: m1.title.clone(),
-        entries: vec![MenuEntry::Label("Busy".to_string())],
+    let m2_label = ExtensionMenu {
+        label: "Tính năng mở rộng".to_string(),
+        ..m1.clone()
+    };
+    let m2_checked = ExtensionMenu {
+        checked: true,
+        ..m1.clone()
+    };
+    let m2_enabled = ExtensionMenu {
+        enabled: false,
+        ..m1.clone()
     };
 
     assert!(!extension_menu_changed(None, None));
     assert!(extension_menu_changed(None, Some(&m1)));
     assert!(!extension_menu_changed(Some(&m1), Some(&m1_same)));
-    assert!(extension_menu_changed(Some(&m1), Some(&m2_title)));
-    assert!(extension_menu_changed(Some(&m1), Some(&m2_entry)));
+    assert!(extension_menu_changed(Some(&m1), Some(&m2_id)));
+    assert!(extension_menu_changed(Some(&m1), Some(&m2_label)));
+    assert!(extension_menu_changed(Some(&m1), Some(&m2_checked)));
+    assert!(extension_menu_changed(Some(&m1), Some(&m2_enabled)));
     assert!(extension_menu_changed(Some(&m1), None));
 }
 

@@ -198,6 +198,132 @@ pub fn resample_rgba_square(src: &RgbaImage, target: u32) -> RgbaImage {
     }
 }
 
+const SECURE_INPUT_BADGE_RGB: [u8; 3] = [0xD9, 0x77, 0x06];
+
+struct BadgeGeometry {
+    cx: f32,
+    cy: f32,
+    r_disc: f32,
+    r_outer: f32,
+    y_top: f32,
+    y_bot: f32,
+    r_stem: f32,
+    y_dot: f32,
+    r_dot: f32,
+}
+
+fn badge_geometry(width: u32, height: u32) -> BadgeGeometry {
+    let w = width as f32;
+    let h = height as f32;
+    let size = w.min(h);
+    // Disc diameter is 51% of icon height so the "!" reads clearly at 16-18pt while keeping
+    // the base V/E glyph recognizable.
+    let r_disc = 0.255 * size;
+    let ring_width = (0.042 * size).max(1.15);
+    let r_outer = r_disc + ring_width;
+    let margin = 0.35;
+    let cx = w - r_disc - margin;
+    let cy = h - r_disc - margin;
+
+    let y_top = cy - 0.50 * r_disc;
+    let y_bot = cy + 0.02 * r_disc;
+    let r_stem = (0.14 * r_disc).max(0.60);
+    let y_dot = cy + 0.52 * r_disc;
+    let r_dot = (0.15 * r_disc).max(0.70);
+
+    BadgeGeometry {
+        cx,
+        cy,
+        r_disc,
+        r_outer,
+        y_top,
+        y_bot,
+        r_stem,
+        y_dot,
+        r_dot,
+    }
+}
+
+/// Overlay an antialiased bottom-right exclamation badge (with a thin transparent separating
+/// ring) onto a tray icon's straight-alpha RGBA pixels.
+///
+/// When `monochrome` is `true` (macOS template / monochrome alpha mask), the badge disc is opaque
+/// black with the `"!"` glyph cut out as transparent alpha so template tinting renders it cleanly.
+pub fn add_secure_input_badge(src: &RgbaImage, monochrome: bool) -> RgbaImage {
+    let expected = (src.width as usize)
+        .checked_mul(src.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if src.width == 0 || src.height == 0 || expected != Some(src.rgba.len()) {
+        return RgbaImage {
+            rgba: src.rgba.clone(),
+            width: src.width,
+            height: src.height,
+        };
+    }
+
+    let g = badge_geometry(src.width, src.height);
+    let mut out = src.rgba.clone();
+    let w = src.width as usize;
+    let [badge_r, badge_g, badge_b] = SECURE_INPUT_BADGE_RGB.map(f32::from);
+
+    for y in 0..src.height as usize {
+        let py = y as f32 + 0.5;
+        let dy = py - g.cy;
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let dx = px - g.cx;
+            let dist_c = dx.hypot(dy);
+            let ring_cov = (0.5 - (dist_c - g.r_outer)).clamp(0.0, 1.0);
+            if ring_cov <= 0.0 {
+                continue;
+            }
+
+            let disc_cov = (0.5 - (dist_c - g.r_disc)).clamp(0.0, 1.0);
+            let sd_stem = dx.hypot(py - py.clamp(g.y_top, g.y_bot)) - g.r_stem;
+            let sd_dot = dx.hypot(py - g.y_dot) - g.r_dot;
+            let glyph_cov = (0.5 - sd_stem.min(sd_dot)).clamp(0.0, 1.0);
+
+            let off = (y * w + x) * 4;
+            let src_r = f32::from(src.rgba[off]);
+            let src_g = f32::from(src.rgba[off + 1]);
+            let src_b = f32::from(src.rgba[off + 2]);
+            let base_a = (f32::from(src.rgba[off + 3]) / 255.0) * (1.0 - ring_cov);
+
+            let (fg_r, fg_g, fg_b, fg_a) = if monochrome {
+                (0.0, 0.0, 0.0, disc_cov * (1.0 - glyph_cov))
+            } else {
+                let r = badge_r * (1.0 - glyph_cov) + 255.0 * glyph_cov;
+                let gr = badge_g * (1.0 - glyph_cov) + 255.0 * glyph_cov;
+                let b = badge_b * (1.0 - glyph_cov) + 255.0 * glyph_cov;
+                (r, gr, b, disc_cov)
+            };
+
+            let out_a = fg_a + base_a * (1.0 - fg_a);
+            if out_a <= 1e-6 {
+                out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let base_w = base_a * (1.0 - fg_a);
+                out[off] = ((fg_r * fg_a + src_r * base_w) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out[off + 1] = ((fg_g * fg_a + src_g * base_w) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out[off + 2] = ((fg_b * fg_a + src_b * base_w) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    RgbaImage {
+        rgba: out,
+        width: src.width,
+        height: src.height,
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn target_tray_icon_size() -> u32 {
     #[cfg(target_os = "windows")]
@@ -210,8 +336,19 @@ fn target_tray_icon_size() -> u32 {
     }
 }
 
-fn load_tray_icon(bytes: &[u8]) -> tray_icon::Icon {
+fn prepare_tray_rgba(bytes: &[u8]) -> RgbaImage {
     let img = decode_png_rgba(bytes);
+    #[cfg(target_os = "macos")]
+    {
+        img
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        resample_rgba_square(&img, target_tray_icon_size())
+    }
+}
+
+fn build_tray_icon(img: RgbaImage) -> tray_icon::Icon {
     #[cfg(target_os = "macos")]
     {
         // 36x36px at scale 2.0 => crisp 18x18pt (18x13.5pt flag) matching native macOS menu bar items.
@@ -220,25 +357,33 @@ fn load_tray_icon(bytes: &[u8]) -> tray_icon::Icon {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let resized = resample_rgba_square(&img, target_tray_icon_size());
-        tray_icon::Icon::from_rgba(resized.rgba, resized.width, resized.height)
-            .expect("tray icon valid")
+        tray_icon::Icon::from_rgba(img.rgba, img.width, img.height).expect("tray icon valid")
     }
 }
 
+fn load_tray_icon(bytes: &[u8]) -> tray_icon::Icon {
+    build_tray_icon(prepare_tray_rgba(bytes))
+}
+
+fn load_badged_tray_icon(bytes: &[u8], monochrome: bool) -> tray_icon::Icon {
+    let base = prepare_tray_rgba(bytes);
+    build_tray_icon(add_secure_input_badge(&base, monochrome))
+}
+
 #[cfg(not(target_os = "macos"))]
-fn load_tinted_tray_icon(bytes: &[u8], rgb: [u8; 3]) -> tray_icon::Icon {
-    let img = decode_png_rgba(bytes);
-    let mut resized = resample_rgba_square(&img, target_tray_icon_size());
-    for px in resized.rgba.as_chunks_mut::<4>().0 {
+fn load_tinted_tray_icon(bytes: &[u8], rgb: [u8; 3], badged: bool) -> tray_icon::Icon {
+    let mut img = prepare_tray_rgba(bytes);
+    if badged {
+        img = add_secure_input_badge(&img, true);
+    }
+    for px in img.rgba.as_chunks_mut::<4>().0 {
         if px[3] > 0 {
             px[0] = rgb[0];
             px[1] = rgb[1];
             px[2] = rgb[2];
         }
     }
-    tray_icon::Icon::from_rgba(resized.rgba, resized.width, resized.height)
-        .expect("tinted tray icon valid")
+    build_tray_icon(img)
 }
 
 pub fn vn_tray_icon() -> tray_icon::Icon {
@@ -247,6 +392,14 @@ pub fn vn_tray_icon() -> tray_icon::Icon {
 
 pub fn en_tray_icon() -> tray_icon::Icon {
     load_tray_icon(EN_TRAY_PNG)
+}
+
+pub fn vn_badged_tray_icon() -> tray_icon::Icon {
+    load_badged_tray_icon(VN_TRAY_PNG, false)
+}
+
+pub fn en_badged_tray_icon() -> tray_icon::Icon {
+    load_badged_tray_icon(EN_TRAY_PNG, false)
 }
 
 #[cfg(target_os = "macos")]
@@ -259,6 +412,16 @@ pub fn en_mono_tray_icon() -> tray_icon::Icon {
     load_tray_icon(EN_MONO_TRAY_PNG)
 }
 
+#[cfg(target_os = "macos")]
+pub fn vn_mono_badged_tray_icon() -> tray_icon::Icon {
+    load_badged_tray_icon(VN_MONO_TRAY_PNG, true)
+}
+
+#[cfg(target_os = "macos")]
+pub fn en_mono_badged_tray_icon() -> tray_icon::Icon {
+    load_badged_tray_icon(EN_MONO_TRAY_PNG, true)
+}
+
 /// Monochrome tray icon pre-tinted for light or dark taskbars on Windows/Linux
 /// (macOS uses `set_icon_templated` directly on the pure-black alpha mask).
 #[cfg(not(target_os = "macos"))]
@@ -268,7 +431,7 @@ pub fn vn_mono_tray_icon_for_dark_bg(dark_bg: bool) -> tray_icon::Icon {
     } else {
         [0x11, 0x18, 0x27]
     };
-    load_tinted_tray_icon(VN_MONO_TRAY_PNG, rgb)
+    load_tinted_tray_icon(VN_MONO_TRAY_PNG, rgb, false)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -278,7 +441,27 @@ pub fn en_mono_tray_icon_for_dark_bg(dark_bg: bool) -> tray_icon::Icon {
     } else {
         [0x11, 0x18, 0x27]
     };
-    load_tinted_tray_icon(EN_MONO_TRAY_PNG, rgb)
+    load_tinted_tray_icon(EN_MONO_TRAY_PNG, rgb, false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn vn_mono_badged_tray_icon_for_dark_bg(dark_bg: bool) -> tray_icon::Icon {
+    let rgb = if dark_bg {
+        [0xFF, 0xFF, 0xFF]
+    } else {
+        [0x11, 0x18, 0x27]
+    };
+    load_tinted_tray_icon(VN_MONO_TRAY_PNG, rgb, true)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn en_mono_badged_tray_icon_for_dark_bg(dark_bg: bool) -> tray_icon::Icon {
+    let rgb = if dark_bg {
+        [0xFF, 0xFF, 0xFF]
+    } else {
+        [0x11, 0x18, 0x27]
+    };
+    load_tinted_tray_icon(EN_MONO_TRAY_PNG, rgb, true)
 }
 
 pub fn window_icon() -> Option<iced::window::Icon> {
@@ -348,7 +531,7 @@ pub fn menu_icons() -> MenuIcons {
         #[cfg(target_os = "macos")]
         shield: menu_action_icon(MENU_SHIELD_PNG),
         #[cfg(target_os = "macos")]
-        shield_alert: menu_tinted_icon(MENU_SHIELD_PNG, [0xD9, 0x77, 0x06]),
+        shield_alert: menu_tinted_icon(MENU_SHIELD_PNG, SECURE_INPUT_BADGE_RGB),
         exit: menu_action_icon(MENU_EXIT_PNG),
     }
 }
@@ -513,5 +696,179 @@ mod tests {
         let _icons = menu_icons();
         #[cfg(target_os = "windows")]
         let _bitmaps = win_menu_bitmaps();
+    }
+
+    #[test]
+    fn secure_input_badge_renders_color_and_mono_variants_accurately() {
+        let cases = [
+            ("VN", VN_TRAY_PNG, false),
+            ("EN", EN_TRAY_PNG, false),
+            ("VN_mono", VN_MONO_TRAY_PNG, true),
+            ("EN_mono", EN_MONO_TRAY_PNG, true),
+        ];
+
+        for (name, bytes, monochrome) in cases {
+            let base = decode_png_rgba(bytes);
+            let badged = add_secure_input_badge(&base, monochrome);
+
+            assert_eq!(
+                (badged.width, badged.height),
+                (base.width, base.height),
+                "{name}: dimensions must stay unchanged"
+            );
+            assert_eq!(
+                badged.rgba.len(),
+                base.rgba.len(),
+                "{name}: RGBA buffer length must stay unchanged"
+            );
+            assert_ne!(
+                badged.rgba, base.rgba,
+                "{name}: badged icon must differ from base"
+            );
+
+            let g = badge_geometry(base.width, base.height);
+            let w = base.width as usize;
+
+            // Every pixel outside the badge + transparent ring must be byte-for-byte untouched.
+            let mut untouched_count = 0usize;
+            let mut disc_pixels = 0usize;
+            let mut ring_cutout_pixels = 0usize;
+            let mut white_glyph_pixels = 0usize;
+            let mut mono_hole_pixels = 0usize;
+
+            for y in 0..base.height as usize {
+                let py = y as f32 + 0.5;
+                for x in 0..w {
+                    let px = x as f32 + 0.5;
+                    let off = (y * w + x) * 4;
+                    let dist_c = (px - g.cx).hypot(py - g.cy);
+                    if dist_c >= g.r_outer + 0.5 {
+                        assert_eq!(
+                            &badged.rgba[off..off + 4],
+                            &base.rgba[off..off + 4],
+                            "{name}: pixel ({x},{y}) outside badge+ring must remain untouched"
+                        );
+                        untouched_count += 1;
+                    } else if dist_c > g.r_disc + 0.5 && dist_c < g.r_outer - 0.5 {
+                        if base.rgba[off + 3] > 200 {
+                            assert_eq!(
+                                badged.rgba[off + 3],
+                                0,
+                                "{name}: separating ring pixel ({x},{y}) must be transparent"
+                            );
+                            ring_cutout_pixels += 1;
+                        }
+                    } else if dist_c < g.r_disc - 0.5 {
+                        let sd_stem = (px - g.cx).hypot(py - py.clamp(g.y_top, g.y_bot)) - g.r_stem;
+                        let sd_dot = (px - g.cx).hypot(py - g.y_dot) - g.r_dot;
+                        let sd_glyph = sd_stem.min(sd_dot);
+                        let p = &badged.rgba[off..off + 4];
+                        if sd_glyph <= -0.5 {
+                            if monochrome {
+                                assert_eq!(
+                                    p[3], 0,
+                                    "{name}: mono glyph pixel ({x},{y}) must be a transparent hole"
+                                );
+                                mono_hole_pixels += 1;
+                            } else {
+                                assert_eq!(
+                                    p,
+                                    &[255, 255, 255, 255],
+                                    "{name}: color glyph pixel ({x},{y}) must be opaque white"
+                                );
+                                white_glyph_pixels += 1;
+                            }
+                        } else if sd_glyph >= 0.5 {
+                            assert_eq!(p[3], 255, "{name}: disc pixel ({x},{y}) must be opaque");
+                            if !monochrome {
+                                assert_eq!(
+                                    &p[..3],
+                                    &SECURE_INPUT_BADGE_RGB,
+                                    "{name}: color disc pixel ({x},{y}) must match badge RGB"
+                                );
+                            }
+                            disc_pixels += 1;
+                        }
+                    }
+                }
+            }
+
+            assert!(
+                untouched_count > (w * w) / 2,
+                "{name}: most of icon should stay untouched"
+            );
+            assert!(disc_pixels > 0, "{name}: badge disc pixels must be present");
+            assert!(
+                ring_cutout_pixels > 0,
+                "{name}: transparent ring must carve out base flag pixels"
+            );
+            if monochrome {
+                assert!(
+                    mono_hole_pixels > 0,
+                    "{name}: mono '!' glyph must cut transparent hole pixels"
+                );
+            } else {
+                assert!(
+                    white_glyph_pixels > 0,
+                    "{name}: color '!' glyph must render white pixels"
+                );
+            }
+
+            // Verify both stem center and dot center individually (gap in between stays opaque).
+            let stem_px = (
+                g.cx.floor() as usize,
+                ((g.y_top + g.y_bot) * 0.5).floor() as usize,
+            );
+            let dot_px = (g.cx.floor() as usize, g.y_dot.floor() as usize);
+            for (part, (px, py)) in [("stem", stem_px), ("dot", dot_px)] {
+                let off = (py * w + px) * 4;
+                if monochrome {
+                    assert_eq!(
+                        badged.rgba[off + 3],
+                        0,
+                        "{name}: mono '!' {part} must be a transparent hole"
+                    );
+                } else {
+                    assert_eq!(
+                        &badged.rgba[off..off + 4],
+                        &[255, 255, 255, 255],
+                        "{name}: color '!' {part} must be opaque white"
+                    );
+                }
+            }
+        }
+
+        // Verify badge works cleanly across resampled tray icon sizes and degenerate empty input.
+        let vn = decode_png_rgba(VN_TRAY_PNG);
+        for target in [16u32, 24, 32, 48] {
+            let resized = resample_rgba_square(&vn, target);
+            let badged = add_secure_input_badge(&resized, false);
+            assert_eq!((badged.width, badged.height), (target, target));
+            assert_ne!(badged.rgba, resized.rgba);
+        }
+        let empty = RgbaImage {
+            rgba: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+        let empty_out = add_secure_input_badge(&empty, false);
+        assert_eq!((empty_out.width, empty_out.height), (0, 0));
+        assert!(empty_out.rgba.is_empty());
+
+        // Construct all badged tray icons to verify they build cleanly without panicking.
+        let _vn = vn_badged_tray_icon();
+        let _en = en_badged_tray_icon();
+        #[cfg(target_os = "macos")]
+        {
+            let _vn_m = vn_mono_badged_tray_icon();
+            let _en_m = en_mono_badged_tray_icon();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _vn_d = vn_mono_badged_tray_icon_for_dark_bg(true);
+            let _en_d = en_mono_badged_tray_icon_for_dark_bg(true);
+            let _vn_l = vn_mono_badged_tray_icon_for_dark_bg(false);
+            let _en_l = en_mono_badged_tray_icon_for_dark_bg(false);
+        }
     }
 }
