@@ -1764,6 +1764,8 @@ impl App {
             match req {
                 HostRequest::OpenPanel => {
                     if !self.notifying_panel_opened {
+                        // The extension asks for its own panel, not whichever tab was last used.
+                        self.main_tab = MainTab::Extension;
                         tasks.push(self.open_or_focus(WindowKind::Main));
                     }
                 }
