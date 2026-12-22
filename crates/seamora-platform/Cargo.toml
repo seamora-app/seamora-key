@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 seamora-core.workspace = true
+seamora-host-policy = { path = "../seamora-host-policy" }
 seamora-input-os = { path = "../seamora-input-os" }
 global-hotkey.workspace = true
 

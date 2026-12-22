@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Pure safe Rust host policy for Seamora Key / CakCak voice input sessions.
+//! Pure safe Rust host policy for text input sessions.
 //!
 //! This crate owns:
 //! - Hotkey validation, down/up pairing, repeat filtering, and bounded callback dispatch

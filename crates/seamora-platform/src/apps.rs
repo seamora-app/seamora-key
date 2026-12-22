@@ -7,7 +7,7 @@ pub struct RunningAppInfo {
     pub display_name: String,
 }
 
-/// Enumerate currently running desktop applications (excluding Seamora Key itself),
+/// Enumerate currently running desktop applications (excluding CakCak itself),
 /// sorted alphabetically and deduplicated by `app_id` (case-insensitive).
 pub fn list_running_apps() -> Vec<RunningAppInfo> {
     #[cfg(target_os = "macos")]

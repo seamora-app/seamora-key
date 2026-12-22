@@ -275,12 +275,18 @@ impl VoiceTextInjector {
             }
         }
 
-        // Step 6: Direct grapheme-safe Unicode batching (never emits Backspace/delete).
+        // Step 6: Direct grapheme-safe Unicode batching (never emits Backspace/delete or newlines,
+        // because many chat apps submit messages on Enter/newline).
         if !verified_snap.app.unicode_direct_allowed {
             return InjectionOutcome::Held(HoldReason::DirectUnicodeDisallowed);
         }
 
-        let batches = split_unicode_batches(&sanitized, self.config.max_utf16_units_per_batch);
+        let direct_text = if verified_snap.requires_single_line_sanitization() {
+            sanitized
+        } else {
+            sanitize_transcript(raw_text, true)
+        };
+        let batches = split_unicode_batches(&direct_text, self.config.max_utf16_units_per_batch);
         let total_batches = batches.len();
 
         for (idx, batch) in batches.iter().enumerate() {

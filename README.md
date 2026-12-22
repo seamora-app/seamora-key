@@ -1,6 +1,8 @@
 # CakCak (`seamora-key`)
 
-**CakCak** (`vn.key.seamora.app`) is a lightweight, fast, cross-platform Vietnamese typing engine and text encoding converter for **macOS** and **Windows**, written in Rust (Edition 2024, MSRV `1.92`). It preserves behavioral parity with `VKey.Net` while adding modern Telex improvements, Smart Switch, Excluded Apps, and native macOS support.
+**CakCak** (`vn.key.seamora.app`) is an open-source, lightweight, fast, cross-platform Vietnamese keyboard and text encoding converter for **macOS** and **Windows**, written in Rust (Edition 2024, MSRV `1.92`). It preserves behavioral parity with `VKey.Net` while adding modern Telex improvements, Smart Switch, Excluded Apps, and native macOS support.
+
+CakCak runs 100% locally and offline: it uses **no microphone**, makes **no network requests**, and includes no telemetry. See [PRIVACY.md](PRIVACY.md) for details (Vietnamese & English).
 
 ## Installation
 

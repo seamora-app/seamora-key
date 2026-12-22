@@ -8,7 +8,8 @@ fn main() {
         res.set("CompanyName", "Daniel Do (seamora.app)");
         res.set("LegalCopyright", "© 2026 Daniel Do");
         res.set("OriginalFilename", "CakCak.exe");
-        res.set("InternalName", "cakcak");
+        // Stable identity that installers read from the signed file.
+        res.set("InternalName", "vn.key.seamora.app");
         if let Err(e) = res.compile() {
             println!("cargo:warning=winresource compile skipped: {e}");
         }

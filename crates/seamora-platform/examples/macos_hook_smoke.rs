@@ -28,6 +28,7 @@ fn main() {
         Arc::clone(&store),
         Arc::clone(&app_ctx),
         Arc::new(|ev| println!("HookEvent: {ev:?}")),
+        None,
     );
 
     println!("Running for 30s (Ctrl+C to stop). Try typing in TextEdit / Terminal / Safari...");

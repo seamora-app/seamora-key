@@ -331,7 +331,7 @@ pub fn format_shortcuts_text(map: &ShortcutMap) -> String {
         .join("\n")
 }
 
-/// Parse macro files exported from Seamora Key (`key=value`), UniKey, EVKey, or OpenKey
+/// Parse macro files exported from CakCak (`key=value`), UniKey, EVKey, or OpenKey
 /// (`;DO NOT DELETE THIS LINE...` + `key:value`, P1.4).
 pub fn parse_external_macros(text: &str) -> ShortcutMap {
     let mut map = ShortcutMap::new();

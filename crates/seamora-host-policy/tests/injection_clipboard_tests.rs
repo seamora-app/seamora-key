@@ -657,3 +657,117 @@ fn terminal_sanitizes_newlines_and_never_executes_enter_or_tab() {
         Duration::from_millis(150)
     );
 }
+
+#[test]
+fn direct_unicode_strips_newlines_even_on_multiline_target_while_clipboard_preserves_them() {
+    let clock = FakeClock::new(0);
+    // Multi-line non-terminal target.
+    let initial = safe_target(0);
+    assert!(!initial.requires_single_line_sanitization());
+    let targets = FakeTargetProvider::new(initial.clone());
+
+    let word_reset = Rc::new(WordResetSync::new());
+    let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
+    let mut clipboard = FakeClipboard::with_items(Vec::new());
+    let injector = VoiceTextInjector::new(VoiceInjectorConfig {
+        clipboard: GuardedClipboardPolicy {
+            enabled: true,
+            max_backup_bytes: 1024 * 1024,
+        },
+        ..VoiceInjectorConfig::default()
+    });
+
+    // 1) Short multiline transcript uses DirectUnicodeBatches and replaces all newline forms.
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &targets,
+        sink: &mut sink,
+        clipboard: &mut clipboard,
+        word_reset: &word_reset,
+    };
+    let out = injector.inject(
+        &initial,
+        0,
+        "line1\nline2\r\nline3\rline4\u{2028}line5",
+        &mut rt,
+    );
+    assert!(matches!(
+        out,
+        InjectionOutcome::Ok {
+            method: InjectionMethod::DirectUnicodeBatches,
+            ..
+        }
+    ));
+    let emitted = sink.emitted_unicode_text();
+    assert!(!emitted.contains('\n'));
+    assert!(!emitted.contains('\r'));
+    assert_eq!(emitted, "line1 line2 line3 line4 line5");
+
+    // 2) Long multiline transcript uses GuardedClipboardPaste and preserves newlines on clipboard.
+    let long_multiline = concat!(
+        "Dòng thứ nhất dài hơn một chút để vượt ngưỡng sáu mươi bốn đơn vị UTF-16\n",
+        "Dòng thứ hai vẫn giữ nguyên dấu xuống dòng khi dán qua clipboard."
+    );
+    assert!(long_multiline.encode_utf16().count() > 64);
+
+    let captured_clip = Rc::new(RefCell::new(String::new()));
+    let clip_ref = Rc::new(RefCell::new(FakeClipboard::with_items(Vec::new())));
+    let clip_for_paste = Rc::clone(&clip_ref);
+    let captured_for_paste = Rc::clone(&captured_clip);
+    sink.calls.clear();
+    sink.set_on_paste(move || {
+        let items = &clip_for_paste.borrow().items;
+        if let Some(item) = items.first() {
+            *captured_for_paste.borrow_mut() =
+                String::from_utf8(item.bytes.clone()).unwrap_or_default();
+        }
+    });
+    let mut shared_clip = SharedFakeClipboard(Rc::clone(&clip_ref));
+    let mut waiter2 = FakeWaiter::new(&clock);
+    let mut rt2 = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter2,
+        targets: &targets,
+        sink: &mut sink,
+        clipboard: &mut shared_clip,
+        word_reset: &word_reset,
+    };
+    let out2 = injector.inject(&initial, 0, long_multiline, &mut rt2);
+    assert!(matches!(
+        out2,
+        InjectionOutcome::Ok {
+            method: InjectionMethod::GuardedClipboardPaste,
+            ..
+        }
+    ));
+    assert_eq!(*captured_clip.borrow(), long_multiline);
+    assert!(captured_clip.borrow().contains('\n'));
+
+    // 3) Long multiline transcript falling back from unpreservable clipboard to DirectUnicodeBatches
+    //    MUST NOT emit any newline.
+    let mut fallback_clip = FakeClipboard::with_items(Vec::new());
+    fallback_clip.has_unpreservable_format = true;
+    sink.calls.clear();
+    let mut waiter3 = FakeWaiter::new(&clock);
+    let mut rt3 = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter3,
+        targets: &targets,
+        sink: &mut sink,
+        clipboard: &mut fallback_clip,
+        word_reset: &word_reset,
+    };
+    let out3 = injector.inject(&initial, 0, long_multiline, &mut rt3);
+    assert!(matches!(
+        out3,
+        InjectionOutcome::Ok {
+            method: InjectionMethod::DirectUnicodeBatches,
+            ..
+        }
+    ));
+    let fallback_emitted = sink.emitted_unicode_text();
+    assert!(!fallback_emitted.contains('\n'));
+    assert_eq!(fallback_emitted, long_multiline.replace('\n', " "));
+}

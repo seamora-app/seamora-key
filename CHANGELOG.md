@@ -10,6 +10,8 @@ Tất cả thay đổi đáng chú ý của **CakCak** (`vn.key.seamora.app`) đ
 - Bỏ hai bản Lite/Pro và các thành phần giọng nói trong workspace bộ gõ. Gói mới chỉ chứa bộ gõ.
 - Giữ khóa INI chưa biết khi lưu. Hỗ trợ cả hai marker portable.
 - Đóng gói CakCak cho macOS và Windows. Giữ manifest lịch sử của bản 2026.12.18.
+- Thêm tab và menu **Giọng nói**, mặc định tắt. CakCak chỉ nối với ứng dụng Seamora Key cài riêng, không dùng micro hay mạng.
+- Nâng số phiên bản lên 2026.12.22 để bộ cài gộp cập nhật được bản 2026.12.18.
 
 ## [2026.12.18] — 2026-12-18 (Build 20261218)
 

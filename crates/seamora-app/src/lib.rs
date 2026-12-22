@@ -1,12 +1,24 @@
 pub mod app;
+pub mod extension;
 mod icons;
 mod tray;
-mod ui;
+pub mod ui;
 
 use seamora_core::hotkey::TargetOs;
 use seamora_core::i18n::duplicate_instance_notice;
 use seamora_platform::SingleInstanceGuard;
+
+use crate::extension::ExtensionFactory;
+
 pub fn run() -> iced::Result {
+    run_inner(None)
+}
+
+pub fn run_with(factory: ExtensionFactory) -> iced::Result {
+    run_inner(Some(factory))
+}
+
+fn run_inner(factory: Option<ExtensionFactory>) -> iced::Result {
     let silent = std::env::args().any(|a| a == "--tray");
     let cli_portable = std::env::args().any(|a| a == "--portable");
     seamora_platform::paths::init_portable_mode(cli_portable);
@@ -34,7 +46,7 @@ pub fn run() -> iced::Result {
         }
     };
 
-    app::init_globals(silent, guard);
+    app::init_globals(silent, guard, factory);
 
     iced::daemon(app::App::boot, app::App::update, app::App::view)
         .title(app::App::title)

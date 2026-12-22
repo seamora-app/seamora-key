@@ -1,8 +1,8 @@
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use seamora_core::i18n::{
-    APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_VERSION, APP_WEBSITE,
-    about_description, t,
+    APP_COPYRIGHT, APP_EMAIL, APP_LICENSE, APP_LICENSE_URL, APP_SOURCE_URL, APP_VERSION,
+    APP_WEBSITE, about_description, t,
 };
 
 use crate::app::Message;
@@ -16,10 +16,43 @@ pub enum AboutTab {
     OpenSource,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AboutInfo {
+    pub has_extension: bool,
+    pub edition: Option<&'static str>,
+    pub privacy_note: Option<String>,
+}
+
 const MAILTO_EMAIL: &str = "mailto:connect@seamora.app";
 
-pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
+pub fn edition_label(extension_edition: Option<&'static str>) -> &'static str {
+    extension_edition
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Lite")
+}
+
+pub fn resolved_privacy_note(override_note: Option<String>, english: bool) -> String {
+    override_note.unwrap_or_else(|| {
+        t(
+            english,
+            "100% xử lý cục bộ (offline): không gửi dữ liệu qua mạng và không thu thập nội dung gõ phím.",
+            "100% local and offline: no network requests and no keystroke collection.",
+        )
+        .to_string()
+    })
+}
+
+pub fn view(tab: AboutTab, english: bool, info: AboutInfo) -> Element<'static, Message> {
     let pal = theme::p();
+    let edition_pill = container(
+        text(edition_label(info.edition))
+            .size(11)
+            .font(FONT_BOLD)
+            .color(pal.accent_blue),
+    )
+    .padding([2, 8])
+    .style(theme::version_pill_style);
+
     let version_pill = container(
         text(format!("v{APP_VERSION}"))
             .size(11)
@@ -33,6 +66,7 @@ pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
             .size(18)
             .font(FONT_BOLD)
             .color(pal.text_primary),
+        edition_pill,
         version_pill,
     ]
     .spacing(8)
@@ -109,8 +143,8 @@ pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
     .padding([16, 18]);
 
     let content: Element<'static, Message> = match tab {
-        AboutTab::Overview => overview_content(english),
-        AboutTab::Introduction => introduction_content(english),
+        AboutTab::Overview => overview_content(english, info),
+        AboutTab::Introduction => introduction_content(english, info.has_extension),
         AboutTab::OpenSource => open_source_content(english),
     };
 
@@ -148,30 +182,69 @@ pub fn view(tab: AboutTab, english: bool) -> Element<'static, Message> {
         .into()
 }
 
-fn overview_content(english: bool) -> Element<'static, Message> {
-    let meta_card = container(column![
-        meta_row(t(english, "Bản quyền", "Copyright"), APP_COPYRIGHT),
-        rule::horizontal(1).style(theme::flat_divider),
-        link_row(
-            t(english, "Giấy phép", "License"),
-            APP_LICENSE,
-            APP_LICENSE_URL,
-        ),
-        rule::horizontal(1).style(theme::flat_divider),
-        link_row(t(english, "Trang web", "Website"), APP_WEBSITE, APP_WEBSITE),
-        rule::horizontal(1).style(theme::flat_divider),
-        link_row(t(english, "Liên hệ", "Email"), APP_EMAIL, MAILTO_EMAIL),
-        rule::horizontal(1).style(theme::flat_divider),
-        meta_row(
+fn overview_content(english: bool, info: AboutInfo) -> Element<'static, Message> {
+    let mut meta_col = column![meta_row(
+        t(english, "Bản quyền", "Copyright"),
+        APP_COPYRIGHT
+    )];
+
+    if !info.has_extension {
+        meta_col = meta_col
+            .push(rule::horizontal(1).style(theme::flat_divider))
+            .push(link_row(
+                t(english, "Giấy phép", "License"),
+                APP_LICENSE,
+                APP_LICENSE_URL,
+            ))
+            .push(rule::horizontal(1).style(theme::flat_divider))
+            .push(link_row(
+                t(english, "Mã nguồn", "Source"),
+                "github.com/seamora-app/seamora-key",
+                APP_SOURCE_URL,
+            ));
+    }
+
+    meta_col = meta_col
+        .push(rule::horizontal(1).style(theme::flat_divider))
+        .push(link_row(
+            t(english, "Trang web", "Website"),
+            APP_WEBSITE,
+            APP_WEBSITE,
+        ))
+        .push(rule::horizontal(1).style(theme::flat_divider))
+        .push(link_row(
+            t(english, "Liên hệ", "Email"),
+            APP_EMAIL,
+            MAILTO_EMAIL,
+        ))
+        .push(rule::horizontal(1).style(theme::flat_divider))
+        .push(meta_row(
             t(english, "Bộ máy gõ", "Typing engine"),
             t(
                 english,
                 "Kế thừa từ VKey (Vũ Xuân Hạ)",
                 "Based on VKey (Vu Xuan Ha)",
             ),
-        ),
+        ))
+        .push(rule::horizontal(1).style(theme::flat_divider))
+        .push(meta_row(
+            t(english, "Nền tảng", "Platform"),
+            "Rust · Windows & macOS",
+        ));
+
+    let meta_card = container(meta_col)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+    let privacy_card = container(column![
+        section_header(t(english, "QUYỀN RIÊNG TƯ", "PRIVACY")),
         rule::horizontal(1).style(theme::flat_divider),
-        meta_row(t(english, "Nền tảng", "Platform"), "Rust · Windows & macOS",),
+        container(
+            text(resolved_privacy_note(info.privacy_note, english))
+                .size(11.5)
+                .color(theme::p().text_primary),
+        )
+        .padding([8, 13]),
     ])
     .width(Length::Fill)
     .style(theme::card_style);
@@ -184,22 +257,38 @@ fn overview_content(english: bool) -> Element<'static, Message> {
     .size(11)
     .color(theme::p().text_muted);
 
-    container(column![meta_card, note].spacing(10))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding([0, 18])
-        .into()
+    let list = column![meta_card, privacy_card, note]
+        .spacing(8)
+        .padding([0, 18]);
+
+    scrollable(container(list).padding(iced::Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: 12.0,
+        left: 0.0,
+    }))
+    .height(Length::Fill)
+    .into()
 }
 
-fn introduction_content(english: bool) -> Element<'static, Message> {
-    let meaning_card = container(column![
-        section_header(t(english, "VỀ ỨNG DỤNG", "ABOUT THE APP")),
-        rule::horizontal(1).style(theme::flat_divider),
-        intro_paragraphs(vec![t(
+fn introduction_content(english: bool, has_extension: bool) -> Element<'static, Message> {
+    let about_text = if has_extension {
+        t(
+            english,
+            "CakCak là bộ gõ tiếng Việt của Seamora, giúp bạn gõ tiếng Việt và tiếng Anh trong cùng một ứng dụng.",
+            "CakCak is a Vietnamese keyboard by Seamora. You can type Vietnamese and English in the same app.",
+        )
+    } else {
+        t(
             english,
             "CakCak là bộ gõ tiếng Việt mã nguồn mở của Seamora, giúp bạn gõ tiếng Việt và tiếng Anh trong cùng một ứng dụng.",
             "CakCak is an open-source Vietnamese keyboard by Seamora. You can type Vietnamese and English in the same app.",
-        )]),
+        )
+    };
+    let meaning_card = container(column![
+        section_header(t(english, "VỀ ỨNG DỤNG", "ABOUT THE APP")),
+        rule::horizontal(1).style(theme::flat_divider),
+        intro_paragraphs(vec![about_text]),
     ])
     .width(Length::Fill)
     .style(theme::card_style);
@@ -226,13 +315,11 @@ fn introduction_content(english: bool) -> Element<'static, Message> {
     let roadmap_card = container(column![
         section_header(t(english, "NỀN TẢNG & ĐỊNH HƯỚNG", "PLATFORMS & ROADMAP")),
         rule::horizontal(1).style(theme::flat_divider),
-        intro_paragraphs(vec![
-            t(
-                english,
-                "• Đa nền tảng: Hiện hỗ trợ Windows và macOS (Apple Silicon & Intel), dự kiến mở rộng sang Linux trong thời gian tới.",
-                "• Cross-platform: Currently supports Windows and macOS (Apple Silicon & Intel), with Linux support planned for upcoming releases.",
-            ),
-        ]),
+        intro_paragraphs(vec![t(
+            english,
+            "• Đa nền tảng: Hiện hỗ trợ Windows và macOS (Apple Silicon & Intel), dự kiến mở rộng sang Linux trong thời gian tới.",
+            "• Cross-platform: Currently supports Windows and macOS (Apple Silicon & Intel), with Linux support planned for upcoming releases.",
+        )]),
     ])
     .width(Length::Fill)
     .style(theme::card_style);

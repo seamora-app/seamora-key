@@ -8,8 +8,8 @@ use crate::inject::{
     VoiceTextInjector, VoiceTextSink, Waiter,
 };
 use crate::target::{
-    ActivityEvent, ActivityTracker, BlockReason, ContinuityCheck, StartGuardDecision,
-    TargetProvider, TargetSnapshot, UnknownReason, evaluate_start_guard,
+    ActivityEvent, ActivityTracker, BlockReason, ContinuityCheck, ContinuityMismatch,
+    StartGuardDecision, TargetProvider, TargetSnapshot, UnknownReason, evaluate_start_guard,
 };
 use crate::{
     BoundedSignalQueue, Clock, IdGenerationError, MonotonicTime, SessionId, SessionIdGenerator,
@@ -103,6 +103,7 @@ pub enum StopReason {
 pub enum SessionHoldReason {
     FocusChanged,
     UserActivity,
+    UnknownSafety,
 }
 
 impl SessionHoldReason {
@@ -110,6 +111,7 @@ impl SessionHoldReason {
         match self {
             Self::FocusChanged => InsertStatus::FocusChanged,
             Self::UserActivity => InsertStatus::SessionInterrupted,
+            Self::UnknownSafety => InsertStatus::HeldUnknownSafety,
         }
     }
 }
@@ -576,34 +578,61 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
             return Vec::new();
         }
         let snap = targets.capture_snapshot(self.activity.epoch());
-        let mut cmds = self.on_user_activity(ActivityEvent::TargetObserved(snap.fingerprint()));
-        if !cmds.is_empty() {
-            return cmds;
+        let continuity = match &self.phase {
+            Phase::Recording(r) => r.initial_target.check_continuity(&snap),
+            Phase::Waiting(w) => w.initial_target.check_continuity(&snap),
+            _ => return Vec::new(),
+        };
+
+        let real_mismatch = matches!(
+            continuity,
+            ContinuityCheck::Changed(
+                ContinuityMismatch::ProcessChanged
+                    | ContinuityMismatch::AppChanged
+                    | ContinuityMismatch::WindowChanged
+                    | ContinuityMismatch::TabChanged
+                    | ContinuityMismatch::FocusElementChanged
+            )
+        );
+        if real_mismatch {
+            // Advance activity epoch so leaving and later returning to the initial target is tracked.
+            let _ = self
+                .activity
+                .record(ActivityEvent::TargetObserved(snap.fingerprint()));
         }
 
         match &mut self.phase {
-            Phase::Recording(r) => {
-                if r.initial_target.check_continuity(&snap) != ContinuityCheck::Match {
-                    cmds.extend(self.cancel_active(CancelReason::TargetChangedWhileRecording));
+            Phase::Recording(_) => {
+                if real_mismatch {
+                    self.cancel_active(CancelReason::TargetChangedWhileRecording)
+                } else {
+                    Vec::new()
                 }
             }
-            Phase::Waiting(w)
-                if w.initial_target.check_continuity(&snap) != ContinuityCheck::Match =>
-            {
+            Phase::Waiting(w) => {
+                let reason = match continuity {
+                    ContinuityCheck::Match => return Vec::new(),
+                    ContinuityCheck::Changed(ContinuityMismatch::ActivityEpochAdvanced) => {
+                        SessionHoldReason::UserActivity
+                    }
+                    ContinuityCheck::Changed(_) => SessionHoldReason::FocusChanged,
+                    ContinuityCheck::Unverifiable => SessionHoldReason::UnknownSafety,
+                };
                 let was_permitted = w.permit.take().is_some();
                 if w.hold_reason.is_none() {
-                    w.hold_reason = Some(SessionHoldReason::FocusChanged);
+                    w.hold_reason = Some(reason);
                 }
                 if was_permitted {
-                    cmds.push(HostCommand::SessionHold {
+                    vec![HostCommand::SessionHold {
                         session_id: w.session_id,
-                        reason: SessionHoldReason::FocusChanged,
-                    });
+                        reason,
+                    }]
+                } else {
+                    Vec::new()
                 }
             }
-            _ => {}
+            _ => Vec::new(),
         }
-        cmds
     }
 
     /// Drain signals pushed by the non-blocking hook callback queue.

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +31,7 @@ use seamora_platform::clipboard::{RichClipboardData, read_rich_clipboard, write_
 use seamora_platform::conflicts::{detect_competing_imes, is_system_dark_mode};
 use seamora_platform::hotkey::{HotkeySlot, PlatformHotkeyManager};
 use seamora_platform::traits::{HookEvent, HotkeyRegisterError, PermissionStatus, SecureInputInfo};
+use seamora_platform::voice::{VoiceHookPort, VoicePortSlot};
 use seamora_platform::{
     PlatformInputHook, SingleInstanceGuard, activate_app_on_main_thread, check_hotkey_conflicts,
     check_permissions, configure_background_app_on_main_thread,
@@ -38,15 +41,21 @@ use seamora_platform::{
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
+use crate::extension::{
+    AppExtension, ExtensionContext, ExtensionFactory, ExtensionMenu, ExtensionMessage,
+    ExtensionSender, ExtensionUpdate, HostEvent, HostRequest, parse_extension_menu_id,
+};
 use crate::icons;
 use crate::tray::{TrayController, TrayMenuIds};
-use crate::ui::about::AboutTab;
+pub use crate::tray::{TrayMenuLayout, tray_menu_layout};
+use crate::ui::about::{AboutInfo, AboutTab};
 use crate::ui::converter::{ConverterState, ConverterTab, SourceCharsetChoice};
 use crate::ui::dialog::{ConfirmAction, DialogKind, DialogState};
 use crate::ui::excluded_apps::{
     AppRulePreset, AppRulesTab, ExcludedAppsEditorState, RunningAppChoice,
 };
-use crate::ui::main_window::MainTab;
+use crate::ui::main_window::ExtensionTabView;
+pub use crate::ui::main_window::{MainTab, visible_tabs};
 use crate::ui::shortcuts::ShortcutsEditorState;
 use crate::ui::{
     about, converter as ui_converter, dialog as ui_dialog, excluded_apps, main_window, shortcuts,
@@ -59,6 +68,8 @@ pub enum PlatformBridgeEvent {
     Menu(MenuEvent),
     HotKey(GlobalHotKeyEvent),
     Hook(HookEvent),
+    Extension(ExtensionMessage),
+    ExtensionFault,
     TrayClickTimeout(u64),
     HudTimeout(u64),
     #[cfg(target_os = "macos")]
@@ -73,10 +84,12 @@ struct BridgeChannel {
 static BRIDGE: OnceLock<BridgeChannel> = OnceLock::new();
 static START_SILENT: OnceLock<bool> = OnceLock::new();
 static INSTANCE_GUARD: OnceLock<Mutex<Option<SingleInstanceGuard>>> = OnceLock::new();
+static EXTENSION_FACTORY: OnceLock<Mutex<Option<ExtensionFactory>>> = OnceLock::new();
 
-pub fn init_globals(silent: bool, guard: SingleInstanceGuard) {
+pub fn init_globals(silent: bool, guard: SingleInstanceGuard, factory: Option<ExtensionFactory>) {
     let _ = START_SILENT.set(silent);
     let _ = INSTANCE_GUARD.set(Mutex::new(Some(guard)));
+    let _ = EXTENSION_FACTORY.set(Mutex::new(factory));
 
     let (tx, rx) = futures_channel::mpsc::unbounded();
     let _ = BRIDGE.set(BridgeChannel {
@@ -197,6 +210,7 @@ pub enum Message {
     ToggleConvertHotkey(bool),
     ToggleQuickConvertHotkey(bool),
     QuickConvertClipboard,
+    Extension(ExtensionMessage),
 
     // Main Control Panel buttons
     ApplyDefaults,
@@ -403,6 +417,164 @@ fn convert_rich_payload(
     ))
 }
 
+fn catch_extension<R>(f: impl FnOnce() -> R) -> Option<R> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(val) => Some(val),
+        Err(_) => {
+            seamora_platform::logger::log_hook(
+                "Extension panicked; disabled extension to protect typing.",
+            );
+            None
+        }
+    }
+}
+
+fn drop_extension_and_clear_slot(
+    extension: &mut Option<Box<dyn AppExtension>>,
+    hook_slot: &VoicePortSlot,
+) {
+    hook_slot.clear();
+    if let Some(old) = extension.take() {
+        let _ = catch_extension(move || drop(old));
+    }
+}
+
+/// Drop an extension that previously panicked inside an immutable (`&self`) view/subscription call
+/// and ensure the hook slot is cleared. Returns `true` if a faulted extension was reaped.
+pub fn extension_reap_faulted(
+    extension: &mut Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+) -> bool {
+    if !faulted.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    drop_extension_and_clear_slot(extension, hook_slot);
+    true
+}
+
+fn call_extension_mut<R>(
+    extension: &mut Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+    f: impl FnOnce(&mut dyn AppExtension) -> R,
+) -> Option<R> {
+    if extension_reap_faulted(extension, faulted, hook_slot) {
+        return None;
+    }
+    let ext = extension.as_deref_mut()?;
+    match catch_extension(|| f(ext)) {
+        Some(res) => Some(res),
+        None => {
+            drop_extension_and_clear_slot(extension, hook_slot);
+            None
+        }
+    }
+}
+
+pub fn extension_update(
+    extension: &mut Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+    message: ExtensionMessage,
+) -> Option<ExtensionUpdate> {
+    call_extension_mut(extension, faulted, hook_slot, |ext| ext.update(message))
+}
+
+pub fn extension_on_menu(
+    extension: &mut Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+    id: &str,
+) -> Option<ExtensionUpdate> {
+    call_extension_mut(extension, faulted, hook_slot, |ext| ext.on_menu(id))
+}
+
+pub fn extension_host_event(
+    extension: &mut Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+    event: HostEvent,
+) -> Option<ExtensionUpdate> {
+    call_extension_mut(extension, faulted, hook_slot, |ext| {
+        ext.on_host_event(event)
+    })
+}
+
+/// Run an immutable extension method (`view`, `menu`, `edition`, `subscription`, `privacy_note`)
+/// under panic isolation. On panic, clears `hook_slot` immediately and marks `faulted` so the
+/// next update drops the extension.
+pub fn extension_call_ref<'a, R>(
+    extension: &'a Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+    f: impl FnOnce(&'a dyn AppExtension) -> R,
+) -> Option<R> {
+    if faulted.load(Ordering::Acquire) {
+        return None;
+    }
+    let ext = extension.as_deref()?;
+    match catch_extension(|| f(ext)) {
+        Some(res) => Some(res),
+        None => {
+            hook_slot.clear();
+            faulted.store(true, Ordering::Release);
+            None
+        }
+    }
+}
+
+/// Deliver [`HostEvent::Exiting`] synchronously at most once across all exit paths, then drop the
+/// extension and clear `hook_slot`.
+pub fn extension_exiting_once(
+    extension: &mut Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    exiting_sent: &mut bool,
+    hook_slot: &VoicePortSlot,
+) {
+    if *exiting_sent {
+        return;
+    }
+    *exiting_sent = true;
+    if !extension_reap_faulted(extension, faulted, hook_slot)
+        && let Some(ext) = extension.as_deref_mut()
+    {
+        let _ = catch_extension(|| ext.on_host_event(HostEvent::Exiting));
+    }
+    drop_extension_and_clear_slot(extension, hook_slot);
+}
+
+pub fn extension_menu(
+    extension: &Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+    opts: &Options,
+) -> Option<ExtensionMenu> {
+    extension_call_ref(extension, faulted, hook_slot, |ext| ext.menu(opts)).flatten()
+}
+
+pub fn extension_edition(
+    extension: &Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+) -> &'static str {
+    let raw = extension_call_ref(extension, faulted, hook_slot, |ext| ext.edition());
+    about::edition_label(raw)
+}
+
+pub fn resolved_privacy_note(
+    extension: &Option<Box<dyn AppExtension>>,
+    faulted: &AtomicBool,
+    hook_slot: &VoicePortSlot,
+    english: bool,
+) -> String {
+    let custom = extension_call_ref(extension, faulted, hook_slot, |ext| {
+        ext.privacy_note(english)
+    })
+    .flatten();
+    about::resolved_privacy_note(custom, english)
+}
+
 pub struct App {
     store: Arc<SettingsStore>,
     cached_opts: Options,
@@ -418,6 +590,11 @@ pub struct App {
     recent_esc_words: Vec<String>,
     hud_seq: u64,
     is_elevated: bool,
+    hook_slot: Arc<VoicePortSlot>,
+    extension: Option<Box<dyn AppExtension>>,
+    extension_faulted: AtomicBool,
+    extension_exiting_sent: bool,
+    notifying_panel_opened: bool,
     hook: Option<PlatformInputHook>,
     hook_ok: bool,
     hook_error: Option<String>,
@@ -435,6 +612,12 @@ pub struct App {
     dialog_state: Option<DialogState>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown_extension_for_exit();
+    }
+}
+
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let startup: Arc<dyn seamora_core::settings::StartupAdapter> = if paths::is_portable_mode()
@@ -444,7 +627,8 @@ impl App {
         } else {
             platform_startup()
         };
-        let store = Arc::new(SettingsStore::open(paths::config_dir(), startup));
+        let config_dir = paths::config_dir();
+        let store = Arc::new(SettingsStore::open(config_dir.clone(), startup));
         let cur = store.current();
         sync_theme_palette(cur.theme_mode);
 
@@ -462,10 +646,40 @@ impl App {
             }
         });
 
-        let (hook, hook_ok, hook_error) = match PlatformInputHook::start(Arc::clone(&store), sink) {
-            Ok(h) => (Some(h), true, None),
-            Err(e) => (None, false, Some(e)),
+        let hook_slot = Arc::new(VoicePortSlot::new());
+        let (hook, hook_ok, hook_error) = match PlatformInputHook::start(
+            Arc::clone(&store),
+            sink,
+            Some(Arc::clone(&hook_slot) as Arc<dyn VoiceHookPort>),
+        ) {
+            Ok(h) => {
+                hook_slot.bind_reset_signal(h.voice_reset_signal());
+                (Some(h), true, None)
+            }
+            Err(e) => {
+                hook_slot.on_hook_health(false);
+                (None, false, Some(e))
+            }
         };
+
+        let factory = EXTENSION_FACTORY
+            .get()
+            .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
+        let extension = factory.and_then(|make| {
+            let ctx = ExtensionContext {
+                store: Arc::clone(&store),
+                hook_slot: Arc::clone(&hook_slot),
+                sender: ExtensionSender::new(bridge_tx()),
+                config_dir,
+                hook_ok,
+                accessibility_granted: permission == PermissionStatus::Granted,
+            };
+            let ext = catch_extension(move || make(ctx));
+            if ext.is_none() {
+                hook_slot.clear();
+            }
+            ext
+        });
 
         let cached_opts = (*cur).clone();
         let app = Self {
@@ -483,6 +697,11 @@ impl App {
             recent_esc_words: Vec::new(),
             hud_seq: 0,
             is_elevated,
+            hook_slot,
+            extension,
+            extension_faulted: AtomicBool::new(false),
+            extension_exiting_sent: false,
+            notifying_panel_opened: false,
             hook,
             hook_ok,
             hook_error,
@@ -546,20 +765,28 @@ impl App {
         if self.dialog_state.is_some() {
             subs.push(keyboard::listen().map(Message::KeyPressed));
         }
+        if let Some(ext_sub) = self.call_ext_ref(|ext| ext.subscription()) {
+            subs.push(ext_sub.map(Message::Extension));
+        }
         Subscription::batch(subs)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.reap_faulted_extension();
         match message {
             Message::InitPlatformOnMainThread => {
                 configure_background_app_on_main_thread();
                 let opts = self.store.current();
                 sync_theme_palette(opts.theme_mode);
                 self.competing_imes = detect_competing_imes();
-                match TrayController::create(&opts, self.hook_ok, self.permission) {
+                let mut tasks = Vec::new();
+                let initial_ext_menu = self.extension_menu_for_tray(&opts);
+                match TrayController::create(&opts, self.hook_ok, self.permission, initial_ext_menu)
+                {
                     Ok((tray, ids)) => {
                         self.tray = Some(tray);
                         self.menu_ids = Some(ids);
+                        tasks.push(self.dispatch_host_event(HostEvent::Ready));
                     }
                     Err(e) => {
                         self.hook_error = Some(format!("Tray unavailable: {e}"));
@@ -573,7 +800,6 @@ impl App {
                         }
                     }
                 }
-                let mut tasks = Vec::new();
                 if let Some(t) = self.sync_hotkey_on_load() {
                     tasks.push(t);
                 }
@@ -627,43 +853,24 @@ impl App {
                 Task::none()
             }
 
-            Message::SetEnglishUi(v) => {
-                self.mutate_live(|o| o.english_ui = v);
-                Task::none()
-            }
+            Message::SetEnglishUi(v) => self.mutate_live(|o| o.english_ui = v),
             Message::SetVietnamese(v) => {
                 self.tray_clicks.on_external_mode_change();
-                self.mutate_live(|o| o.vietnamese = v);
+                let task = self.mutate_live(|o| o.vietnamese = v);
                 self.record_smart_switch_for_current_app(v);
-                Task::none()
+                task
             }
-            Message::SetMethod(m) => {
-                self.mutate_live(|o| o.method = m);
-                Task::none()
-            }
-            Message::SetEncoding(c) => {
-                self.mutate_live(|o| o.encoding = c);
-                Task::none()
-            }
-            Message::SetBothShift(v) => {
-                self.mutate_live(|o| o.both_shift = v);
-                Task::none()
-            }
-            Message::SetCtrlShift(v) => {
-                self.mutate_live(|o| o.ctrl_shift = v);
-                Task::none()
-            }
-            Message::SetCapsLockToggle(v) => {
-                self.mutate_live(|o| o.caps_lock_toggle = v);
-                Task::none()
-            }
+            Message::SetMethod(m) => self.mutate_live(|o| o.method = m),
+            Message::SetEncoding(c) => self.mutate_live(|o| o.encoding = c),
+            Message::SetBothShift(v) => self.mutate_live(|o| o.both_shift = v),
+            Message::SetCtrlShift(v) => self.mutate_live(|o| o.ctrl_shift = v),
+            Message::SetCapsLockToggle(v) => self.mutate_live(|o| o.caps_lock_toggle = v),
             Message::ToggleHotkeyEnabled(enable) => {
                 if !enable {
                     if let Some(mgr) = self.hotkey_manager.as_mut() {
                         mgr.unregister();
                     }
-                    self.mutate_live(|o| o.hotkey_enabled = false);
-                    Task::none()
+                    self.mutate_live(|o| o.hotkey_enabled = false)
                 } else {
                     let spec = self.store.current().hotkey;
                     self.try_activate_hotkey(spec)
@@ -695,99 +902,45 @@ impl App {
                 spec.key = ch.to_ascii_uppercase();
                 self.try_activate_hotkey(spec)
             }
-            Message::SetModern(v) => {
-                self.mutate_live(|o| o.modern = v);
-                Task::none()
-            }
-            Message::SetAutoEnglish(v) => {
-                self.mutate_live(|o| o.auto_english = v);
-                Task::none()
-            }
-            Message::SetDeferredEnglish(v) => {
-                self.mutate_live(|o| o.deferred_english = v);
-                Task::none()
-            }
-            Message::SetFlexibleTone(v) => {
-                self.mutate_live(|o| o.flexible_tone = v);
-                Task::none()
-            }
-            Message::SetRepeatKeyUndo(v) => {
-                self.mutate_live(|o| o.repeat_key_undo = v);
-                Task::none()
-            }
-            Message::SetShortcutsEnabled(v) => {
-                self.mutate_live(|o| o.shortcuts_enabled = v);
-                Task::none()
-            }
-            Message::SetShortcutsInEnglish(v) => {
-                self.mutate_live(|o| o.shortcuts_in_english = v);
-                Task::none()
-            }
-            Message::SetMultilineShiftEnter(v) => {
-                self.mutate_live(|o| o.multiline_shift_enter = v);
-                Task::none()
-            }
-            Message::SetStartToTray(v) => {
-                self.mutate_live(|o| o.start_to_tray = v);
-                Task::none()
-            }
+            Message::SetModern(v) => self.mutate_live(|o| o.modern = v),
+            Message::SetAutoEnglish(v) => self.mutate_live(|o| o.auto_english = v),
+            Message::SetDeferredEnglish(v) => self.mutate_live(|o| o.deferred_english = v),
+            Message::SetFlexibleTone(v) => self.mutate_live(|o| o.flexible_tone = v),
+            Message::SetRepeatKeyUndo(v) => self.mutate_live(|o| o.repeat_key_undo = v),
+            Message::SetShortcutsEnabled(v) => self.mutate_live(|o| o.shortcuts_enabled = v),
+            Message::SetShortcutsInEnglish(v) => self.mutate_live(|o| o.shortcuts_in_english = v),
+            Message::SetMultilineShiftEnter(v) => self.mutate_live(|o| o.multiline_shift_enter = v),
+            Message::SetStartToTray(v) => self.mutate_live(|o| o.start_to_tray = v),
             Message::ToggleStartupImmediate(wanted) => {
                 if let Err(e) = self.store.apply_startup(wanted) {
                     return self.show_notice(e.to_string());
                 }
                 self.startup_saved_notice = true;
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
             Message::SetMainTab(tab) => {
-                self.main_tab = tab;
+                self.main_tab = if tab == MainTab::Extension && !self.has_extension() {
+                    MainTab::General
+                } else {
+                    tab
+                };
                 Task::none()
             }
-            Message::SetSmartSwitch(v) => {
-                self.mutate_live(|o| o.smart_switch = v);
-                Task::none()
-            }
-            Message::SetQuickTelex(v) => {
-                self.mutate_live(|o| o.quick_telex = v);
-                Task::none()
-            }
-            Message::SetQuickStartConsonant(v) => {
-                self.mutate_live(|o| o.quick_start_consonant = v);
-                Task::none()
-            }
-            Message::SetQuickEndConsonant(v) => {
-                self.mutate_live(|o| o.quick_end_consonant = v);
-                Task::none()
-            }
-            Message::SetAllowConsonantZfwj(v) => {
-                self.mutate_live(|o| o.allow_consonant_zfwj = v);
-                Task::none()
-            }
-            Message::SetEscRestore(v) => {
-                self.mutate_live(|o| o.esc_restore = v);
-                Task::none()
-            }
-            Message::SetAutoCapitalize(v) => {
-                self.mutate_live(|o| o.auto_capitalize = v);
-                Task::none()
-            }
-            Message::SetAlwaysUseClipboard(v) => {
-                self.mutate_live(|o| o.always_use_clipboard = v);
-                Task::none()
-            }
+            Message::SetSmartSwitch(v) => self.mutate_live(|o| o.smart_switch = v),
+            Message::SetQuickTelex(v) => self.mutate_live(|o| o.quick_telex = v),
+            Message::SetQuickStartConsonant(v) => self.mutate_live(|o| o.quick_start_consonant = v),
+            Message::SetQuickEndConsonant(v) => self.mutate_live(|o| o.quick_end_consonant = v),
+            Message::SetAllowConsonantZfwj(v) => self.mutate_live(|o| o.allow_consonant_zfwj = v),
+            Message::SetEscRestore(v) => self.mutate_live(|o| o.esc_restore = v),
+            Message::SetAutoCapitalize(v) => self.mutate_live(|o| o.auto_capitalize = v),
+            Message::SetAlwaysUseClipboard(v) => self.mutate_live(|o| o.always_use_clipboard = v),
             Message::SetThemeMode(mode) => {
                 sync_theme_palette(mode);
-                self.mutate_live(|o| o.theme_mode = mode);
-                Task::none()
+                self.mutate_live(|o| o.theme_mode = mode)
             }
-            Message::SetMonochromeTrayIcon(v) => {
-                self.mutate_live(|o| o.monochrome_tray_icon = v);
-                Task::none()
-            }
-            Message::SetModeHud(v) => {
-                self.mutate_live(|o| o.mode_hud = v);
-                Task::none()
-            }
+            Message::SetMonochromeTrayIcon(v) => self.mutate_live(|o| o.monochrome_tray_icon = v),
+            Message::SetModeHud(v) => self.mutate_live(|o| o.mode_hud = v),
             Message::DismissImeConflictBanner => {
                 self.ime_conflict_dismissed = true;
                 Task::none()
@@ -810,11 +963,12 @@ impl App {
                 }
                 self.startup_saved_notice = true;
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
             Message::RestartAsAdmin => {
-                // Explicitly drop the single-instance lock BEFORE relaunching elevated so the
-                // elevated process never races against our still-open Win32 mutex handle.
+                // Explicitly notify extension and release single-instance lock BEFORE relaunching
+                // elevated so the elevated process never races against sockets/pipes/mutex.
+                self.shutdown_extension_for_exit();
                 self.hotkey_manager.take();
                 self.hook.take();
                 if let Some(m) = INSTANCE_GUARD.get()
@@ -841,7 +995,12 @@ impl App {
                                 Arc::new(move |ev| {
                                     let _ = tx.unbounded_send(PlatformBridgeEvent::Hook(ev));
                                 });
-                            if let Ok(h) = PlatformInputHook::start(Arc::clone(&self.store), sink) {
+                            if let Ok(h) = PlatformInputHook::start(
+                                Arc::clone(&self.store),
+                                sink,
+                                Some(Arc::clone(&self.hook_slot) as Arc<dyn VoiceHookPort>),
+                            ) {
+                                self.hook_slot.bind_reset_signal(h.voice_reset_signal());
                                 self.hook = Some(h);
                                 self.hook_ok = true;
                             }
@@ -850,6 +1009,10 @@ impl App {
                             self.hotkey_manager = Some(mgr);
                             let _ = self.sync_hotkey_on_load();
                         }
+                        if self.main_tab == MainTab::Extension {
+                            self.main_tab = MainTab::General;
+                        }
+                        self.refresh_tray();
                         self.show_notice(e.to_string())
                     }
                 }
@@ -861,6 +1024,7 @@ impl App {
                 self.toggle_action_hotkey(HotkeySlot::QuickConvert, enable)
             }
             Message::QuickConvertClipboard => self.perform_quick_convert_clipboard(),
+            Message::Extension(msg) => self.handle_extension_message(msg),
 
             Message::ApplyDefaults => {
                 self.startup_saved_notice = false;
@@ -875,7 +1039,8 @@ impl App {
                         mgr.unregister_all();
                     }
                     self.refresh_tray();
-                    return self.show_notice(e.to_string());
+                    let ext_task = self.dispatch_host_event(HostEvent::OptionsChanged);
+                    return Task::batch([ext_task, self.show_notice(e.to_string())]);
                 }
                 if let Some(mgr) = self.hotkey_manager.as_mut() {
                     mgr.unregister_all();
@@ -883,7 +1048,7 @@ impl App {
                 sync_theme_palette(defaults.theme_mode);
                 self.store.set(defaults);
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
 
             Message::RevertToSaved => {
@@ -891,7 +1056,9 @@ impl App {
                 let restored = self.store.restore_saved();
                 sync_theme_palette(restored.theme_mode);
                 self.refresh_tray();
-                self.sync_hotkey_on_load().unwrap_or_else(Task::none)
+                let ext_task = self.dispatch_host_event(HostEvent::OptionsChanged);
+                let hk_task = self.sync_hotkey_on_load().unwrap_or_else(Task::none);
+                Task::batch([ext_task, hk_task])
             }
 
             Message::SaveOptions => {
@@ -900,13 +1067,14 @@ impl App {
                     return self.show_notice(e.to_string());
                 }
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
 
             Message::OpenConverter => self.open_or_focus(WindowKind::Converter),
             Message::CloseConverter => self.close_kind(WindowKind::Converter),
             Message::HideToTray => self.close_kind(WindowKind::Main),
             Message::ExitApp => {
+                self.shutdown_extension_for_exit();
                 self.tray.take();
                 self.hotkey_manager.take();
                 self.hook.take();
@@ -967,8 +1135,12 @@ impl App {
             Message::RecheckPermissions => {
                 self.permission = check_permissions();
                 self.competing_imes = detect_competing_imes();
+                let ext_task = self.dispatch_host_event(HostEvent::HookHealth {
+                    ok: self.hook_ok,
+                    accessibility_granted: self.permission == PermissionStatus::Granted,
+                });
                 self.refresh_tray();
-                Task::none()
+                ext_task
             }
 
             // Shortcuts editor
@@ -996,7 +1168,7 @@ impl App {
                     Ok(_) => {
                         self.shortcuts_editor.mark_saved();
                         self.refresh_tray();
-                        Task::none()
+                        self.dispatch_host_event(HostEvent::OptionsChanged)
                     }
                     Err(e) => self.show_notice(e.to_string()),
                 }
@@ -1006,7 +1178,7 @@ impl App {
                 let text = format_shortcuts_text(&reloaded.shortcut_map);
                 self.shortcuts_editor.reload(text);
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
 
             // Excluded apps, delivery profiles & personal ignore dictionary editor
@@ -1051,7 +1223,7 @@ impl App {
                     Ok(_) => {
                         self.excluded_apps_editor.mark_saved();
                         self.refresh_tray();
-                        Task::none()
+                        self.dispatch_host_event(HostEvent::OptionsChanged)
                     }
                     Err(e) => self.show_notice(e.to_string()),
                 }
@@ -1061,7 +1233,7 @@ impl App {
                 self.excluded_apps_editor
                     .reload_excluded(reloaded.excluded_apps.format_text());
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
             Message::AppProfilesEditorAction(action) => {
                 self.excluded_apps_editor.perform_profiles(action);
@@ -1092,7 +1264,7 @@ impl App {
                     Ok(_) => {
                         self.excluded_apps_editor.mark_profiles_saved();
                         self.refresh_tray();
-                        Task::none()
+                        self.dispatch_host_event(HostEvent::OptionsChanged)
                     }
                     Err(e) => self.show_notice(e.to_string()),
                 }
@@ -1102,7 +1274,7 @@ impl App {
                 self.excluded_apps_editor
                     .reload_profiles(reloaded.app_profiles.format_text());
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
             Message::UserDictEditorAction(action) => {
                 self.excluded_apps_editor.perform_user_dict(action);
@@ -1119,7 +1291,7 @@ impl App {
                     Ok(_) => {
                         self.excluded_apps_editor.mark_user_dict_saved();
                         self.refresh_tray();
-                        Task::none()
+                        self.dispatch_host_event(HostEvent::OptionsChanged)
                     }
                     Err(e) => self.show_notice(e.to_string()),
                 }
@@ -1129,7 +1301,7 @@ impl App {
                 self.excluded_apps_editor
                     .reload_user_dict(reloaded.user_english.format_text());
                 self.refresh_tray();
-                Task::none()
+                self.dispatch_host_event(HostEvent::OptionsChanged)
             }
 
             // Converter, Money-to-Words & Quick Symbols
@@ -1394,18 +1566,39 @@ impl App {
             &self.competing_imes
         };
         match self.windows.get(&id) {
-            Some(WindowKind::Main) => main_window::view(
-                &self.cached_opts,
-                self.cached_save_enabled,
-                self.startup_saved_notice,
-                self.main_tab,
-                self.permission,
-                self.elevation_required_app.as_deref(),
-                self.secure_input_blocker.as_ref(),
-                active_imes,
-                self.is_elevated,
-                self.hook_error.as_deref(),
-            ),
+            Some(WindowKind::Main) => {
+                let extension_tab = self
+                    .call_ext_ref(|ext| ext.tab_label(self.cached_opts.english_ui))
+                    .and_then(|label| {
+                        if self.main_tab == MainTab::Extension {
+                            let content = self.call_ext_ref(|ext| {
+                                ext.tab_view(&self.cached_opts).map(Message::Extension)
+                            })?;
+                            Some(ExtensionTabView {
+                                label,
+                                content: Some(content),
+                            })
+                        } else {
+                            Some(ExtensionTabView {
+                                label,
+                                content: None,
+                            })
+                        }
+                    });
+                main_window::view(
+                    &self.cached_opts,
+                    extension_tab,
+                    self.cached_save_enabled,
+                    self.startup_saved_notice,
+                    self.main_tab,
+                    self.permission,
+                    self.elevation_required_app.as_deref(),
+                    self.secure_input_blocker.as_ref(),
+                    active_imes,
+                    self.is_elevated,
+                    self.hook_error.as_deref(),
+                )
+            }
             Some(WindowKind::Converter) => ui_converter::view(
                 &self.converter_state,
                 &self.cached_opts,
@@ -1423,7 +1616,18 @@ impl App {
                 &self.recent_esc_words,
                 self.cached_opts.english_ui,
             ),
-            Some(WindowKind::About) => about::view(self.about_tab, self.cached_opts.english_ui),
+            Some(WindowKind::About) => {
+                let en = self.cached_opts.english_ui;
+                let edition = self.call_ext_ref(|ext| ext.edition());
+                let privacy_note = self.call_ext_ref(|ext| ext.privacy_note(en)).flatten();
+                let has_extension = self.has_extension();
+                let info = AboutInfo {
+                    has_extension,
+                    edition: if has_extension { edition } else { None },
+                    privacy_note: if has_extension { privacy_note } else { None },
+                };
+                about::view(self.about_tab, en, info)
+            }
             Some(WindowKind::Dialog) => match &self.dialog_state {
                 Some(d) => ui_dialog::view(d),
                 None => iced::widget::text("").into(),
@@ -1435,6 +1639,136 @@ impl App {
         }
     }
 
+    fn has_extension(&self) -> bool {
+        self.extension.is_some() && !self.extension_faulted.load(Ordering::Acquire)
+    }
+
+    fn call_ext_ref<'a, R>(&'a self, f: impl FnOnce(&'a dyn AppExtension) -> R) -> Option<R> {
+        let was_faulted = self.extension_faulted.load(Ordering::Acquire);
+        let res = extension_call_ref(&self.extension, &self.extension_faulted, &self.hook_slot, f);
+        if res.is_none()
+            && !was_faulted
+            && self.extension_faulted.load(Ordering::Acquire)
+            && let Some(tx) = bridge_tx()
+        {
+            let _ = tx.unbounded_send(PlatformBridgeEvent::ExtensionFault);
+        }
+        res
+    }
+
+    fn reap_faulted_extension(&mut self) {
+        if extension_reap_faulted(
+            &mut self.extension,
+            &self.extension_faulted,
+            &self.hook_slot,
+        ) {
+            if self.main_tab == MainTab::Extension {
+                self.main_tab = MainTab::General;
+            }
+            self.refresh_tray();
+        }
+    }
+
+    fn shutdown_extension_for_exit(&mut self) {
+        extension_exiting_once(
+            &mut self.extension,
+            &self.extension_faulted,
+            &mut self.extension_exiting_sent,
+            &self.hook_slot,
+        );
+    }
+
+    fn extension_menu_for_tray(&self, opts: &Options) -> Option<ExtensionMenu> {
+        self.call_ext_ref(|ext| ext.menu(opts)).flatten()
+    }
+
+    fn refresh_extension_menu(&mut self) {
+        let ext_menu = self.extension_menu_for_tray(&self.cached_opts);
+        self.reap_faulted_extension();
+        let final_menu = if self.has_extension() { ext_menu } else { None };
+        if let Some(tray) = &mut self.tray {
+            tray.refresh_extension_menu(final_menu);
+        }
+    }
+
+    fn handle_extension_message(&mut self, msg: ExtensionMessage) -> Task<Message> {
+        let had_ext = self.extension.is_some();
+        let prev_gen = self.store.generation();
+        let outcome = extension_update(
+            &mut self.extension,
+            &self.extension_faulted,
+            &self.hook_slot,
+            msg,
+        );
+        self.finish_extension_call(had_ext, prev_gen, outcome)
+    }
+
+    fn handle_extension_menu(&mut self, id: &str) -> Task<Message> {
+        let had_ext = self.extension.is_some();
+        let prev_gen = self.store.generation();
+        let outcome = extension_on_menu(
+            &mut self.extension,
+            &self.extension_faulted,
+            &self.hook_slot,
+            id,
+        );
+        self.finish_extension_call(had_ext, prev_gen, outcome)
+    }
+
+    fn dispatch_host_event(&mut self, event: HostEvent) -> Task<Message> {
+        if self.extension.is_none() {
+            return Task::none();
+        }
+        let prev_gen = self.store.generation();
+        let outcome = extension_host_event(
+            &mut self.extension,
+            &self.extension_faulted,
+            &self.hook_slot,
+            event,
+        );
+        self.finish_extension_call(true, prev_gen, outcome)
+    }
+
+    fn finish_extension_call(
+        &mut self,
+        had_ext: bool,
+        prev_store_gen: u64,
+        outcome: Option<ExtensionUpdate>,
+    ) -> Task<Message> {
+        let Some(update) = outcome else {
+            if had_ext && self.extension.is_none() {
+                if self.main_tab == MainTab::Extension {
+                    self.main_tab = MainTab::General;
+                }
+                self.refresh_tray();
+            }
+            return Task::none();
+        };
+        if self.store.generation() != prev_store_gen {
+            self.refresh_tray();
+        } else {
+            self.refresh_extension_menu();
+        }
+        let mut tasks = vec![update.task.map(Message::Extension)];
+        for req in update.requests {
+            match req {
+                HostRequest::OpenPanel => {
+                    if !self.notifying_panel_opened {
+                        tasks.push(self.open_or_focus(WindowKind::Main));
+                    }
+                }
+                HostRequest::OpenAccessibilitySettings => {
+                    prompt_accessibility_permission();
+                    open_accessibility_settings();
+                }
+                HostRequest::OpenUrl(url) => {
+                    open_external_url(url);
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
     fn sync_ui_cache(&mut self) {
         let cur = self.store.current();
         let persisted = self.store.persisted();
@@ -1443,17 +1777,28 @@ impl App {
         sync_theme_palette(self.cached_opts.theme_mode);
     }
 
-    fn mutate_live(&mut self, f: impl FnOnce(&mut Options)) {
+    fn mutate_live(&mut self, f: impl FnOnce(&mut Options)) -> Task<Message> {
         self.startup_saved_notice = false;
         let mut next = (*self.store.current()).clone();
         f(&mut next);
         self.store.set(next);
         self.refresh_tray();
+        self.dispatch_host_event(HostEvent::OptionsChanged)
     }
 
     fn refresh_tray(&mut self) {
         self.sync_ui_cache();
-        if let Some(tray) = &self.tray {
+        let ext_menu = self.extension_menu_for_tray(&self.cached_opts);
+        if extension_reap_faulted(
+            &mut self.extension,
+            &self.extension_faulted,
+            &self.hook_slot,
+        ) && self.main_tab == MainTab::Extension
+        {
+            self.main_tab = MainTab::General;
+        }
+        let final_menu = if self.has_extension() { ext_menu } else { None };
+        if let Some(tray) = &mut self.tray {
             tray.refresh(
                 &self.cached_opts,
                 self.hook_ok,
@@ -1461,6 +1806,7 @@ impl App {
                 self.active_app_excluded.as_deref(),
                 self.elevation_required_app.as_deref(),
                 self.secure_input_blocker.as_ref(),
+                final_menu,
             );
         }
     }
@@ -1546,6 +1892,10 @@ impl App {
         match ev {
             #[cfg(target_os = "macos")]
             PlatformBridgeEvent::RefreshMacContext => {
+                let mut tasks = Vec::new();
+                if self.has_extension() {
+                    tasks.push(self.dispatch_host_event(HostEvent::MainThreadTick));
+                }
                 if let Some(hook) = &self.hook
                     && let Some((app_id, excluded, mode_changed, secure_blocker)) =
                         hook.refresh_context_on_main_thread()
@@ -1560,11 +1910,14 @@ impl App {
                         self.refresh_tray();
                     }
                     if mode_changed {
-                        return self.show_mode_hud_if_enabled();
+                        tasks.push(self.dispatch_host_event(HostEvent::OptionsChanged));
+                        tasks.push(self.show_mode_hud_if_enabled());
                     }
                 }
-                Task::none()
+                Task::batch(tasks)
             }
+            PlatformBridgeEvent::Extension(msg) => self.handle_extension_message(msg),
+            PlatformBridgeEvent::ExtensionFault => Task::none(),
             PlatformBridgeEvent::HudTimeout(seq) => {
                 if seq == self.hud_seq {
                     self.close_kind(WindowKind::ModeHud)
@@ -1576,7 +1929,9 @@ impl App {
                 HookEvent::ModeToggled => {
                     self.tray_clicks.on_external_mode_change();
                     self.refresh_tray();
-                    self.show_mode_hud_if_enabled()
+                    let ext_task = self.dispatch_host_event(HostEvent::OptionsChanged);
+                    let hud_task = self.show_mode_hud_if_enabled();
+                    Task::batch([ext_task, hud_task])
                 }
                 HookEvent::FrontmostAppChanged { app_id, excluded } => {
                     self.last_external_app_id = Some(app_id.clone());
@@ -1623,14 +1978,23 @@ impl App {
                         self.hook_ok = true;
                         self.hook_error = None;
                     }
+                    let ext_task = self.dispatch_host_event(HostEvent::HookHealth {
+                        ok: self.hook_ok,
+                        accessibility_granted: status == PermissionStatus::Granted,
+                    });
                     self.refresh_tray();
-                    Task::none()
+                    ext_task
                 }
                 HookEvent::HookError(err) => {
                     self.hook_ok = false;
                     self.hook_error = Some(err);
+                    let ext_task = self.dispatch_host_event(HostEvent::HookHealth {
+                        ok: false,
+                        accessibility_granted: self.permission == PermissionStatus::Granted,
+                    });
                     self.refresh_tray();
-                    self.open_or_focus(WindowKind::Main)
+                    let open_task = self.open_or_focus(WindowKind::Main);
+                    Task::batch([ext_task, open_task])
                 }
             },
             PlatformBridgeEvent::HotKey(hk_ev) => {
@@ -1651,7 +2015,10 @@ impl App {
                                     let next = self.store.toggle_mode();
                                     self.record_smart_switch_for_current_app(next.vietnamese);
                                     self.refresh_tray();
-                                    return self.show_mode_hud_if_enabled();
+                                    let ext_task =
+                                        self.dispatch_host_event(HostEvent::OptionsChanged);
+                                    let hud_task = self.show_mode_hud_if_enabled();
+                                    return Task::batch([ext_task, hud_task]);
                                 }
                                 HotkeySlot::OpenConverter => {
                                     let _ = self.load_clipboard_into_converter();
@@ -1670,6 +2037,9 @@ impl App {
                 Task::none()
             }
             PlatformBridgeEvent::Menu(menu_ev) => {
+                if let Some(ext_id) = parse_extension_menu_id(menu_ev.id.as_ref()) {
+                    return self.handle_extension_menu(ext_id);
+                }
                 let Some(ids) = &self.menu_ids else {
                     return Task::none();
                 };
@@ -1678,7 +2048,9 @@ impl App {
                     let next = self.store.toggle_mode();
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
-                    self.show_mode_hud_if_enabled()
+                    let ext_task = self.dispatch_host_event(HostEvent::OptionsChanged);
+                    let hud_task = self.show_mode_hud_if_enabled();
+                    Task::batch([ext_task, hud_task])
                 } else if menu_ev.id == ids.show {
                     self.open_or_focus(WindowKind::Main)
                 } else if menu_ev.id == ids.convert {
@@ -1703,14 +2075,17 @@ impl App {
                     ..
                 } => match self.tray_clicks.on_double_click(Instant::now()) {
                     TrayClickOutcome::OpenMain { undo_to_vietnamese } => {
+                        let mut tasks = Vec::new();
                         if let Some(prev_vi) = undo_to_vietnamese
                             && self.store.current().vietnamese != prev_vi
                         {
                             let restored = self.store.toggle_mode();
                             self.record_smart_switch_for_current_app(restored.vietnamese);
                             self.refresh_tray();
+                            tasks.push(self.dispatch_host_event(HostEvent::OptionsChanged));
                         }
-                        self.open_or_focus(WindowKind::Main)
+                        tasks.push(self.open_or_focus(WindowKind::Main));
+                        Task::batch(tasks)
                     }
                     _ => Task::none(),
                 },
@@ -1742,7 +2117,9 @@ impl App {
                     let next = self.store.toggle_mode();
                     self.record_smart_switch_for_current_app(next.vietnamese);
                     self.refresh_tray();
-                    return self.show_mode_hud_if_enabled();
+                    let ext_task = self.dispatch_host_event(HostEvent::OptionsChanged);
+                    let hud_task = self.show_mode_hud_if_enabled();
+                    return Task::batch([ext_task, hud_task]);
                 }
                 Task::none()
             }
@@ -1822,7 +2199,7 @@ impl App {
                 t(
                     en,
                     "Không tìm thấy mục gõ tắt hợp lệ nào (hỗ trợ dạng khóa=giá trị hoặc khóa:giá trị của UniKey/EVKey).",
-                    "No valid macro entries found (supports Seamora key=value and UniKey/EVKey key:value formats).",
+                    "No valid macro entries found (supports CakCak key=value and UniKey/EVKey key:value formats).",
                 )
                 .to_string(),
             );
@@ -2052,8 +2429,7 @@ impl App {
         self.mutate_live(|o| {
             o.hotkey_enabled = true;
             o.hotkey = spec;
-        });
-        Task::none()
+        })
     }
 
     fn toggle_action_hotkey(&mut self, slot: HotkeySlot, enable: bool) -> Task<Message> {
@@ -2068,12 +2444,11 @@ impl App {
             if let Some(mgr) = self.hotkey_manager.as_mut() {
                 mgr.unregister_slot(slot);
             }
-            self.mutate_live(|o| match slot {
+            return self.mutate_live(|o| match slot {
                 HotkeySlot::OpenConverter => o.convert_hotkey_enabled = false,
                 HotkeySlot::QuickConvert => o.quick_convert_hotkey_enabled = false,
                 HotkeySlot::ToggleMode => {}
             });
-            return Task::none();
         }
         if let Some(mgr) = self.hotkey_manager.as_mut()
             && let Err(err) = mgr.register_slot(slot, spec)
@@ -2105,8 +2480,7 @@ impl App {
             HotkeySlot::OpenConverter => o.convert_hotkey_enabled = true,
             HotkeySlot::QuickConvert => o.quick_convert_hotkey_enabled = true,
             HotkeySlot::ToggleMode => {}
-        });
-        Task::none()
+        })
     }
 
     fn perform_quick_convert_clipboard(&mut self) -> Task<Message> {
@@ -2185,7 +2559,8 @@ impl App {
 
     fn sync_hotkey_on_load(&mut self) -> Option<Task<Message>> {
         let o = self.store.current();
-        let mut notice_task = None;
+        let mut tasks = Vec::new();
+        let mut options_changed = false;
 
         if !o.hotkey_enabled {
             if let Some(mgr) = self.hotkey_manager.as_mut() {
@@ -2204,9 +2579,10 @@ impl App {
                 }
                 self.store.set(o.with_hotkey_enabled(false));
                 self.refresh_tray();
+                options_changed = true;
                 let notice =
                     HotkeyText::turned_off(o.hotkey, TargetOs::current(), essential, o.english_ui);
-                notice_task = Some(self.show_notice(notice));
+                tasks.push(self.show_notice(notice));
             }
         }
 
@@ -2244,11 +2620,16 @@ impl App {
                     }
                     self.store.set(next);
                     self.refresh_tray();
+                    options_changed = true;
                 }
             }
         }
 
-        notice_task
+        if options_changed {
+            tasks.push(self.dispatch_host_event(HostEvent::OptionsChanged));
+        }
+
+        (!tasks.is_empty()).then(|| Task::batch(tasks))
     }
 
     fn handle_convert_file(&mut self) -> Task<Message> {
@@ -2386,14 +2767,24 @@ impl App {
     }
 
     fn open_or_focus(&mut self, kind: WindowKind) -> Task<Message> {
+        let mut ext_task = Task::none();
         if kind == WindowKind::Main {
-            // Re-check competing IMEs and System theme when user opens Control Panel.
+            // Re-check competing IMEs, System theme, and notify extension when opening panel.
             self.competing_imes = detect_competing_imes();
             sync_theme_palette(self.cached_opts.theme_mode);
+            if !self.notifying_panel_opened {
+                self.notifying_panel_opened = true;
+                ext_task = self.dispatch_host_event(HostEvent::PanelOpened);
+                self.notifying_panel_opened = false;
+            }
         }
         activate_app_on_main_thread();
         if let Some((&id, _)) = self.windows.iter().find(|(_, k)| **k == kind) {
-            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+            return Task::batch([
+                ext_task,
+                window::minimize(id, false),
+                window::gain_focus(id),
+            ]);
         }
         let size = match kind {
             WindowKind::Main => {
@@ -2438,7 +2829,7 @@ impl App {
         };
         let (id, task) = window::open(settings);
         self.windows.insert(id, kind);
-        task.map(Message::WindowOpened)
+        Task::batch([ext_task, task.map(Message::WindowOpened)])
     }
 
     fn close_kind(&mut self, kind: WindowKind) -> Task<Message> {

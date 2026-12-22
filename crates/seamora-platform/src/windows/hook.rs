@@ -7,6 +7,8 @@ use std::thread::{self, JoinHandle};
 
 use seamora_core::settings::{Options, SettingsStore};
 use seamora_core::viet::Edit;
+use seamora_input_os::hook_port::VoiceHookPort;
+use seamora_input_os::windows::capture::{KeyStateTracker, native_key_event};
 use seamora_input_os::windows::{is_classic_edit_class, is_classic_password, window_class_name};
 use seamora_input_os::{
     MarkedEventDisposition, VoiceResetSignal, classify_windows_extra_info,
@@ -44,7 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GUITHREADINFO, GetForegroundWindow,
     GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-    KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
+    KillTimer, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT,
+    PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
     WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
@@ -58,6 +61,9 @@ use crate::hook::processor::{
 use crate::logger::log_hook;
 use crate::time::current_local_datetime;
 use crate::traits::{DeliveryMode, HookEvent, HookEventSink};
+use crate::voice::{
+    HookHealthState, apply_voice_decision, is_own_family_exe, modifier_state_from_logical_keys,
+};
 use crate::windows::clipboard::stage_clipboard_for_paste;
 use crate::windows::input::{
     build_clipboard_paste_inputs_with_options, build_edit_inputs_with_options, make_key_input,
@@ -102,7 +108,7 @@ pub fn classify_windows_target_elevation(
 }
 
 /// Returns `true` when the Windows keyboard layout `HKL` is a standard Latin/English layout
-/// compatible with Seamora Key (US, US-International, US-Apple Boot Camp, UK, AU, CA, Dvorak,
+/// compatible with CakCak (US, US-International, US-Apple Boot Camp, UK, AU, CA, Dvorak,
 /// Colemak), while bypassing East-Asian / third-party IMEs (`0xE000..=0xEFFF`), Windows built-in
 /// Vietnamese keyboard/IME (`LANG_VIETNAMESE`), and non-Latin layouts.
 pub fn is_supported_windows_hkl(hkl: isize) -> bool {
@@ -217,15 +223,12 @@ pub fn resolve_windows_delivery_mode(
     default_windows_delivery_mode(exe_name, window_class)
 }
 
-fn is_own_family_exe(exe: &str, own_exe: Option<&str>) -> bool {
-    exe.eq_ignore_ascii_case("seamora-key.exe")
-        || exe.eq_ignore_ascii_case("CakCak.exe")
-        || own_exe.is_some_and(|own| exe.eq_ignore_ascii_case(own))
-}
-
 struct WinHookState {
     settings: Arc<SettingsStore>,
     sink: HookEventSink,
+    voice: Option<Arc<dyn VoiceHookPort>>,
+    voice_health: HookHealthState,
+    voice_tracker: KeyStateTracker,
     processor: HookProcessor,
     voice_reset: Arc<VoiceResetSignal>,
     last_external_app_id: Arc<RwLock<Option<String>>>,
@@ -269,7 +272,11 @@ pub struct WindowsInputHook {
 }
 
 impl WindowsInputHook {
-    pub fn start(settings: Arc<SettingsStore>, sink: HookEventSink) -> Result<Self, String> {
+    pub fn start(
+        settings: Arc<SettingsStore>,
+        sink: HookEventSink,
+        voice: Option<Arc<dyn VoiceHookPort>>,
+    ) -> Result<Self, String> {
         let thread_id = Arc::new(AtomicU32::new(0));
         let last_external_app_id = Arc::new(RwLock::new(None));
         let voice_reset = Arc::new(VoiceResetSignal::new());
@@ -286,7 +293,15 @@ impl WindowsInputHook {
         let worker = thread::Builder::new()
             .name("seamora-key input hook".to_string())
             .spawn(move || {
-                run_win_hook_thread(tid_bg, settings, sink, app_id_bg, voice_reset_bg, ready_tx);
+                run_win_hook_thread(
+                    tid_bg,
+                    settings,
+                    sink,
+                    voice,
+                    app_id_bg,
+                    voice_reset_bg,
+                    ready_tx,
+                );
             })
             .map_err(|e| format!("Failed to spawn hook thread: {e}"))?;
 
@@ -339,6 +354,7 @@ fn run_win_hook_thread(
     tid_slot: Arc<AtomicU32>,
     settings: Arc<SettingsStore>,
     sink: HookEventSink,
+    voice: Option<Arc<dyn VoiceHookPort>>,
     last_external_app_id: Arc<RwLock<Option<String>>>,
     voice_reset: Arc<VoiceResetSignal>,
     ready_tx: mpsc::Sender<Result<(), String>>,
@@ -351,6 +367,9 @@ fn run_win_hook_thread(
 
         let own_integrity = process_integrity_handle(GetCurrentProcess());
         if own_integrity < 0 {
+            if let Some(port) = voice.as_deref() {
+                HookHealthState::new().report(port, false);
+            }
             let _ = ready_tx.send(Err("Cannot determine process integrity.".to_string()));
             return;
         }
@@ -364,6 +383,9 @@ fn run_win_hook_thread(
         let mut state = Box::new(WinHookState {
             settings,
             sink,
+            voice,
+            voice_health: HookHealthState::new(),
+            voice_tracker: KeyStateTracker::new(),
             processor: HookProcessor::new(),
             voice_reset,
             last_external_app_id,
@@ -396,10 +418,21 @@ fn run_win_hook_thread(
 
         let active_mods = query_live_modifiers();
         state.processor.resync_modifiers(&active_mods);
+        if state.voice.is_some() {
+            state
+                .voice_tracker
+                .resync_modifiers(modifier_state_from_logical_keys(&active_mods));
+        }
 
         if let Err(e) = install_hooks(&mut state, true) {
+            if let Some(port) = state.voice.as_deref() {
+                state.voice_health.report(port, false);
+            }
             let _ = ready_tx.send(Err(e));
             return;
+        }
+        if let Some(port) = state.voice.as_deref() {
+            state.voice_health.report(port, true);
         }
 
         // Subscribe to foreground window switches so Smart Switch, Excluded Apps, and tray status
@@ -439,19 +472,21 @@ fn run_win_hook_thread(
             DestroyWindow(msg_hwnd);
         }
 
-        HOOK_STATE.with(|slot| {
-            if let Some(st) = slot.borrow_mut().take() {
-                if !st.win_event_hook.is_null() {
-                    UnhookWinEvent(st.win_event_hook);
-                }
-                if !st.mouse_hook.is_null() {
-                    UnhookWindowsHookEx(st.mouse_hook);
-                }
-                if !st.keyboard_hook.is_null() {
-                    UnhookWindowsHookEx(st.keyboard_hook);
-                }
+        let exiting = HOOK_STATE.with(|slot| slot.borrow_mut().take());
+        if let Some(st) = exiting {
+            if !st.win_event_hook.is_null() {
+                UnhookWinEvent(st.win_event_hook);
             }
-        });
+            if !st.mouse_hook.is_null() {
+                UnhookWindowsHookEx(st.mouse_hook);
+            }
+            if !st.keyboard_hook.is_null() {
+                UnhookWindowsHookEx(st.keyboard_hook);
+            }
+            if let Some(port) = st.voice.as_deref() {
+                st.voice_health.report(port, false);
+            }
+        }
         log_hook("Windows WH_KEYBOARD_LL hook stopped.");
     }
 }
@@ -600,12 +635,27 @@ fn check_hooks_watchdog(st: &mut WinHookState) {
         return;
     };
     st.last_rehook_tick = now;
+    if let Some(port) = st.voice.as_deref() {
+        st.voice_health.report(port, false);
+    }
     if session {
         let active = query_live_modifiers();
         st.processor.resync_modifiers(&active);
+        if st.voice.is_some() {
+            st.voice_tracker
+                .resync_modifiers(modifier_state_from_logical_keys(&active));
+        }
         st.synthesized_shift_release = false;
+    } else if st.voice.is_some() {
+        let active = query_live_modifiers();
+        st.voice_tracker
+            .resync_modifiers(modifier_state_from_logical_keys(&active));
     }
+    // SAFETY: Running on the hook message-loop thread with a valid `WinHookState`.
     let ok = unsafe { install_hooks(st, false).is_ok() };
+    if ok && let Some(port) = st.voice.as_deref() {
+        st.voice_health.report(port, true);
+    }
     log_hook(format!(
         "Hook re-installed ({}): {reason}",
         if ok { "ok" } else { "failed" }
@@ -674,6 +724,16 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                             | WM_MOUSEHWHEEL
                     ) {
                         st.processor.on_mouse_event();
+                        if lparam != 0
+                            && let Some(port) = st.voice.as_deref()
+                        {
+                            // SAFETY: When `code >= 0` in `WH_MOUSE_LL`, Windows guarantees
+                            // `lparam` points to a valid `MSLLHOOKSTRUCT` for this callback.
+                            let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+                            if (ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) == 0 {
+                                port.on_pointer();
+                            }
+                        }
                     }
                 }
             });
@@ -772,6 +832,22 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
             return false;
         }
         MarkedEventDisposition::ProcessRealKey => {}
+    }
+
+    if let Some(port) = st.voice.as_deref()
+        && (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) == 0
+    {
+        let raw = native_key_event(
+            &mut st.voice_tracker,
+            kb.vkCode,
+            kb.scanCode,
+            kb.flags,
+            press,
+            kb.dwExtraInfo,
+        );
+        if apply_voice_decision(port.on_key(raw), &mut st.processor) {
+            return true;
+        }
     }
 
     // Apply any explicit pre-paste / voice word reset before processing the next real key.
@@ -959,7 +1035,7 @@ fn validate_target(st: &mut WinHookState) -> bool {
         let (il_allowed, target_higher_il) =
             classify_windows_target_elevation(st.own_integrity, il_res);
         let latin_layout = is_supported_windows_hkl(hkl);
-        // Preserve the last external elevated-app banner when the user opens Seamora Key's own
+        // Preserve the last external elevated-app banner when the user opens CakCak's own
         // Control Panel to click "Restart as Admin"; clear it once focus moves to any non-elevated external app.
         if !is_own_app {
             let elevation_blocked = !excluded && target_higher_il;

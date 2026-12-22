@@ -371,6 +371,15 @@ impl HookProcessor {
         }
     }
 
+    /// Invalidate any currently forming Ctrl+Shift or LShift+RShift mode-toggle chord until all
+    /// held modifiers are released, without disturbing the active typing word.
+    pub fn suppress_mode_chord(&mut self) {
+        self.chord = 0;
+        if self.any_modifier_down() {
+            self.chord_invalid = true;
+        }
+    }
+
     /// Process a single normalized keyboard event (compatibility wrapper without explicit clock).
     pub fn handle_key(
         &mut self,

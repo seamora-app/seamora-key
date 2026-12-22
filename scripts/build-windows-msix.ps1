@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "2026.12.18.0",
+    [string]$Version = "2026.12.22.0",
     [string]$X64Exe = "dist\CakCak.exe",
     [string]$Arm64Exe = "dist\CakCak-arm64.exe",
     [string]$OutDir = "dist\msix"

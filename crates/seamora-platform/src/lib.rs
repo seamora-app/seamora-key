@@ -7,6 +7,7 @@ pub mod logger;
 pub mod paths;
 pub mod time;
 pub mod traits;
+pub mod voice;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use seamora_core::hotkey::{HotkeySpec, TargetOs};
 use seamora_core::os_hotkeys::{HotkeyAdvice, MacOsHotkeys, WindowsHotkeys};
 use seamora_core::settings::{SettingsStore, StartupAdapter};
+use seamora_input_os::hook_port::VoiceHookPort;
 
 use crate::traits::{HookEventSink, PermissionStatus, SecureInputInfo};
 
@@ -212,7 +214,11 @@ pub struct PlatformInputHook {
 }
 
 impl PlatformInputHook {
-    pub fn start(settings: Arc<SettingsStore>, sink: HookEventSink) -> Result<Self, String> {
+    pub fn start(
+        settings: Arc<SettingsStore>,
+        sink: HookEventSink,
+        voice: Option<Arc<dyn VoiceHookPort>>,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
             let app_ctx = Arc::new(macos::context::MacOsContextCache::new());
@@ -221,6 +227,7 @@ impl PlatformInputHook {
                 Arc::clone(&settings),
                 Arc::clone(&app_ctx),
                 sink,
+                voice,
             );
             Ok(Self {
                 hook,
@@ -230,12 +237,12 @@ impl PlatformInputHook {
         }
         #[cfg(target_os = "windows")]
         {
-            let hook = windows::hook::WindowsInputHook::start(settings, sink)?;
+            let hook = windows::hook::WindowsInputHook::start(settings, sink, voice)?;
             Ok(Self { hook })
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (settings, sink);
+            let _ = (settings, sink, voice);
             Err("Unsupported platform".to_string())
         }
     }

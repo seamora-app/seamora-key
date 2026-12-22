@@ -19,6 +19,8 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSNotification, NSObject, NSString};
 use seamora_core::settings::SettingsStore;
 use seamora_core::viet::Edit;
+use seamora_input_os::hook_port::VoiceHookPort;
+use seamora_input_os::macos::capture::native_key_event;
 use seamora_input_os::{MarkedEventDisposition, VoiceResetSignal, classify_macos_hook_event};
 
 use crate::hook::processor::{HookAction, HookProcessor, KeyInput, LogicalKey, TrailingAction};
@@ -33,6 +35,7 @@ use crate::time::current_local_datetime;
 use crate::traits::{
     DeliveryMode, GUARD_CHAR, HookEvent, HookEventSink, INJECTION_MARKER, PermissionStatus,
 };
+use crate::voice::{HookHealthState, apply_voice_decision};
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -193,6 +196,8 @@ struct TapContext {
     settings: Arc<SettingsStore>,
     app_ctx: Arc<MacOsContextCache>,
     sink: HookEventSink,
+    voice: Option<Arc<dyn VoiceHookPort>>,
+    health: Arc<HookHealthState>,
     processor: HookProcessor,
     resync_requested: Arc<AtomicBool>,
     voice_reset: Arc<VoiceResetSignal>,
@@ -211,6 +216,8 @@ pub struct MacOsInputHook {
     resync_requested: Arc<AtomicBool>,
     recreate_requested: Arc<AtomicBool>,
     voice_reset: Arc<VoiceResetSignal>,
+    voice: Option<Arc<dyn VoiceHookPort>>,
+    health: Arc<HookHealthState>,
     run_loop: Arc<Mutex<Option<SendableRunLoop>>>,
     tap_port: Arc<Mutex<Option<SendableTapPort>>>,
     worker: Option<JoinHandle<()>>,
@@ -221,11 +228,13 @@ impl MacOsInputHook {
         settings: Arc<SettingsStore>,
         app_ctx: Arc<MacOsContextCache>,
         sink: HookEventSink,
+        voice: Option<Arc<dyn VoiceHookPort>>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let resync_requested = Arc::new(AtomicBool::new(false));
         let recreate_requested = Arc::new(AtomicBool::new(false));
         let voice_reset = Arc::new(VoiceResetSignal::new());
+        let health = Arc::new(HookHealthState::new());
         let run_loop: Arc<Mutex<Option<SendableRunLoop>>> = Arc::new(Mutex::new(None));
         let tap_port: Arc<Mutex<Option<SendableTapPort>>> = Arc::new(Mutex::new(None));
 
@@ -233,6 +242,8 @@ impl MacOsInputHook {
         let resync_bg = Arc::clone(&resync_requested);
         let recreate_bg = Arc::clone(&recreate_requested);
         let voice_reset_bg = Arc::clone(&voice_reset);
+        let voice_bg = voice.clone();
+        let health_bg = Arc::clone(&health);
         let run_loop_bg = Arc::clone(&run_loop);
         let tap_port_bg = Arc::clone(&tap_port);
         let worker = thread::Builder::new()
@@ -243,6 +254,8 @@ impl MacOsInputHook {
                     resync_bg,
                     recreate_bg,
                     voice_reset_bg,
+                    voice_bg,
+                    health_bg,
                     run_loop_bg,
                     tap_port_bg,
                     settings,
@@ -257,6 +270,8 @@ impl MacOsInputHook {
             resync_requested,
             recreate_requested,
             voice_reset,
+            voice,
+            health,
             run_loop,
             tap_port,
             worker,
@@ -281,19 +296,43 @@ impl MacOsInputHook {
         if woke {
             self.resync_requested.store(true, Ordering::Release);
         }
+        // Clone the CFMachPort out so no mutex is held while calling CGEvent or VoiceHookPort.
+        let tap_port = self
+            .tap_port
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|p| p.0.clone()));
         let mut need_recreate = false;
-        if let Ok(guard) = self.tap_port.lock()
-            && let Some(ref port) = *guard
-            && (woke || !CGEvent::tap_is_enabled(&port.0))
-        {
-            CGEvent::tap_enable(&port.0, true);
-            self.resync_requested.store(true, Ordering::Release);
-            if !CGEvent::tap_is_enabled(&port.0) {
-                need_recreate = true;
-            } else if woke {
-                log_hook("CGEventTap verified & modifiers resynced after Sleep/Wake.");
+        if let Some(ref port) = tap_port {
+            let was_enabled = if woke && self.voice.is_none() {
+                true
             } else {
-                log_hook("CGEventTap re-enabled after sleep/wake health check.");
+                CGEvent::tap_is_enabled(port)
+            };
+            if woke || !was_enabled {
+                if !was_enabled && let Some(voice) = self.voice.as_deref() {
+                    self.health.report(voice, false);
+                }
+                CGEvent::tap_enable(port, true);
+                self.resync_requested.store(true, Ordering::Release);
+                if !CGEvent::tap_is_enabled(port) {
+                    if let Some(voice) = self.voice.as_deref() {
+                        self.health.report(voice, false);
+                    }
+                    need_recreate = true;
+                } else {
+                    if let Some(voice) = self.voice.as_deref() {
+                        if woke {
+                            self.health.reset();
+                        }
+                        self.health.report(voice, true);
+                    }
+                    if woke {
+                        log_hook("CGEventTap verified & modifiers resynced after Sleep/Wake.");
+                    } else {
+                        log_hook("CGEventTap re-enabled after sleep/wake health check.");
+                    }
+                }
             }
         }
         if need_recreate {
@@ -320,18 +359,38 @@ impl Drop for MacOsInputHook {
     }
 }
 
+struct TapExitHealthGuard {
+    voice: Option<Arc<dyn VoiceHookPort>>,
+    health: Arc<HookHealthState>,
+}
+
+impl Drop for TapExitHealthGuard {
+    fn drop(&mut self) {
+        if let Some(port) = self.voice.as_deref() {
+            self.health.report(port, false);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_tap_thread(
     stop: Arc<AtomicBool>,
     resync_requested: Arc<AtomicBool>,
     recreate_requested: Arc<AtomicBool>,
     voice_reset: Arc<VoiceResetSignal>,
+    voice: Option<Arc<dyn VoiceHookPort>>,
+    health: Arc<HookHealthState>,
     run_loop_slot: Arc<Mutex<Option<SendableRunLoop>>>,
     tap_port_slot: Arc<Mutex<Option<SendableTapPort>>>,
     settings: Arc<SettingsStore>,
     app_ctx: Arc<MacOsContextCache>,
     sink: HookEventSink,
 ) {
+    let _exit_health = TapExitHealthGuard {
+        voice: voice.clone(),
+        health: Arc::clone(&health),
+    };
+
     // Wait until macOS Accessibility permission is granted without crashing.
     if !permissions::is_accessibility_trusted() {
         sink(HookEvent::PermissionChanged(
@@ -367,6 +426,8 @@ fn run_tap_thread(
         settings,
         app_ctx,
         sink: Arc::clone(&sink),
+        voice,
+        health,
         processor: HookProcessor::new(),
         resync_requested,
         voice_reset,
@@ -426,16 +487,27 @@ fn run_tap_thread(
         log_hook("macOS CGEventTap started.");
 
         if !stop.load(Ordering::SeqCst) {
+            if let Some(voice) = ctx.voice.as_deref() {
+                ctx.health.report(voice, CGEvent::tap_is_enabled(&port));
+            }
             CFRunLoop::run();
         }
 
         CGEvent::tap_enable(&port, false);
+        // SAFETY: `source` was added to `rl` under `kCFRunLoopCommonModes` above.
         unsafe {
             rl.remove_source(Some(&source), kCFRunLoopCommonModes);
         }
-        *tap_port_slot.lock().unwrap() = None;
-        *run_loop_slot.lock().unwrap() = None;
+        if let Ok(mut guard) = tap_port_slot.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = run_loop_slot.lock() {
+            *guard = None;
+        }
         ctx.tap_port = None;
+        if let Some(voice) = ctx.voice.as_deref() {
+            ctx.health.report(voice, false);
+        }
 
         if stop.load(Ordering::SeqCst) {
             break;
@@ -468,11 +540,19 @@ unsafe extern "C-unwind" fn tap_callback(
         if event_type == CGEventType::TapDisabledByTimeout
             || event_type == CGEventType::TapDisabledByUserInput
         {
+            if let Some(voice) = ctx.voice.as_deref() {
+                ctx.health.report(voice, false);
+            }
             if let Some(port) = &ctx.tap_port {
                 CGEvent::tap_enable(port, true);
             }
             ctx.held_keys = 0;
             ctx.processor.resync_modifiers(&[]);
+            if let Some(voice) = ctx.voice.as_deref()
+                && ctx.tap_port.as_deref().is_some_and(CGEvent::tap_is_enabled)
+            {
+                ctx.health.report(voice, true);
+            }
             log_hook(format!("CGEventTap re-enabled after {:?}.", event_type));
             return event_ptr.as_ptr();
         }
@@ -501,6 +581,15 @@ unsafe extern "C-unwind" fn tap_callback(
                 | CGEventType::ScrollWheel
         ) {
             ctx.processor.on_mouse_event();
+            if let Some(voice) = ctx.voice.as_deref() {
+                let source_pid = CGEvent::integer_value_field(
+                    Some(event),
+                    CGEventField::EventSourceUnixProcessID,
+                );
+                if source_pid == 0 {
+                    voice.on_pointer();
+                }
+            }
             return event_ptr.as_ptr();
         }
 
@@ -509,6 +598,29 @@ unsafe extern "C-unwind" fn tap_callback(
             CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
         ) {
             return event_ptr.as_ptr();
+        }
+
+        let keycode =
+            CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode) as u16;
+        let raw_flags = CGEvent::flags(Some(event)).0;
+        if let Some(voice) = ctx.voice.as_deref() {
+            let source_pid =
+                CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID);
+            let autorepeat =
+                CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat)
+                    != 0;
+            let raw = native_key_event(
+                event_type == CGEventType::FlagsChanged,
+                event_type == CGEventType::KeyDown,
+                keycode,
+                raw_flags,
+                user_data,
+                source_pid,
+                autorepeat,
+            );
+            if apply_voice_decision(voice.on_key(raw), &mut ctx.processor) {
+                return std::ptr::null_mut();
+            }
         }
 
         // Resync modifiers & held keys after Sleep/Wake or session unlock (P1.3).
@@ -525,8 +637,6 @@ unsafe extern "C-unwind" fn tap_callback(
         // Apply any explicit pre-paste / voice word reset before processing the next real key.
         ctx.processor.sync_voice_reset_signal(&ctx.voice_reset);
 
-        let keycode =
-            CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode) as u16;
         if keycode < 128 {
             match event_type {
                 CGEventType::KeyDown => ctx.held_keys |= 1u128 << keycode,
@@ -534,7 +644,6 @@ unsafe extern "C-unwind" fn tap_callback(
                 _ => {}
             }
         }
-        let raw_flags = CGEvent::flags(Some(event)).0;
         let logical = keymap::map_keycode(keycode);
         let pressed = match event_type {
             CGEventType::KeyDown => true,

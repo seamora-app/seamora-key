@@ -1677,3 +1677,230 @@ fn explicit_pre_paste_reset_signal_resets_word_before_next_real_key_without_hook
     sig.request_reset();
     assert!(p.sync_voice_reset_signal(&sig) && tap(&mut p, &opts, 2, Space, 49) == PassThrough);
 }
+
+fn apply_screen_key(
+    p: &mut HookProcessor,
+    opts: &Options,
+    opts_gen: u64,
+    screen: &mut String,
+    ch: char,
+) -> HookAction {
+    let (lk, raw, shift) = match ch {
+        ' ' => (LogicalKey::Space, 0x31, false),
+        c if c.is_ascii_alphabetic() => (
+            LogicalKey::Letter(c.to_ascii_uppercase() as u8),
+            c.to_ascii_uppercase() as u32,
+            c.is_ascii_uppercase(),
+        ),
+        _ => panic!("unsupported test char {ch:?}"),
+    };
+    let action = p.handle_key(
+        key(lk, raw, true, shift, false, false, false, false),
+        opts,
+        opts_gen,
+        true,
+    );
+    match &action {
+        HookAction::PassThrough => screen.push(ch),
+        HookAction::Swallow | HookAction::ToggleMode | HookAction::ToggleCapsLock => {}
+        HookAction::Inject { edit, trailing } => {
+            for _ in 0..edit.delete {
+                screen.pop();
+            }
+            screen.push_str(&edit.insert);
+            if let TrailingAction::Char(t) = trailing {
+                screen.push(*t);
+            }
+        }
+    }
+    let _ = p.handle_key(
+        key(lk, raw, false, shift, false, false, false, false),
+        opts,
+        opts_gen,
+        true,
+    );
+    action
+}
+
+#[test]
+fn suppress_mode_chord_invalidates_chords_without_resetting_word_or_sticking_modifiers() {
+    use HookAction::{PassThrough, ToggleMode};
+    use LogicalKey::{LCtrl, LShift, RShift};
+
+    let mut p = HookProcessor::new();
+    let opts = Options::defaults();
+
+    // 1. LShift + RShift chord suppressed mid-word keeps active word and clears down_mods cleanly.
+    type_word(&mut p, &opts, 1, b"TI");
+    assert_eq!(p.engine().word(), "ti");
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, true, true, false), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(RShift, 2, true, true, false), &opts, 1, true),
+        PassThrough
+    );
+    p.suppress_mode_chord();
+    assert_eq!(p.engine().word(), "ti");
+    assert_eq!(
+        p.handle_key(mod_key(RShift, 2, false, true, false), &opts, 1, true),
+        PassThrough
+    );
+    assert!(!p.is_mod_down(RShift));
+    assert!(p.is_mod_down(LShift));
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, false, false, false), &opts, 1, true),
+        PassThrough
+    );
+    assert!(!p.is_mod_down(LShift));
+    assert_eq!(p.engine().word(), "ti");
+
+    // Subsequent LShift + RShift toggles V/E normally once all modifiers were released.
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, true, true, false), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(RShift, 2, true, true, false), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(RShift, 2, false, true, false), &opts, 1, true),
+        ToggleMode
+    );
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, false, false, false), &opts, 1, true),
+        PassThrough
+    );
+
+    // 2. Ctrl + Shift chord suppressed does not toggle and leaves no stuck modifiers.
+    assert_eq!(
+        p.handle_key(mod_key(LCtrl, 3, true, false, true), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, true, true, true), &opts, 1, true),
+        PassThrough
+    );
+    p.suppress_mode_chord();
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, false, false, true), &opts, 1, true),
+        PassThrough
+    );
+    assert!(!p.is_mod_down(LShift));
+    assert_eq!(
+        p.handle_key(mod_key(LCtrl, 3, false, false, false), &opts, 1, true),
+        PassThrough
+    );
+    assert!(!p.is_mod_down(LCtrl));
+
+    // Subsequent Ctrl + Shift toggles normally.
+    assert_eq!(
+        p.handle_key(mod_key(LCtrl, 3, true, false, true), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, true, true, true), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, false, false, true), &opts, 1, true),
+        ToggleMode
+    );
+    assert_eq!(
+        p.handle_key(mod_key(LCtrl, 3, false, false, false), &opts, 1, true),
+        PassThrough
+    );
+
+    // 3. Calling suppress_mode_chord with no modifiers down must not break the next toggle chord.
+    p.suppress_mode_chord();
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, true, true, false), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(RShift, 2, true, true, false), &opts, 1, true),
+        PassThrough
+    );
+    assert_eq!(
+        p.handle_key(mod_key(RShift, 2, false, true, false), &opts, 1, true),
+        ToggleMode
+    );
+    assert_eq!(
+        p.handle_key(mod_key(LShift, 1, false, false, false), &opts, 1, true),
+        PassThrough
+    );
+}
+
+#[test]
+fn swallowed_ptt_between_telex_words_preserves_composition_and_mode() {
+    use seamora_host_policy::hotkey::HookCallbackDecision;
+    use seamora_platform::voice::apply_voice_decision;
+
+    let opts = Options::defaults();
+
+    for ptt_mod in [LogicalKey::RAlt, LogicalKey::RCtrl] {
+        let mut p = HookProcessor::new();
+        let mut screen = String::new();
+
+        for ch in "tieengs".chars() {
+            let act = apply_screen_key(&mut p, &opts, 1, &mut screen, ch);
+            assert_ne!(act, HookAction::ToggleMode);
+        }
+        assert_eq!(screen, "tiếng");
+        assert_eq!(p.engine().word(), "tiếng");
+
+        // PTT modifier press and release are swallowed before reaching HookProcessor.
+        assert!(apply_voice_decision(
+            HookCallbackDecision::Swallow {
+                suppress_ve_modifier_toggle: true,
+            },
+            &mut p,
+        ));
+        assert!(!p.is_mod_down(ptt_mod));
+        assert_eq!(p.engine().word(), "tiếng");
+
+        assert!(apply_voice_decision(
+            HookCallbackDecision::Swallow {
+                suppress_ve_modifier_toggle: true,
+            },
+            &mut p,
+        ));
+        assert!(!p.is_mod_down(ptt_mod));
+        assert_eq!(p.engine().word(), "tiếng");
+
+        for ch in " vieejt".chars() {
+            let act = apply_screen_key(&mut p, &opts, 1, &mut screen, ch);
+            assert_ne!(act, HookAction::ToggleMode);
+        }
+        assert_eq!(screen, "tiếng việt");
+        assert!(!p.is_mod_down(ptt_mod));
+    }
+}
+
+#[test]
+fn after_on_voice_event_next_telex_word_starts_clean() {
+    let mut p = HookProcessor::new();
+    let opts = Options::defaults();
+    let mut screen = String::new();
+
+    for ch in "tieengs".chars() {
+        apply_screen_key(&mut p, &opts, 1, &mut screen, ch);
+    }
+    assert_eq!(screen, "tiếng");
+    assert_eq!(p.engine().word(), "tiếng");
+
+    p.on_voice_event();
+    assert!(p.engine().word().is_empty());
+    assert!(p.is_voice_reset_pending());
+
+    let mut next_word = String::new();
+    for ch in "vieejt".chars() {
+        let act = apply_screen_key(&mut p, &opts, 1, &mut next_word, ch);
+        assert_ne!(act, HookAction::ToggleMode);
+    }
+    assert_eq!(next_word, "việt");
+    assert_eq!(p.engine().word(), "việt");
+    assert!(!p.is_voice_reset_pending());
+}

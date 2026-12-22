@@ -502,3 +502,117 @@ fn sensitive_targets_block_before_mic_and_voice_fault_keeps_keyboard_hook_alive(
     assert_eq!(fault_ctrl.phase_kind(), HostPhaseKind::NotReady);
     assert!(fault_ctrl.should_keyboard_hook_stay_active());
 }
+
+#[test]
+fn poll_target_recording_allows_unverifiable_and_activity_epoch_but_cancels_real_mismatch() {
+    let clock = FakeClock::new(0);
+    let mut ctrl = make_ready_controller();
+    let word_reset = Rc::new(WordResetSync::new());
+    let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
+    let mut clipboard = FakeClipboard::with_items(Vec::new());
+
+    // 1) Unknown/unverifiable target allows hold-only recording without poll_target cancelling.
+    let mut unknown = safe_target(0);
+    unknown.continuity_verifiable = false;
+    let unknown_targets = FakeTargetProvider::new(unknown);
+    let cmds = ctrl.handle_hotkey_signal(HotkeySignal::PttDown, &clock, &unknown_targets);
+    let sid_unknown = extract_started_session(&cmds);
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
+    assert!(ctrl.poll_target(&unknown_targets).is_empty());
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
+
+    // After stopping, poll_target while Waiting revokes permit with UnknownSafety -> HeldUnknownSafety.
+    ctrl.handle_hotkey_signal(HotkeySignal::PttUp, &clock, &unknown_targets);
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Waiting);
+    assert_eq!(
+        ctrl.poll_target(&unknown_targets),
+        vec![HostCommand::SessionHold {
+            session_id: sid_unknown,
+            reason: SessionHoldReason::UnknownSafety,
+        }]
+    );
+    // Repeated poll_target does not re-emit SessionHold.
+    assert!(ctrl.poll_target(&unknown_targets).is_empty());
+
+    let res = {
+        let mut waiter = FakeWaiter::new(&clock);
+        let mut rt = InjectionRuntime {
+            clock: &clock,
+            waiter: &mut waiter,
+            targets: &unknown_targets,
+            sink: &mut sink,
+            clipboard: &mut clipboard,
+            word_reset: &word_reset,
+        };
+        ctrl.handle_insert(sid_unknown, "hold only", &mut rt)
+    };
+    assert!(matches!(
+        res.as_slice(),
+        [HostCommand::InsertResult(r)]
+            if r.session_id == sid_unknown
+                && r.status == InsertStatus::HeldUnknownSafety
+                && r.status.as_protocol_str() == "held_unknown_safety"
+    ));
+    assert!(sink.calls.is_empty());
+
+    // 2) User activity advancing epoch during Recording must NOT cancel recording on poll_target.
+    let targets = FakeTargetProvider::new(safe_target(0));
+    let cmds2 = ctrl.handle_hotkey_signal(HotkeySignal::PttDown, &clock, &targets);
+    let sid2 = extract_started_session(&cmds2);
+    assert!(ctrl.on_user_activity(ActivityEvent::PhysicalKey).is_empty());
+    assert!(ctrl.poll_target(&targets).is_empty());
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
+
+    // A transient unverifiable snapshot while Recording also must NOT cancel recording.
+    targets.update_snapshot(|s| s.continuity_verifiable = false);
+    assert!(ctrl.poll_target(&targets).is_empty());
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
+
+    // Restoring verifiability with a real target mismatch (window change) DOES cancel recording.
+    targets.update_snapshot(|s| {
+        s.continuity_verifiable = true;
+        s.window.as_mut().unwrap().window_id = 777;
+    });
+    assert_eq!(
+        ctrl.poll_target(&targets),
+        vec![HostCommand::SessionCancel {
+            session_id: sid2,
+            reason: CancelReason::TargetChangedWhileRecording,
+        }]
+    );
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Ready);
+
+    // 3) Becoming unverifiable while Waiting revokes permit with UnknownSafety.
+    let targets3 = FakeTargetProvider::new(safe_target(0));
+    let cmds3 = ctrl.handle_hotkey_signal(HotkeySignal::PttDown, &clock, &targets3);
+    let sid3 = extract_started_session(&cmds3);
+    ctrl.handle_hotkey_signal(HotkeySignal::PttUp, &clock, &targets3);
+    targets3.update_snapshot(|s| {
+        s.focus.as_mut().unwrap().element_token = None;
+    });
+    assert_eq!(
+        ctrl.poll_target(&targets3),
+        vec![HostCommand::SessionHold {
+            session_id: sid3,
+            reason: SessionHoldReason::UnknownSafety,
+        }]
+    );
+    let res3 = {
+        let mut waiter = FakeWaiter::new(&clock);
+        let mut rt = InjectionRuntime {
+            clock: &clock,
+            waiter: &mut waiter,
+            targets: &targets3,
+            sink: &mut sink,
+            clipboard: &mut clipboard,
+            word_reset: &word_reset,
+        };
+        ctrl.handle_insert(sid3, "unknown while waiting", &mut rt)
+    };
+    assert!(matches!(
+        res3.as_slice(),
+        [HostCommand::InsertResult(r)]
+            if r.session_id == sid3 && r.status == InsertStatus::HeldUnknownSafety
+    ));
+    assert!(sink.calls.is_empty());
+}

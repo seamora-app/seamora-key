@@ -370,7 +370,10 @@ fn rename_preserves_unknown_settings_and_startup_choice() {
     let dir = temp_dir("rename-migration");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.ini");
-    let fixture = include_str!("fixtures/migration/settings.ini");
+    let fixture = include_str!("fixtures/migration/settings.ini").replace(
+        "[Future]",
+        "VoiceEnabled=True\nVoiceHotkey=right_alt\nVoiceMode=ptt\n[Future]",
+    );
     std::fs::write(&path, format!("\u{feff}{fixture}")).unwrap();
     let startup = Arc::new(MemoryStartupAdapter::new(false));
     let store = SettingsStore::open(dir.clone(), startup.clone());
@@ -382,6 +385,9 @@ fn rename_preserves_unknown_settings_and_startup_choice() {
     store.save().unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(text.matches("FutureSetting=Giá trị=x").count(), 1);
+    assert_eq!(text.matches("VoiceEnabled=True").count(), 1);
+    assert_eq!(text.matches("VoiceHotkey=right_alt").count(), 1);
+    assert_eq!(text.matches("VoiceMode=ptt").count(), 1);
     assert!(text.contains("[Future]\nMode=custom"));
     let reopened = SettingsStore::open(dir.clone(), startup);
     assert!(reopened.current().english_ui);

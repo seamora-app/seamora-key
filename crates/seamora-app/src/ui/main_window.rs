@@ -1,7 +1,7 @@
 use std::fmt;
 
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, space, text, toggler,
+    button, checkbox, column, container, pick_list, row, rule, scrollable, space, text, toggler,
 };
 use iced::{Alignment, Color, Element, Length, Padding};
 use seamora_core::converter::Charset;
@@ -21,7 +21,22 @@ use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR};
 pub enum MainTab {
     #[default]
     General,
+    Extension,
     Advanced,
+}
+
+/// Ordered control-panel tabs shown in the main window header.
+pub fn visible_tabs(has_extension: bool) -> Vec<MainTab> {
+    if has_extension {
+        vec![MainTab::General, MainTab::Extension, MainTab::Advanced]
+    } else {
+        vec![MainTab::General, MainTab::Advanced]
+    }
+}
+
+pub struct ExtensionTabView<'a> {
+    pub label: String,
+    pub content: Option<Element<'a, Message>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +141,7 @@ pub fn hud_view(vietnamese: bool, english: bool) -> Element<'static, Message> {
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     opts: &'a Options,
+    extension_tab: Option<ExtensionTabView<'a>>,
     save_enabled: bool,
     startup_saved_notice: bool,
     active_tab: MainTab,
@@ -175,7 +191,9 @@ pub fn view<'a>(
         );
     }
 
+    let has_extension = extension_tab.is_some();
     let is_general = active_tab == MainTab::General;
+    let is_extension = active_tab == MainTab::Extension;
     let is_advanced = active_tab == MainTab::Advanced;
     let adv_active_count = count_active_advanced(opts, os);
     let adv_tab_label = if adv_active_count > 0 {
@@ -184,25 +202,46 @@ pub fn view<'a>(
         t(en, "Nâng cao", "Advanced").to_string()
     };
 
-    let tab_general_btn = button(
-        text(t(en, "Cơ bản", "General"))
-            .size(12)
-            .font(if is_general { FONT_BOLD } else { FONT_REGULAR }),
-    )
-    .padding([4, 13])
-    .style(theme::btn_segment(is_general))
-    .on_press(Message::SetMainTab(MainTab::General));
-
-    let tab_advanced_btn = button(text(adv_tab_label).size(12).font(if is_advanced {
-        FONT_BOLD
-    } else {
-        FONT_REGULAR
-    }))
-    .padding([4, 13])
-    .style(theme::btn_segment(is_advanced))
-    .on_press(Message::SetMainTab(MainTab::Advanced));
-
-    let nav_row = row![tab_general_btn, tab_advanced_btn].spacing(2);
+    let ext_label = extension_tab.as_ref().map(|ext| ext.label.clone());
+    let mut nav_row = row![].spacing(2);
+    for tab in visible_tabs(has_extension) {
+        let btn: Element<'a, Message> = match tab {
+            MainTab::General => button(
+                text(t(en, "Cơ bản", "General"))
+                    .size(12)
+                    .font(if is_general { FONT_BOLD } else { FONT_REGULAR }),
+            )
+            .padding([4, 13])
+            .style(theme::btn_segment(is_general))
+            .on_press(Message::SetMainTab(MainTab::General))
+            .into(),
+            MainTab::Extension => button(
+                text(ext_label.clone().unwrap_or_default())
+                    .size(12)
+                    .font(if is_extension {
+                        FONT_BOLD
+                    } else {
+                        FONT_REGULAR
+                    }),
+            )
+            .padding([4, 13])
+            .style(theme::btn_segment(is_extension))
+            .on_press(Message::SetMainTab(MainTab::Extension))
+            .into(),
+            MainTab::Advanced => {
+                button(text(adv_tab_label.clone()).size(12).font(if is_advanced {
+                    FONT_BOLD
+                } else {
+                    FONT_REGULAR
+                }))
+                .padding([4, 13])
+                .style(theme::btn_segment(is_advanced))
+                .on_press(Message::SetMainTab(MainTab::Advanced))
+                .into()
+            }
+        };
+        nav_row = nav_row.push(btn);
+    }
     let nav_tabs = container(nav_row).padding(2).style(theme::pill_track_style);
 
     let convert_btn = button(text(t(en, "Công cụ →", "Tools →")).size(12))
@@ -437,6 +476,13 @@ pub fn view<'a>(
 
     let tab_content: Element<'a, Message> = match active_tab {
         MainTab::General => general_tab(opts, os, en),
+        MainTab::Extension => match extension_tab.and_then(|ext| ext.content) {
+            Some(content) => scrollable(container(content).width(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            None => general_tab(opts, os, en),
+        },
         MainTab::Advanced => advanced_tab(opts, os, is_elevated, en),
     };
     body_col = body_col.push(tab_content);
