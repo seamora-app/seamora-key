@@ -324,6 +324,62 @@ pub fn add_secure_input_badge(src: &RgbaImage, monochrome: bool) -> RgbaImage {
     }
 }
 
+/// On/off switch glyph for a two-state menu item. It sits in the icon column, so the item's text
+/// lines up with its neighbours (a native check mark lives in a different column).
+///
+/// On is an accent pill with a white knob on the right; off is an outline with the knob on the left.
+fn switch_glyph(size: u32, on: bool, off_rgb: [u8; 3]) -> RgbaImage {
+    const ON_RGB: [u8; 3] = [0x0F, 0x6C, 0xBD];
+    let n = size as f32;
+    let (half_w, r) = (0.46 * n, 0.27 * n);
+    let stroke = (0.075 * n).max(1.2);
+    let c = n / 2.0;
+    let knob_x = if on { c + half_w - r } else { c - half_w + r };
+    let knob_r = if on { r - stroke } else { r - 2.0 * stroke };
+    let coverage = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let axis_x = px.clamp(c - half_w + r, c + half_w - r);
+            let pill = (px - axis_x).hypot(py - c) - r;
+            let knob = coverage((px - knob_x).hypot(py - c) - knob_r);
+            let (rgb, alpha) = if on {
+                let mix = |ch: u8| (f32::from(ch) * (1.0 - knob) + 255.0 * knob).round() as u8;
+                (ON_RGB.map(mix), coverage(pill))
+            } else {
+                let outline = coverage(pill) - coverage(pill + stroke);
+                (off_rgb, outline.max(knob))
+            };
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], (alpha * 255.0).round() as u8]);
+        }
+    }
+    RgbaImage {
+        rgba,
+        width: size,
+        height: size,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn menu_switch_icon(on: bool) -> tray_icon::menu::Icon {
+    // Off is a template mask on macOS and slate elsewhere, like the other action icons.
+    let off_rgb = if cfg!(target_os = "macos") {
+        [0, 0, 0]
+    } else {
+        [0x4B, 0x55, 0x63]
+    };
+    let img = switch_glyph(36, on, off_rgb);
+    tray_icon::menu::Icon::from_rgba(img.rgba, img.width, img.height).expect("switch icon valid")
+}
+
+#[cfg(target_os = "windows")]
+fn win_switch_bitmap(on: bool, size: u32) -> seamora_platform::windows::tray_menu::WinMenuBitmap {
+    let img = switch_glyph(size, on, [0x37, 0x41, 0x51]);
+    seamora_platform::windows::tray_menu::WinMenuBitmap::from_rgba(&img.rgba, size, size)
+        .expect("switch HBITMAP valid")
+}
+
 #[cfg(not(target_os = "macos"))]
 fn target_tray_icon_size() -> u32 {
     #[cfg(target_os = "windows")]
@@ -481,6 +537,8 @@ pub struct MenuIcons {
     pub shield: tray_icon::menu::Icon,
     #[cfg(target_os = "macos")]
     pub shield_alert: tray_icon::menu::Icon,
+    pub switch_on: tray_icon::menu::Icon,
+    pub switch_off: tray_icon::menu::Icon,
     pub exit: tray_icon::menu::Icon,
 }
 
@@ -532,6 +590,8 @@ pub fn menu_icons() -> MenuIcons {
         shield: menu_action_icon(MENU_SHIELD_PNG),
         #[cfg(target_os = "macos")]
         shield_alert: menu_tinted_icon(MENU_SHIELD_PNG, SECURE_INPUT_BADGE_RGB),
+        switch_on: menu_switch_icon(true),
+        switch_off: menu_switch_icon(false),
         exit: menu_action_icon(MENU_EXIT_PNG),
     }
 }
@@ -545,6 +605,8 @@ pub struct WinMenuBitmaps {
     pub panel: seamora_platform::windows::tray_menu::WinMenuBitmap,
     pub convert: seamora_platform::windows::tray_menu::WinMenuBitmap,
     pub clipboard: seamora_platform::windows::tray_menu::WinMenuBitmap,
+    pub switch_on: seamora_platform::windows::tray_menu::WinMenuBitmap,
+    pub switch_off: seamora_platform::windows::tray_menu::WinMenuBitmap,
     pub exit: seamora_platform::windows::tray_menu::WinMenuBitmap,
 }
 
@@ -583,6 +645,8 @@ pub fn win_menu_bitmaps() -> WinMenuBitmaps {
         panel: win_menu_bitmap(MENU_PANEL_PNG, slate, size),
         convert: win_menu_bitmap(MENU_CONVERT_PNG, slate, size),
         clipboard: win_menu_bitmap(MENU_CLIPBOARD_PNG, slate, size),
+        switch_on: win_switch_bitmap(true, size),
+        switch_off: win_switch_bitmap(false, size),
         exit: win_menu_bitmap(MENU_EXIT_PNG, slate, size),
     }
 }
@@ -696,6 +760,28 @@ mod tests {
         let _icons = menu_icons();
         #[cfg(target_os = "windows")]
         let _bitmaps = win_menu_bitmaps();
+    }
+
+    #[test]
+    fn switch_glyph_shows_the_knob_on_the_side_of_its_state() {
+        for size in [16u32, 20, 24, 32, 36, 48] {
+            let on = switch_glyph(size, true, [0; 3]);
+            let off = switch_glyph(size, false, [0; 3]);
+            let px = |img: &RgbaImage, fx: f32| {
+                let (x, y) = ((fx * size as f32) as usize, size as usize / 2);
+                let o = (y * size as usize + x) * 4;
+                [
+                    img.rgba[o],
+                    img.rgba[o + 1],
+                    img.rgba[o + 2],
+                    img.rgba[o + 3],
+                ]
+            };
+            assert_eq!(px(&on, 0.69), [255; 4], "{size}: on knob is right");
+            assert_eq!(px(&on, 0.3), [0x0F, 0x6C, 0xBD, 255], "{size}: on fill");
+            assert_eq!(px(&off, 0.31)[3], 255, "{size}: off knob is left");
+            assert_eq!(px(&off, 0.65)[3], 0, "{size}: off is hollow");
+        }
     }
 
     #[test]

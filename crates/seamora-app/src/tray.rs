@@ -1,7 +1,7 @@
 use seamora_core::i18n::t;
 use seamora_core::settings::Options;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
-use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuId, PredefinedMenuItem};
+use tray_icon::menu::{IconMenuItem, Menu, MenuId, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::extension::{ExtensionMenu, extension_menu_changed, extension_menu_id};
@@ -66,19 +66,19 @@ fn set_menu_action_icon(item: &IconMenuItem, icon: tray_icon::menu::Icon) {
     item.set_icon(Some(icon));
 }
 
-fn new_extension_check_item(spec: &ExtensionMenu) -> CheckMenuItem {
-    CheckMenuItem::with_id(
+fn new_extension_item(spec: &ExtensionMenu) -> IconMenuItem {
+    IconMenuItem::with_id(
         extension_menu_id(spec.id),
         &spec.label,
         spec.enabled,
-        spec.checked,
+        None,
         None,
     )
 }
 
 struct ExtensionItemSlot {
     id: &'static str,
-    item: CheckMenuItem,
+    item: IconMenuItem,
     separator: PredefinedMenuItem,
 }
 
@@ -253,7 +253,7 @@ impl TrayController {
             .map_err(|e| e.to_string())?;
 
         let ext_slot = if let Some(spec) = &extension_menu {
-            let item = new_extension_check_item(spec);
+            let item = new_extension_item(spec);
             let separator = PredefinedMenuItem::separator();
             menu.append(&item).map_err(|e| e.to_string())?;
             menu.append(&separator).map_err(|e| e.to_string())?;
@@ -350,6 +350,7 @@ impl TrayController {
             exit_item,
         };
         ctrl.refresh_host_items(opts, hook_ok, permission, None, None, None);
+        ctrl.sync_extension_switch();
         Ok((ctrl, ids))
     }
 
@@ -511,11 +512,6 @@ impl TrayController {
 
     pub fn refresh_extension_menu(&mut self, next: Option<ExtensionMenu>) {
         if !extension_menu_changed(self.last_extension_menu.as_ref(), next.as_ref()) {
-            // `muda` toggles a `CheckMenuItem`'s native checkmark on click before the app decides,
-            // so always re-apply the authoritative state even when the model did not change.
-            if let (Some(slot), Some(spec)) = (&self.ext_slot, &next) {
-                slot.item.set_checked(spec.checked);
-            }
             return;
         }
         match &next {
@@ -525,10 +521,9 @@ impl TrayController {
                     if slot.id == spec.id {
                         slot.item.set_text(&spec.label);
                         slot.item.set_enabled(spec.enabled);
-                        slot.item.set_checked(spec.checked);
                     } else {
                         let layout = tray_menu_layout(cfg!(target_os = "macos"), true);
-                        let item = new_extension_check_item(spec);
+                        let item = new_extension_item(spec);
                         let _ = self.menu.remove(&slot.item);
                         if let Some(item_pos) = layout.extension_item_pos {
                             let _ = self.menu.insert(&item, item_pos);
@@ -539,7 +534,7 @@ impl TrayController {
                     }
                 } else {
                     let layout = tray_menu_layout(cfg!(target_os = "macos"), true);
-                    let item = new_extension_check_item(spec);
+                    let item = new_extension_item(spec);
                     let separator = PredefinedMenuItem::separator();
                     if let (Some(item_pos), Some(sep_pos)) =
                         (layout.extension_item_pos, layout.extension_separator_pos)
@@ -571,6 +566,51 @@ impl TrayController {
             }
         }
         self.last_extension_menu = next;
+        self.sync_extension_switch();
+    }
+
+    /// Draw the extension item's on/off state in the menu's icon column.
+    fn sync_extension_switch(&self) {
+        let (Some(slot), Some(spec)) = (&self.ext_slot, &self.last_extension_menu) else {
+            return;
+        };
+        #[cfg(not(target_os = "windows"))]
+        {
+            if spec.checked {
+                slot.item.set_icon(Some(self.menu_icons.switch_on.clone()));
+            } else {
+                set_menu_action_icon(&slot.item, self.menu_icons.switch_off.clone());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use tray_icon::menu::ContextMenu;
+                // SAFETY: `self.menu` is a live `muda::Menu` used on the main thread and
+                // `ns_menu()` returns its backing `NSMenu*`.
+                unsafe {
+                    seamora_platform::macos::dock::show_menu_item_images(self.menu.ns_menu());
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = slot;
+            let bitmap = if spec.checked {
+                &self.win_menu_bitmaps.switch_on
+            } else {
+                &self.win_menu_bitmaps.switch_off
+            };
+            if let Some(pos) = tray_menu_layout(false, true).extension_item_pos {
+                // SAFETY: `self.win_hmenu` is a live `HMENU` owned by `self.menu`, `pos` is the
+                // extension item's index, and `self.win_menu_bitmaps` outlives the menu.
+                unsafe {
+                    seamora_platform::windows::tray_menu::set_hmenu_item_bitmap(
+                        self.win_hmenu,
+                        pos as u32,
+                        bitmap,
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]
