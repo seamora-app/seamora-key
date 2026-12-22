@@ -48,13 +48,13 @@ fn identity_description(has_extension: bool, english: bool) -> &'static str {
     if has_extension {
         t(
             english,
-            "Bộ gõ tiếng Việt của Seamora — gõ tiếng Việt và tiếng Anh liền mạch.",
+            "Bộ gõ tiếng Việt của Seamora, gõ tiếng Việt và tiếng Anh liền mạch.",
             "Vietnamese keyboard by Seamora for seamless Vietnamese and English typing.",
         )
     } else {
         t(
             english,
-            "Bộ gõ tiếng Việt mã nguồn mở của Seamora — gõ tiếng Việt và tiếng Anh liền mạch.",
+            "Bộ gõ tiếng Việt mã nguồn mở của Seamora, gõ tiếng Việt và tiếng Anh liền mạch.",
             "Open-source Vietnamese keyboard by Seamora for seamless Vietnamese and English typing.",
         )
     }
@@ -63,7 +63,7 @@ fn identity_description(has_extension: bool, english: bool) -> &'static str {
 pub fn view<'a>(english: bool, info: AboutInfo) -> Element<'a, Message> {
     let pal = theme::p();
 
-    // --- Left Column: Identity Card + Information Card ---
+    // --- Left Column: Identity Card + Information Card + Privacy Card ---
     let edition_pill = container(
         text(edition_label(info.edition))
             .size(11)
@@ -178,11 +178,6 @@ pub fn view<'a>(english: bool, info: AboutInfo) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(theme::card_style);
 
-    let left_col = column![identity_card, info_card]
-        .spacing(10)
-        .width(Length::FillPortion(46));
-
-    // --- Right Column: Privacy Card + Origin Card + Open-Source Libraries Card ---
     let privacy_card = container(column![
         section_header(t(english, "QUYỀN RIÊNG TƯ", "PRIVACY")),
         rule::horizontal(1).style(theme::flat_divider),
@@ -196,6 +191,11 @@ pub fn view<'a>(english: bool, info: AboutInfo) -> Element<'a, Message> {
     .width(Length::Fill)
     .style(theme::card_style);
 
+    let left_col = column![identity_card, info_card, privacy_card]
+        .spacing(10)
+        .width(Length::FillPortion(46));
+
+    // --- Right Column: Origin Card + Open-Source Libraries Card ---
     let origin_card = container(column![
         section_header(t(english, "NGUỒN GỐC & NỀN TẢNG", "ORIGIN & PLATFORMS")),
         rule::horizontal(1).style(theme::flat_divider),
@@ -203,15 +203,15 @@ pub fn view<'a>(english: bool, info: AboutInfo) -> Element<'a, Message> {
             column![
                 text(t(
                     english,
-                    "Kế thừa nhân VKey (.NET) của tác giả Vũ Xuân Hạ, được viết lại hoàn toàn bằng Rust cho hiệu năng gốc.",
+                    "Kế thừa nhân VKey (.NET) của tác giả Vũ Xuân Hạ, được viết lại hoàn toàn bằng Rust để chạy nhanh và nhẹ hơn.",
                     "Evolved from the VKey (.NET) engine by Vu Xuan Ha, rewritten from scratch in Rust for native performance.",
                 ))
                 .size(11.5)
                 .color(pal.text_primary),
                 text(t(
                     english,
-                    "Dự án được xây dựng 100% bằng coding agent — từ kiến trúc, bộ máy gõ, giao diện đến kiểm thử.",
-                    "Built 100% with coding agents — from architecture and typing engine to desktop UI and tests.",
+                    "Toàn bộ dự án được xây dựng bằng coding agent, từ kiến trúc, bộ máy gõ, giao diện đến kiểm thử.",
+                    "Built entirely with coding agents, from architecture and typing engine to desktop UI and tests.",
                 ))
                 .size(11.5)
                 .color(pal.text_muted),
@@ -246,7 +246,7 @@ pub fn view<'a>(english: bool, info: AboutInfo) -> Element<'a, Message> {
             container(
                 text(t(
                     english,
-                    "Cùng các phụ thuộc tương thích (BSD, ISC, BSL-1.0, MPL-2.0) và phông chữ gốc của hệ điều hành.",
+                    "Cùng các thư viện phụ thuộc có giấy phép tương thích (BSD, ISC, BSL-1.0, MPL-2.0) và phông chữ gốc của hệ điều hành.",
                     "Plus compatible transitive libraries (BSD, ISC, BSL-1.0, MPL-2.0) and native system fonts.",
                 ))
                 .size(10.5)
@@ -259,8 +259,8 @@ pub fn view<'a>(english: bool, info: AboutInfo) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(theme::card_style);
 
-    let right_col = column![privacy_card, origin_card, libs_card]
-        .spacing(8)
+    let right_col = column![origin_card, libs_card]
+        .spacing(10)
         .width(Length::FillPortion(54));
 
     let grid = row![left_col, right_col]

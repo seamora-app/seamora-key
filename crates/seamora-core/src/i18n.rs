@@ -143,11 +143,3 @@ pub fn injection_failed_notice(os: TargetOs, english: bool) -> &'static str {
         ),
     }
 }
-
-pub fn about_description(english: bool) -> &'static str {
-    t(
-        english,
-        "Bộ gõ tiếng Việt cho Windows và macOS",
-        "Vietnamese keyboard for Windows and macOS",
-    )
-}
