@@ -6,21 +6,19 @@ CakCak runs 100% locally and offline: it uses **no microphone**, makes **no netw
 
 ## Installation
 
-The Vietnamese keyboard is now called CakCak. The existing Homebrew token below refers to the previously published keyboard. The new name takes effect on the tap after the release migration. See the [packaging guide](packaging/README.md).
-
 ### macOS (Homebrew)
 
 ```bash
-brew install --cask seamora-app/tap/seamora-key
+brew install --cask seamora-app/tap/cakcak
 ```
 
-Upgrade to new releases anytime:
+Upgrade to new releases anytime (existing `seamora-key` cask users upgrade seamlessly without losing settings):
 
 ```bash
-brew upgrade --cask seamora-key
+brew upgrade --cask cakcak
 ```
 
-Direct `.dmg` downloads (Apple Silicon & Intel, Developer ID signed & Apple notarized) and portable Windows `.zip` builds (`x64` & `ARM64`) are also available on [GitHub Releases](https://github.com/seamora-app/seamora-key/releases/latest).
+Direct `.dmg` downloads (Apple Silicon `arm64` & Intel `x86_64`, Developer ID signed & Apple notarized) and Windows `.zip` builds (`x64`, `ARM64`, and ready-to-run `x64` Portable) are also available on [GitHub Releases](https://github.com/seamora-app/seamora-key/releases/latest). See the [packaging guide](packaging/README.md) for channel details.
 
 ## Workspace Layout
 

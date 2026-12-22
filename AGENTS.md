@@ -73,6 +73,37 @@ On Windows PowerShell:
    - Keep the **Seam Ribbon** app logo (`theme::app_mark`, `AppIcon.ico`, `AppIcon_macos_1024.png`, `AppIcon_64.png`) separate from the `VN_*`/`EN_*` live tray mode icons so `V`/`E` status stays immediately recognizable.
 7. **Before finishing any change:** Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --release`.
 
+## Release Bundle & GitHub Release Rules (CakCak)
+
+When building a **CakCak** release bundle and publishing/updating a GitHub Release (`seamora-app/seamora-key`, tag `cakcak-<version>`), **all** of the following steps are mandatory (see [packaging/README.md](packaging/README.md) for full channel procedures):
+
+1. **Align version & write Changelog (`CHANGELOG.md`):**
+   - Align `[workspace.package].version` in `Cargo.toml`, `CFBundleShortVersionString` and `CFBundleVersion` in `assets/macos/Info.plist` (and pass `<version>.0` to `scripts/build-windows-msix.ps1` if also building Store MSIX).
+   - Move unreleased entries in `CHANGELOG.md` into a dated release section `## [<version>] — <YYYY-MM-DD> (Build <YYYYMMDD>)` with concise user-facing highlights (features, Windows fixes, macOS fixes).
+2. **Build all 5 required release artifacts + `SHA256SUMS.txt`:**
+   - **macOS Apple Silicon (`arm64`):** `cakcak-<version>-macos-arm64.dmg` — Developer ID signed & Apple Notarized + Stapled (`./scripts/build-macos-app.sh --arm64 --dmg --notarize`).
+   - **macOS Intel (`x86_64`):** `cakcak-<version>-macos-x86_64.dmg` — Developer ID signed & Apple Notarized + Stapled (`./scripts/build-macos-app.sh --x86_64 --dmg --notarize`).
+   - **Windows Intel/AMD 64-bit (`x64`):** `cakcak-<version>-windows-x64.zip` (`.\scripts\build-windows.ps1 -Arch x64`) — must contain **only** `CakCak.exe` and `LICENSE` (required by `scripts/render-packages.py`, WinGet, and Scoop).
+   - **Windows ARM64 (`arm64`):** `cakcak-<version>-windows-arm64.zip` (`.\scripts\build-windows.ps1 -Arch arm64`) — must contain **only** `CakCak.exe` and `LICENSE`.
+   - **Windows Portable Intel (`x64`):** `cakcak-<version>-windows-x64-portable.zip` — packaged from the final `x64` `CakCak.exe`, containing `CakCak.exe`, `LICENSE`, and an empty `cakcak.portable` marker file so users can unzip and run directly in Portable Mode (`<exe_dir>\config\`, no Registry/Task Scheduler writes).
+   - **Checksums:** Generate `SHA256SUMS.txt` covering all 5 final artifacts above (never publish ad-hoc/unsigned CI artifacts), and upload all 5 archives + `SHA256SUMS.txt` to the GitHub Release.
+3. **Write complete GitHub Release notes:**
+   - Include release highlights matching `CHANGELOG.md`, a clear download table listing all 5 artifacts + `SHA256SUMS.txt`, the SHA-256 checksums block, and the full changelog compare link.
+   - **macOS Homebrew install/upgrade guide (required):**
+     - Install: `brew install --cask seamora-app/tap/cakcak`
+     - Upgrade: `brew upgrade --cask cakcak` (note automatic rename/upgrade from `seamora-key` without losing settings).
+     - Direct `.dmg` fallback: pick `arm64` (Apple Silicon) or `x86_64` (Intel), drag `CakCak.app` into `Applications`, and grant **Accessibility** (*System Settings → Privacy & Security → Accessibility*).
+   - **Windows download, standard run & portable guide (required):**
+     - Explain which file to pick: `windows-x64.zip` (Windows 10/11 Intel/AMD 64-bit), `windows-arm64.zip` (Windows 11 ARM64 / Snapdragon), or `windows-x64-portable.zip` (Windows 10/11 Intel/AMD 64-bit ready-to-run Portable).
+     - **Standard install/run:** Unzip `windows-x64.zip` (or `windows-arm64.zip`) to a permanent folder and run `CakCak.exe` (settings stored in `%LOCALAPPDATA%\seamora-key\`).
+     - **Portable run:** Unzip `cakcak-<version>-windows-x64-portable.zip` and run `CakCak.exe` directly (`cakcak.portable` is pre-included so config/logs stay in `<folder>\config\` without modifying Registry or Task Scheduler); or from either standard `.zip`, create an empty `cakcak.portable` file next to `CakCak.exe` or run `CakCak.exe --portable`.
+4. **Update Homebrew tap (`seamora-app/homebrew-tap`):**
+   - Run `python3 scripts/render-packages.py <version> <YYYY-MM-DD> --dist <staging>` (against the four core artifacts in `<staging>`) and `python3 scripts/test-packages.py` to generate and verify manifests.
+   - After the GitHub Release assets are live, update `seamora-app/homebrew-tap`:
+     - Update `Casks/cakcak.rb` with the new `version` and exact `sha256` hashes for both `arm` (`macos-arm64.dmg`) and `intel` (`macos-x86_64.dmg`).
+     - Ensure `cask_renames.json` maps `"seamora-key": "cakcak"` (merged into any existing entries; retire legacy `Casks/seamora-key.rb` on migration) and keep the tap `README.md` aligned with `seamora-app/tap/cakcak`.
+     - Verify the published download URLs, hashes, and upgrade path from `seamora-key` without `--zap`.
+
 ## Local Runtime Paths
 
 - **macOS:** `~/Library/Application Support/seamora-key/` (`settings.ini`, `shortcuts.ini`, `hook.log`, `seamora-key.lock`)

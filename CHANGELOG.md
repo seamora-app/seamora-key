@@ -4,18 +4,30 @@ Tất cả thay đổi đáng chú ý của **CakCak** (`vn.key.seamora.app`) đ
 
 ---
 
-## Chưa phát hành
+## [2026.12.22] — 2026-12-22 (Build 20261222)
 
-- Kiểu gõ mặc định là **Telex**. Cài đặt đã lưu của người dùng cũ được giữ nguyên.
-- macOS: khi có cửa sổ đang mở, CakCak hiện trên Dock và trong trình chuyển ứng dụng (Cmd+Tab); đóng hết cửa sổ thì trở về chỉ còn trên thanh menu.
-- Phím tắt tùy chỉnh có thêm phím **Space** (ví dụ Ctrl + Space), kèm cảnh báo khi trùng phím tắt hệ thống.
-- Biểu tượng trên thanh menu có thêm dấu chấm than khi Secure Input đang chặn bộ gõ.
-- Cửa sổ Thông tin được thay bằng tab **Giới thiệu** sau tab Nâng cao.
-- Đổi tên bộ gõ thành CakCak. Giữ định danh ứng dụng, cấu hình, khóa chạy đơn và đăng ký khởi động cũ.
-- Bỏ hai bản Lite/Pro và các thành phần giọng nói trong workspace bộ gõ. Gói mới chỉ chứa bộ gõ.
-- Giữ khóa INI chưa biết khi lưu. Hỗ trợ cả hai marker portable.
-- Đóng gói CakCak cho macOS và Windows. Giữ manifest lịch sử của bản 2026.12.18.
-- Nâng số phiên bản lên 2026.12.22 để bộ cài gộp cập nhật được bản 2026.12.18.
+Bản phát hành **CakCak 2026.12.22** đánh dấu tên gọi chính thức **CakCak** cho bộ gõ tiếng Việt mã nguồn mở (tách gọn hoàn toàn khỏi nhánh Lite/Pro cũ), giữ nguyên toàn bộ cấu hình và đường dẫn nâng cấp liền mạch từ **Seamora Key 2026.12.18**, đồng thời cải thiện trải nghiệm giao diện, phím tắt và độ ổn định trên **macOS** và **Windows**.
+
+### Tính năng mới & Thay đổi nổi bật / Highlights
+
+- **Tên gọi mới CakCak & nâng cấp liền mạch:** Đổi tên gói phát hành thành **CakCak** (`CakCak.app` / `CakCak.exe`), giữ nguyên định danh `vn.key.seamora.app`, thư mục cấu hình `seamora-key`, khóa chạy đơn và cấu hình khởi động cùng hệ thống; bảo toàn các khóa INI chưa biết khi lưu cài đặt.
+- **Kiểu gõ mặc định Telex & phím tắt Space:** Đặt kiểu gõ mặc định cho cài đặt mới là **Telex** (tắt mặc định phụ âm đầu `f/z/w/j`, giữ nguyên cài đặt của người dùng cũ). Bổ sung hỗ trợ phím **Space** trong phím tắt chuyển nhanh (ví dụ `Ctrl + Space`) kèm cảnh báo trùng phím tắt hệ thống.
+- **Tab Giới thiệu tích hợp:** Thay cửa sổ Thông tin tách rời bằng tab **Giới thiệu** ngay trong cửa sổ chính (sau tab Nâng cao) với bố cục gọn gàng, cân đối.
+- **Chế độ Portable mở rộng & gói Windows Portable riêng:** Hỗ trợ cả hai tệp đánh dấu `cakcak.portable` và `seamora-key.portable`; phát hành thêm gói `windows-x64-portable.zip` có sẵn `cakcak.portable` để giải nén và chạy ngay không cần cài đặt.
+- **Đóng gói gọn nhẹ & kênh Homebrew mới:** Gói phát hành chỉ gồm bộ gõ thuần túy, nâng cấp kênh Homebrew sang `seamora-app/tap/cakcak` (tự động chuyển đổi khi nâng cấp từ `seamora-key`).
+
+### Sửa lỗi & Cải thiện macOS / macOS Improvements & Fixes
+
+- **Hiển thị trên Dock & `Cmd+Tab` khi mở cửa sổ:** Khi có cửa sổ đang mở, CakCak xuất hiện trên Dock và trình chuyển ứng dụng; khi đóng hết cửa sổ, tự động thu gọn về chỉ còn trên thanh menu.
+- **Cảnh báo Secure Input trực tiếp trên thanh menu:** Biểu tượng thanh menu hiển thị thêm dấu chấm than khi Secure Input của macOS đang chặn bộ gõ.
+- **Menu khay hệ thống gọn gàng hơn:** Gộp mục mở rộng thành một dòng bật/tắt kèm biểu tượng trạng thái switch ngay ở cột icon.
+
+### Sửa lỗi & Cải thiện Windows / Windows Improvements & Fixes
+
+- **Hỗ trợ phím giữ Right Shift ổn định:** Cho phép dùng `Right Shift` dạng nhấn giữ mà không ảnh hưởng gõ chữ hoa hay `Shift+Click`, tự tạm tắt phím tắt Filter Keys / Sticky Keys trong bộ nhớ khi giữ phím.
+- **Sửa lỗi tái nhập hook (`hook re-entrancy`):** Ngăn panic khi `SendInput` bên trong keyboard hook cấp thấp kích hoạt lại callback đồng thời.
+
+---
 
 ## [2026.12.18] — 2026-12-18 (Build 20261218)
 
