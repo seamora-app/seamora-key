@@ -282,3 +282,30 @@ fn windows_tray_menu_hidpi_bitmap_creates_cleanly() {
     let bmp = WinMenuBitmap::from_rgba(&rgba, size, size).expect("create PARGB32 HBITMAP");
     assert!(!bmp.as_raw().is_null());
 }
+
+#[test]
+fn windows_input_os_adapters_preserve_markers_and_classic_password_primitive() {
+    use seamora_platform::traits::{KEYBOARD_INJECTION_MARKER, VOICE_INJECTION_MARKER};
+
+    assert_eq!(INJECTION_MARKER, KEYBOARD_INJECTION_MARKER);
+    assert_eq!(
+        INJECTION_MARKER,
+        seamora_input_os::KEYBOARD_INJECTION_MARKER
+    );
+    assert_eq!(
+        VOICE_INJECTION_MARKER,
+        seamora_input_os::VOICE_INJECTION_MARKER
+    );
+    assert_ne!(INJECTION_MARKER, VOICE_INJECTION_MARKER);
+
+    assert!(!seamora_input_os::windows::is_classic_password(
+        std::ptr::null_mut()
+    ));
+    assert!(seamora_input_os::windows::is_classic_password_style(
+        "Edit",
+        seamora_input_os::windows::ES_PASSWORD
+    ));
+    assert!(!seamora_input_os::windows::is_classic_password_style(
+        "Edit", 0
+    ));
+}

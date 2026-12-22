@@ -157,3 +157,25 @@ fn keyboard_startup_leaves_other_agents_untouched() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn macos_input_os_adapters_preserve_markers_and_secure_input_api() {
+    use seamora_platform::macos::context::is_secure_event_input_enabled;
+    use seamora_platform::traits::{
+        INJECTION_MARKER, KEYBOARD_INJECTION_MARKER, VOICE_INJECTION_MARKER,
+    };
+
+    assert_eq!(INJECTION_MARKER, KEYBOARD_INJECTION_MARKER);
+    assert_eq!(
+        INJECTION_MARKER,
+        seamora_input_os::KEYBOARD_INJECTION_MARKER
+    );
+    assert_eq!(
+        VOICE_INJECTION_MARKER,
+        seamora_input_os::VOICE_INJECTION_MARKER
+    );
+    assert_ne!(INJECTION_MARKER, VOICE_INJECTION_MARKER);
+
+    let _platform_secure: bool = is_secure_event_input_enabled();
+    let _primitive_secure: bool = seamora_input_os::macos::is_secure_event_input_enabled();
+}

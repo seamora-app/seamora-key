@@ -1560,3 +1560,120 @@ fn p1_shortcuts_in_english_mode_and_esc_restored_capture() {
     assert_eq!(p.take_last_esc_restored().as_deref(), Some("laf"));
     assert_eq!(p.take_last_esc_restored(), None);
 }
+
+fn mod_key(k: LogicalKey, raw: u32, dn: bool, sh: bool, ct: bool) -> KeyInput {
+    key(k, raw, dn, sh, false, ct, false, false)
+}
+
+fn tap(p: &mut HookProcessor, opts: &Options, g: u64, k: LogicalKey, raw: u32) -> HookAction {
+    p.handle_key(mod_key(k, raw, true, false, false), opts, g, true)
+}
+
+fn type_word(p: &mut HookProcessor, opts: &Options, g: u64, word: &[u8]) {
+    for &ch in word {
+        tap(p, opts, g, LogicalKey::Letter(ch), ch as u32);
+    }
+}
+
+#[test]
+fn voice_marker_never_authorizes_actions_and_resets_word_before_next_real_key() {
+    use HookAction::PassThrough;
+    use LogicalKey::{CapsLock, Escape, LCtrl, LShift, Letter, RShift};
+    use seamora_platform::traits::{
+        EventMarkerKind as Mk, INJECTION_MARKER, KEYBOARD_INJECTION_MARKER, VOICE_INJECTION_MARKER,
+    };
+
+    assert_eq!(INJECTION_MARKER, KEYBOARD_INJECTION_MARKER);
+    assert_ne!(INJECTION_MARKER, VOICE_INJECTION_MARKER);
+    assert!(!Mk::Keyboard.can_authorize_action() && !Mk::Voice.can_authorize_action());
+
+    let mut p = HookProcessor::new();
+    let mut opts = Options::defaults();
+    opts.caps_lock_toggle = true;
+    let send = |p: &mut HookProcessor, ev, mk| p.handle_marked_key(ev, mk, &opts, 1, true);
+    let plain = |k, raw, dn| mod_key(k, raw, dn, false, false);
+    let s = || plain(Letter(b'S'), 3, true);
+    type_word(&mut p, &opts, 1, b"VI");
+    assert!(send(&mut p, s(), Mk::Keyboard) == PassThrough && p.engine().word() == "vi");
+    assert!(send(&mut p, s(), Mk::Voice) == PassThrough && p.engine().word().is_empty());
+    assert!(p.is_voice_reset_pending());
+
+    for (a, b, ct) in [(LShift, RShift, false), (LCtrl, LShift, true)] {
+        for ev in [
+            mod_key(a, 10, true, !ct, ct),
+            mod_key(b, 11, true, true, ct),
+            mod_key(b, 11, false, !ct, ct),
+            mod_key(a, 10, false, false, false),
+        ] {
+            assert_eq!(send(&mut p, ev, Mk::Voice), PassThrough);
+        }
+    }
+    assert!(!p.is_mod_down(LShift) && !p.is_mod_down(RShift) && !p.is_mod_down(LCtrl));
+    for (dn, ms) in [(true, 100), (false, 150), (true, 200), (false, 700)] {
+        let ev = plain(CapsLock, 20, dn);
+        assert!(p.handle_marked_key_at(ev, Mk::Voice, &opts, 1, true, ms, None) == PassThrough);
+    }
+
+    assert!(send(&mut p, s(), Mk::None) == PassThrough && p.engine().word() == "s");
+    assert!(!p.is_voice_reset_pending());
+    p.reset_word();
+    type_word(&mut p, &opts, 1, b"LAF");
+    assert_eq!(p.engine().word(), "là");
+    assert!(send(&mut p, plain(Escape, 0x35, true), Mk::Voice) == PassThrough);
+    assert!(p.engine().word().is_empty() && p.take_last_esc_restored().is_none());
+}
+
+#[test]
+fn voice_event_invalidates_active_modifier_chord_without_authorizing_toggle() {
+    use HookAction::{PassThrough, ToggleMode};
+    use LogicalKey::{LShift, RShift};
+    use seamora_platform::traits::EventMarkerKind as Mk;
+
+    let mut p = HookProcessor::new();
+    let opts = Options::defaults();
+    let ok = |p: &mut HookProcessor, ev| p.handle_key(ev, &opts, 1, true) == PassThrough;
+    let ls = |dn, sh| mod_key(LShift, 1, dn, sh, false);
+    let rs = |dn, sh| mod_key(RShift, 2, dn, sh, false);
+
+    assert!(ok(&mut p, ls(true, true)) && ok(&mut p, rs(true, true)));
+    let mid = p.handle_marked_key(rs(false, true), Mk::Voice, &opts, 1, true);
+    assert!(mid == PassThrough && p.is_mod_down(RShift));
+    assert!(ok(&mut p, rs(false, true)) && ok(&mut p, ls(false, false)));
+    assert!(ok(&mut p, ls(true, true)) && ok(&mut p, rs(true, true)));
+    assert_eq!(p.handle_key(rs(false, true), &opts, 1, true), ToggleMode);
+}
+
+#[test]
+fn explicit_pre_paste_reset_signal_resets_word_before_next_real_key_without_hook_events() {
+    use HookAction::PassThrough;
+    use LogicalKey::{Escape, Letter, Space};
+    use seamora_platform::traits::VoiceResetSignal;
+
+    let sig = VoiceResetSignal::new();
+    let mut p = HookProcessor::new();
+    let mut opts = Options::defaults();
+    opts.deferred_english = true;
+
+    type_word(&mut p, &opts, 1, b"VI");
+    assert_eq!(p.engine().word(), "vi");
+    sig.request_reset();
+    assert!(sig.is_pending() && p.sync_voice_reset_signal(&sig) && !sig.is_pending());
+    assert!(tap(&mut p, &opts, 1, Letter(b'S'), 3) == PassThrough && p.engine().word() == "s");
+    p.reset_word();
+    type_word(&mut p, &opts, 1, b"EXE");
+    assert_eq!(p.engine().word(), "ễ");
+    sig.request_reset();
+    assert!(p.sync_voice_reset_signal(&sig) && tap(&mut p, &opts, 1, Space, 49) == PassThrough);
+    type_word(&mut p, &opts, 1, b"LAF");
+    assert_eq!(p.engine().word(), "là");
+    p.request_pre_paste_word_reset();
+    assert_eq!(tap(&mut p, &opts, 1, Escape, 0x35), PassThrough);
+    assert_eq!(p.take_last_esc_restored(), None);
+    opts.vietnamese = false;
+    opts.shortcuts_enabled = true;
+    opts.shortcuts_in_english = true;
+    opts.shortcut_map.insert("vn", "Việt Nam");
+    type_word(&mut p, &opts, 2, b"VN");
+    sig.request_reset();
+    assert!(p.sync_voice_reset_signal(&sig) && tap(&mut p, &opts, 2, Space, 49) == PassThrough);
+}

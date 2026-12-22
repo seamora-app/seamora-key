@@ -62,7 +62,12 @@ impl WinMenuBitmap {
 
         // Convert straight RGBA into Win32 premultiplied BGRA (PARGB32) for crisp menu alpha.
         let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), expected) };
-        for (src_px, dst_px) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             let a = src_px[3] as u32;
             dst_px[0] = ((src_px[2] as u32 * a + 127) / 255) as u8; // B
             dst_px[1] = ((src_px[1] as u32 * a + 127) / 255) as u8; // G

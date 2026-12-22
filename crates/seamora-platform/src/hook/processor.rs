@@ -5,6 +5,7 @@ use seamora_core::engine::Engine;
 use seamora_core::model::{DateTimeSnapshot, expand_shortcut_value};
 use seamora_core::settings::Options;
 use seamora_core::viet::{Edit, InputMethod};
+use seamora_input_os::{EventMarkerKind, VoiceResetSignal};
 
 /// Maximum press-to-release duration (ms) for a Caps Lock tap to toggle VN/EN mode (P1.2).
 pub const CAPS_TAP_THRESHOLD_MS: u64 = 280;
@@ -200,6 +201,9 @@ pub struct HookProcessor {
     /// 0 = none, 1 = L-Shift + R-Shift, 2 = Ctrl + Shift (toggles only on release)
     chord: u8,
     chord_invalid: bool,
+    /// Armed when voice text is emitted or about to be pasted so `reset_word()` is guaranteed to
+    /// run before the next real keystroke even if paste does not pass through the keyboard hook.
+    voice_reset_pending: bool,
 }
 
 impl Default for HookProcessor {
@@ -230,6 +234,7 @@ impl HookProcessor {
             last_options_gen: 0,
             chord: 0,
             chord_invalid: false,
+            voice_reset_pending: false,
         }
     }
 
@@ -248,6 +253,55 @@ impl HookProcessor {
         self.en_macro_word.clear();
     }
 
+    /// Returns `true` when a pre-paste or voice word reset is pending for the next real keystroke.
+    pub fn is_voice_reset_pending(&self) -> bool {
+        self.voice_reset_pending
+    }
+
+    /// Arm an explicit pre-paste / pre-voice word reset so `reset_word()` is guaranteed to run
+    /// before the next real keystroke, even when voice paste bypasses the keyboard hook.
+    pub fn request_pre_paste_word_reset(&mut self) {
+        self.voice_reset_pending = true;
+        self.reset_word();
+        if self.any_modifier_down() {
+            self.chord = 0;
+            self.chord_invalid = true;
+        }
+        self.caps_down_ms = None;
+        self.caps_other_key = false;
+    }
+
+    /// Record an observed synthetic event tagged with `VOICE_INJECTION_MARKER`.
+    ///
+    /// Voice-marked events never authorize any action; they reset the active typing word and arm a
+    /// defensive reset before the next real keystroke.
+    pub fn on_voice_event(&mut self) {
+        self.request_pre_paste_word_reset();
+    }
+
+    /// Consume any cross-thread pre-paste / voice reset signal and arm the processor reset.
+    pub fn sync_voice_reset_signal(&mut self, signal: &VoiceResetSignal) -> bool {
+        if signal.take_pending() {
+            self.request_pre_paste_word_reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume_pending_voice_reset(&mut self) {
+        if self.voice_reset_pending {
+            self.voice_reset_pending = false;
+            self.reset_word();
+            if self.any_modifier_down() {
+                self.chord = 0;
+                self.chord_invalid = true;
+            }
+            self.caps_down_ms = None;
+            self.caps_other_key = false;
+        }
+    }
+
     /// Rebuild modifier state and clear transient word/chord state after session unlock, wake, or stale-key drop.
     pub fn resync_modifiers(&mut self, active_mods: &[LogicalKey]) {
         self.down_mods.clear();
@@ -264,6 +318,7 @@ impl HookProcessor {
         self.caps_other_key = false;
         self.chord = 0;
         self.chord_invalid = self.any_modifier_down();
+        self.voice_reset_pending = false;
     }
 
     /// Remove a stale modifier key reported as released by the OS.
@@ -327,6 +382,52 @@ impl HookProcessor {
         self.handle_key_at(input, options, options_gen, target_allowed, 0, None)
     }
 
+    /// Process a keyboard event tagged with an [`EventMarkerKind`] (compatibility wrapper without
+    /// explicit clock).
+    ///
+    /// - [`EventMarkerKind::Keyboard`]: CakCak's own synthetic output; passes through without
+    ///   resetting the active word or authorizing any action.
+    /// - [`EventMarkerKind::Voice`]: Seamora Voice synthetic output; resets the word buffer and
+    ///   arms a reset before the next real key, and always returns [`HookAction::PassThrough`]
+    ///   (cannot authorize mode toggles, Caps Lock toggles, Esc restore, shortcuts, or injection).
+    /// - [`EventMarkerKind::None`]: real unmarked keystroke; consumes any pending pre-paste or
+    ///   voice reset before delegating to [`Self::handle_key_at`].
+    pub fn handle_marked_key(
+        &mut self,
+        input: KeyInput,
+        marker: EventMarkerKind,
+        options: &Options,
+        options_gen: u64,
+        target_allowed: bool,
+    ) -> HookAction {
+        self.handle_marked_key_at(input, marker, options, options_gen, target_allowed, 0, None)
+    }
+
+    /// Process a keyboard event tagged with an [`EventMarkerKind`] with explicit monotonic clock
+    /// and optional local date/time snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_marked_key_at(
+        &mut self,
+        input: KeyInput,
+        marker: EventMarkerKind,
+        options: &Options,
+        options_gen: u64,
+        target_allowed: bool,
+        now_ms: u64,
+        now_dt: Option<DateTimeSnapshot>,
+    ) -> HookAction {
+        match marker {
+            EventMarkerKind::Keyboard => HookAction::PassThrough,
+            EventMarkerKind::Voice => {
+                self.on_voice_event();
+                HookAction::PassThrough
+            }
+            EventMarkerKind::None => {
+                self.handle_key_at(input, options, options_gen, target_allowed, now_ms, now_dt)
+            }
+        }
+    }
+
     /// Process a single normalized keyboard event with monotonic timestamp `now_ms` (for Caps Lock
     /// tap-vs-hold, P1.2) and optional local `now_dt` (for dynamic macro date/time tokens, P1.4).
     pub fn handle_key_at(
@@ -338,6 +439,8 @@ impl HookProcessor {
         now_ms: u64,
         now_dt: Option<DateTimeSnapshot>,
     ) -> HookAction {
+        self.consume_pending_voice_reset();
+
         if self.last_options_gen != options_gen {
             self.last_options_gen = options_gen;
             self.engine.reset();

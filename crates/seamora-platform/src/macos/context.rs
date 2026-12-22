@@ -97,7 +97,6 @@ const LATIN_INPUT_SOURCES: &[&str] = &[
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    fn IsSecureEventInputEnabled() -> u8;
     fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
     fn TISGetInputSourceProperty(
         input_source: *const c_void,
@@ -323,7 +322,7 @@ impl Default for MacOsContextCache {
 
 /// Returns true when macOS Secure Event Input is active (password fields, `sudo`, Keychain).
 pub fn is_secure_event_input_enabled() -> bool {
-    unsafe { IsSecureEventInputEnabled() != 0 }
+    seamora_input_os::macos::is_secure_event_input_enabled()
 }
 
 /// Must only be invoked on the macOS main thread.

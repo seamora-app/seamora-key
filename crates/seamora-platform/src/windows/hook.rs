@@ -7,6 +7,11 @@ use std::thread::{self, JoinHandle};
 
 use seamora_core::settings::{Options, SettingsStore};
 use seamora_core::viet::Edit;
+use seamora_input_os::windows::{is_classic_edit_class, is_classic_password, window_class_name};
+use seamora_input_os::{
+    MarkedEventDisposition, VoiceResetSignal, classify_windows_extra_info,
+    classify_windows_hook_event,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
     LRESULT, WPARAM,
@@ -37,13 +42,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowThreadProcessId,
-    HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, PeekMessageW, PostThreadMessageW,
-    RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
-    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WNDCLASSW,
+    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GUITHREADINFO, GetForegroundWindow,
+    GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
+    KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
+    WNDCLASSW,
 };
 use windows_sys::core::BOOL;
 
@@ -52,7 +57,7 @@ use crate::hook::processor::{
 };
 use crate::logger::log_hook;
 use crate::time::current_local_datetime;
-use crate::traits::{DeliveryMode, HookEvent, HookEventSink, INJECTION_MARKER};
+use crate::traits::{DeliveryMode, HookEvent, HookEventSink};
 use crate::windows::clipboard::stage_clipboard_for_paste;
 use crate::windows::input::{
     build_clipboard_paste_inputs_with_options, build_edit_inputs_with_options, make_key_input,
@@ -62,7 +67,6 @@ const WATCHDOG_TIMER_ID: usize = 1;
 const WATCHDOG_INTERVAL_MS: u32 = 2_000;
 const REHOOK_MIN_GAP_MS: u32 = 30_000;
 const LLKHF_INJECTED: u32 = 0x10;
-const ES_PASSWORD: i32 = 0x20;
 const LANG_ENGLISH: u16 = 0x0009;
 const LANG_VIETNAMESE: u16 = 0x002A;
 const US_DEVICE_ID: u16 = 0x0409;
@@ -223,6 +227,7 @@ struct WinHookState {
     settings: Arc<SettingsStore>,
     sink: HookEventSink,
     processor: HookProcessor,
+    voice_reset: Arc<VoiceResetSignal>,
     last_external_app_id: Arc<RwLock<Option<String>>>,
     keyboard_hook: HHOOK,
     mouse_hook: HHOOK,
@@ -259,6 +264,7 @@ thread_local! {
 pub struct WindowsInputHook {
     thread_id: Arc<AtomicU32>,
     last_external_app_id: Arc<RwLock<Option<String>>>,
+    voice_reset: Arc<VoiceResetSignal>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -266,6 +272,7 @@ impl WindowsInputHook {
     pub fn start(settings: Arc<SettingsStore>, sink: HookEventSink) -> Result<Self, String> {
         let thread_id = Arc::new(AtomicU32::new(0));
         let last_external_app_id = Arc::new(RwLock::new(None));
+        let voice_reset = Arc::new(VoiceResetSignal::new());
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
         let own_integrity = process_integrity_handle(unsafe { GetCurrentProcess() });
@@ -275,10 +282,11 @@ impl WindowsInputHook {
 
         let tid_bg = Arc::clone(&thread_id);
         let app_id_bg = Arc::clone(&last_external_app_id);
+        let voice_reset_bg = Arc::clone(&voice_reset);
         let worker = thread::Builder::new()
             .name("seamora-key input hook".to_string())
             .spawn(move || {
-                run_win_hook_thread(tid_bg, settings, sink, app_id_bg, ready_tx);
+                run_win_hook_thread(tid_bg, settings, sink, app_id_bg, voice_reset_bg, ready_tx);
             })
             .map_err(|e| format!("Failed to spawn hook thread: {e}"))?;
 
@@ -286,6 +294,7 @@ impl WindowsInputHook {
             Ok(Ok(())) => Ok(Self {
                 thread_id,
                 last_external_app_id,
+                voice_reset,
                 worker: Some(worker),
             }),
             Ok(Err(e)) => {
@@ -298,6 +307,17 @@ impl WindowsInputHook {
 
     pub fn last_external_app_id(&self) -> Option<String> {
         self.last_external_app_id.read().unwrap().clone()
+    }
+
+    /// Shared pre-paste / voice word-reset signal observed by the keyboard hook before real keys.
+    pub fn voice_reset_signal(&self) -> Arc<VoiceResetSignal> {
+        Arc::clone(&self.voice_reset)
+    }
+
+    /// Arm an explicit pre-paste word reset so CakCak calls `reset_word()` before the next real
+    /// keystroke, even when voice paste does not traverse the keyboard hook.
+    pub fn request_voice_word_reset(&self) {
+        self.voice_reset.request_reset();
     }
 }
 
@@ -320,6 +340,7 @@ fn run_win_hook_thread(
     settings: Arc<SettingsStore>,
     sink: HookEventSink,
     last_external_app_id: Arc<RwLock<Option<String>>>,
+    voice_reset: Arc<VoiceResetSignal>,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
     unsafe {
@@ -344,6 +365,7 @@ fn run_win_hook_thread(
             settings,
             sink,
             processor: HookProcessor::new(),
+            voice_reset,
             last_external_app_id,
             keyboard_hook: ptr::null_mut(),
             mouse_hook: ptr::null_mut(),
@@ -739,12 +761,21 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
     if !press && !release {
         return false;
     }
-    if (kb.flags & LLKHF_INJECTED) != 0 {
-        if kb.dwExtraInfo != INJECTION_MARKER as usize && press {
-            st.processor.reset_word();
+    match classify_windows_hook_event((kb.flags & LLKHF_INJECTED) != 0, kb.dwExtraInfo, press) {
+        MarkedEventDisposition::PassThroughKeepWord => return false,
+        MarkedEventDisposition::PassThroughResetWord => {
+            if classify_windows_extra_info(kb.dwExtraInfo).is_voice() {
+                st.processor.on_voice_event();
+            } else {
+                st.processor.reset_word();
+            }
+            return false;
         }
-        return false;
+        MarkedEventDisposition::ProcessRealKey => {}
     }
+
+    // Apply any explicit pre-paste / voice word reset before processing the next real key.
+    st.processor.sync_voice_reset_signal(&st.voice_reset);
 
     let vk = kb.vkCode;
     drop_stale_keys(st, vk as u16);
@@ -827,24 +858,6 @@ fn focus_hwnd(thread: u32, fg: HWND) -> HWND {
     } else {
         fg
     }
-}
-
-fn window_class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 128];
-    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    if len <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..len as usize])
-}
-
-fn is_classic_edit_class(cls: &str) -> bool {
-    cls.eq_ignore_ascii_case("Edit") || cls.to_ascii_lowercase().contains("richedit")
-}
-
-fn is_classic_password(hwnd: HWND) -> bool {
-    let cls = window_class_name(hwnd);
-    is_classic_edit_class(&cls) && (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_PASSWORD) != 0
 }
 
 fn validate_target(st: &mut WinHookState) -> bool {

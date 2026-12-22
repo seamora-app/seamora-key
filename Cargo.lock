@@ -2514,6 +2514,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "seamora-host-policy"
+version = "2026.12.18"
+dependencies = [
+ "getrandom",
+ "unicode-normalization",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "seamora-input-os"
+version = "2026.12.18"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "seamora-platform"
 version = "2026.12.18"
 dependencies = [
@@ -2525,6 +2541,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "seamora-core",
+ "seamora-input-os",
  "windows-sys 0.101.0",
 ]
 

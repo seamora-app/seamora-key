@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/seamora-core",
+    "crates/seamora-host-policy",
+    "crates/seamora-input-os",
     "crates/seamora-platform",
     "crates/seamora-app",
     "crates/cakcak",
@@ -19,6 +21,8 @@ seamora-core = { path = "crates/seamora-core" }
 seamora-platform = { path = "crates/seamora-platform" }
 seamora-app = { path = "crates/seamora-app" }
 unicode-normalization = "0.1"
+unicode-segmentation = "1.14"
+getrandom = "0.4"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool", "crisp", "advanced-shaping", "canvas"] }
 tray-icon = "0.28"
 global-hotkey = "0.11"

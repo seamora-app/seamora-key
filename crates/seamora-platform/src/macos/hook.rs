@@ -19,6 +19,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSNotification, NSObject, NSString};
 use seamora_core::settings::SettingsStore;
 use seamora_core::viet::Edit;
+use seamora_input_os::{MarkedEventDisposition, VoiceResetSignal, classify_macos_hook_event};
 
 use crate::hook::processor::{HookAction, HookProcessor, KeyInput, LogicalKey, TrailingAction};
 use crate::logger::log_hook;
@@ -194,6 +195,7 @@ struct TapContext {
     sink: HookEventSink,
     processor: HookProcessor,
     resync_requested: Arc<AtomicBool>,
+    voice_reset: Arc<VoiceResetSignal>,
     last_frontmost_pid: i32,
     tap_port: Option<CFRetained<CFMachPort>>,
     event_source: Option<CFRetained<CGEventSource>>,
@@ -208,6 +210,7 @@ pub struct MacOsInputHook {
     stop: Arc<AtomicBool>,
     resync_requested: Arc<AtomicBool>,
     recreate_requested: Arc<AtomicBool>,
+    voice_reset: Arc<VoiceResetSignal>,
     run_loop: Arc<Mutex<Option<SendableRunLoop>>>,
     tap_port: Arc<Mutex<Option<SendableTapPort>>>,
     worker: Option<JoinHandle<()>>,
@@ -222,12 +225,14 @@ impl MacOsInputHook {
         let stop = Arc::new(AtomicBool::new(false));
         let resync_requested = Arc::new(AtomicBool::new(false));
         let recreate_requested = Arc::new(AtomicBool::new(false));
+        let voice_reset = Arc::new(VoiceResetSignal::new());
         let run_loop: Arc<Mutex<Option<SendableRunLoop>>> = Arc::new(Mutex::new(None));
         let tap_port: Arc<Mutex<Option<SendableTapPort>>> = Arc::new(Mutex::new(None));
 
         let stop_bg = Arc::clone(&stop);
         let resync_bg = Arc::clone(&resync_requested);
         let recreate_bg = Arc::clone(&recreate_requested);
+        let voice_reset_bg = Arc::clone(&voice_reset);
         let run_loop_bg = Arc::clone(&run_loop);
         let tap_port_bg = Arc::clone(&tap_port);
         let worker = thread::Builder::new()
@@ -237,6 +242,7 @@ impl MacOsInputHook {
                     stop_bg,
                     resync_bg,
                     recreate_bg,
+                    voice_reset_bg,
                     run_loop_bg,
                     tap_port_bg,
                     settings,
@@ -250,10 +256,22 @@ impl MacOsInputHook {
             stop,
             resync_requested,
             recreate_requested,
+            voice_reset,
             run_loop,
             tap_port,
             worker,
         }
+    }
+
+    /// Shared pre-paste / voice word-reset signal observed by the event tap before real keys.
+    pub fn voice_reset_signal(&self) -> Arc<VoiceResetSignal> {
+        Arc::clone(&self.voice_reset)
+    }
+
+    /// Arm an explicit pre-paste word reset so CakCak calls `reset_word()` before the next real
+    /// keystroke, even when voice paste does not traverse the keyboard hook.
+    pub fn request_voice_word_reset(&self) {
+        self.voice_reset.request_reset();
     }
 
     /// Verify the `CGEventTap` is still enabled and resync modifiers after macOS Sleep/Wake or
@@ -307,6 +325,7 @@ fn run_tap_thread(
     stop: Arc<AtomicBool>,
     resync_requested: Arc<AtomicBool>,
     recreate_requested: Arc<AtomicBool>,
+    voice_reset: Arc<VoiceResetSignal>,
     run_loop_slot: Arc<Mutex<Option<SendableRunLoop>>>,
     tap_port_slot: Arc<Mutex<Option<SendableTapPort>>>,
     settings: Arc<SettingsStore>,
@@ -350,6 +369,7 @@ fn run_tap_thread(
         sink: Arc::clone(&sink),
         processor: HookProcessor::new(),
         resync_requested,
+        voice_reset,
         last_frontmost_pid: 0,
         tap_port: None,
         event_source,
@@ -457,15 +477,19 @@ unsafe extern "C-unwind" fn tap_callback(
             return event_ptr.as_ptr();
         }
 
-        // Never re-process events injected by seamora-key itself.
+        // Never re-process events injected by seamora-key itself, and treat voice-marked events
+        // as pass-through with a defensive word reset (markers can never authorize any action).
         let user_data =
             CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData);
         let source_state_id =
             CGEvent::integer_value_field(Some(event), CGEventField::EventSourceStateID);
-        if user_data == INJECTION_MARKER as i64
-            || (ctx.private_source_state_id > 1 && source_state_id == ctx.private_source_state_id)
-        {
-            return event_ptr.as_ptr();
+        match classify_macos_hook_event(user_data, source_state_id, ctx.private_source_state_id) {
+            MarkedEventDisposition::PassThroughKeepWord => return event_ptr.as_ptr(),
+            MarkedEventDisposition::PassThroughResetWord => {
+                ctx.processor.on_voice_event();
+                return event_ptr.as_ptr();
+            }
+            MarkedEventDisposition::ProcessRealKey => {}
         }
 
         // Mouse click or scroll resets the active word and invalidates modifier toggle chords.
@@ -498,6 +522,8 @@ unsafe extern "C-unwind" fn tap_callback(
             ctx.last_frontmost_pid = pid;
             ctx.processor.reset_word();
         }
+        // Apply any explicit pre-paste / voice word reset before processing the next real key.
+        ctx.processor.sync_voice_reset_signal(&ctx.voice_reset);
 
         let keycode =
             CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode) as u16;

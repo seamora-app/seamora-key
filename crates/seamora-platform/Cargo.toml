@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 seamora-core.workspace = true
+seamora-input-os = { path = "../seamora-input-os" }
 global-hotkey.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

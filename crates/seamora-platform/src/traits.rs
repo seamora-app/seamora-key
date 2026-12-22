@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
+pub use seamora_input_os::{
+    EventMarkerKind, KEYBOARD_INJECTION_MARKER, VOICE_INJECTION_MARKER, VoiceResetSignal,
+};
+
 /// Private tag (`"SMKY"`) attached to every injected keyboard event so `seamora-key` never re-processes its own injections.
-pub const INJECTION_MARKER: u64 = 0x534D_4B59;
+pub const INJECTION_MARKER: u64 = KEYBOARD_INJECTION_MARKER;
 
 /// Narrow no-break space injected before Backspace on inline-autocomplete hosts (browsers, Spotlight, Electron)
 /// to cancel selected autocomplete suffixes cleanly without selection highlight flash.

@@ -280,4 +280,34 @@ impl PlatformInputHook {
             None
         }
     }
+
+    /// Shared pre-paste / voice word-reset signal observed by the active platform hook before
+    /// processing the next real keystroke.
+    pub fn voice_reset_signal(&self) -> Arc<seamora_input_os::VoiceResetSignal> {
+        #[cfg(target_os = "macos")]
+        {
+            self.hook.voice_reset_signal()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hook.voice_reset_signal()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Arc::new(seamora_input_os::VoiceResetSignal::new())
+        }
+    }
+
+    /// Arm an explicit pre-paste word reset before voice text emission or clipboard paste so
+    /// CakCak calls `reset_word()` before the next real keystroke even if paste bypasses the hook.
+    pub fn request_voice_word_reset(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.hook.request_voice_word_reset();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hook.request_voice_word_reset();
+        }
+    }
 }

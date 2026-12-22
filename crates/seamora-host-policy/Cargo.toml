@@ -1,0 +1,12 @@
+[package]
+name = "seamora-host-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
