@@ -382,6 +382,21 @@ impl WindowsHotkeys {
                     "File Explorer: create a new folder",
                     "File Explorer: tạo thư mục mới",
                 ),
+                // Window menu and IME
+                WindowsHotkey::new(
+                    "Alt+Space",
+                    both,
+                    normal,
+                    "Open the window menu for the active window",
+                    "Mở menu của cửa sổ hiện tại",
+                ),
+                WindowsHotkey::new(
+                    "Ctrl+Space",
+                    both,
+                    normal,
+                    "Chinese IME: turn input method on or off",
+                    "Bộ gõ tiếng Trung (IME): bật hoặc tắt",
+                ),
                 // Command Prompt
                 WindowsHotkey::new(
                     "Ctrl+M",
@@ -639,6 +654,19 @@ impl MacOsHotkeys {
                     normal,
                     "US/ABC keyboard: umlaut dead key (¨)",
                     "Bàn phím US/ABC: phím dead key dấu umlaut (¨)",
+                ),
+                // Input source switching
+                MacOsHotkey::new(
+                    "Ctrl+Space",
+                    normal,
+                    "Input Sources: select the previous input source (can be turned off in System Settings > Keyboard > Keyboard Shortcuts > Input Sources)",
+                    "Nguồn đầu vào: chọn nguồn đầu vào trước đó (có thể tắt trong System Settings > Keyboard > Keyboard Shortcuts > Input Sources)",
+                ),
+                MacOsHotkey::new(
+                    "Ctrl+Alt+Space",
+                    normal,
+                    "Input Sources: select the next input source (can be turned off in System Settings > Keyboard > Keyboard Shortcuts > Input Sources)",
+                    "Nguồn đầu vào: chọn nguồn đầu vào tiếp theo (có thể tắt trong System Settings > Keyboard > Keyboard Shortcuts > Input Sources)",
                 ),
             ]
         })

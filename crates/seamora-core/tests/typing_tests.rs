@@ -1877,3 +1877,39 @@ fn p1_user_dictionary_preserves_domain_terms_and_dynamic_multiline_shortcuts() {
     assert_eq!(sim("hnay "), "Hà Nội, ngày 18 tháng 12 năm 2026 ");
     assert_eq!(sim("sig "), "Trân trọng,\nPhòng Kế toán (2026-12-18) ");
 }
+
+#[test]
+fn shipped_defaults_telex_with_zfwj_w_behavior() {
+    use seamora_core::settings::Options;
+
+    let defaults = Options::defaults();
+    assert_eq!(defaults.method, InputMethod::Telex);
+    assert!(defaults.allow_consonant_zfwj);
+    let opts = defaults.as_typing_options();
+
+    let sim = |seq: &str| -> String {
+        let mut e = Engine::new();
+        let mut out = String::new();
+        for ch in seq.chars() {
+            if Engine::is_typing_key(ch, opts.method) {
+                let old = e.word().to_string();
+                let next = e.push(ch, &opts);
+                let ed = Edit::between(&old, &next);
+                apply_edit(&mut out, &ed);
+            } else {
+                if let Some(ed) = e.commit_boundary(ch, &opts) {
+                    apply_edit(&mut out, &ed);
+                }
+                out.push(ch);
+            }
+        }
+        out
+    };
+
+    assert_eq!(sim("w"), "w");
+    assert_eq!(sim("w "), "w ");
+    assert_eq!(sim("W"), "W");
+    assert_eq!(sim("uw"), "ư");
+    assert_eq!(sim("nhw"), "như");
+    assert_eq!(sim("tw"), "tư");
+}

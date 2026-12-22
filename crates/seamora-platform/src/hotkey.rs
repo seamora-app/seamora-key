@@ -19,7 +19,7 @@ pub fn spec_to_hotkey(spec: HotkeySpec) -> Option<HotKey> {
     action_spec_to_hotkey(ActionHotkeySpec::from_letter_spec(spec))
 }
 
-/// Convert a valid `ActionHotkeySpec` (letters `A..=Z` or `F1..=F12`) into a `global-hotkey` `HotKey`.
+/// Convert a valid `ActionHotkeySpec` (letters `A..=Z`, `F1..=F12`, or `Space`) into a `global-hotkey` `HotKey`.
 pub fn action_spec_to_hotkey(spec: ActionHotkeySpec) -> Option<HotKey> {
     if !spec.is_valid() {
         return None;
@@ -42,6 +42,7 @@ fn key_to_code(key: HotkeyKey) -> Option<Code> {
     match key {
         HotkeyKey::Letter(c) => letter_to_code(c),
         HotkeyKey::Function(n) => function_to_code(n),
+        HotkeyKey::Space => Some(Code::Space),
     }
 }
 
@@ -204,5 +205,49 @@ impl PlatformHotkeyManager {
 impl Drop for PlatformHotkeyManager {
     fn drop(&mut self) {
         self.unregister_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_hotkey_maps_to_code_space_and_rejects_missing_ctrl_or_alt() {
+        assert_eq!(key_to_code(HotkeyKey::Space), Some(Code::Space));
+
+        let ctrl_space = HotkeySpec::new(false, true, false, ' ');
+        assert_eq!(
+            spec_to_hotkey(ctrl_space),
+            Some(HotKey::new(Some(Modifiers::CONTROL), Code::Space))
+        );
+
+        let ctrl_alt_space = HotkeySpec::new(true, true, false, ' ');
+        assert_eq!(
+            spec_to_hotkey(ctrl_alt_space),
+            Some(HotKey::new(
+                Some(Modifiers::CONTROL | Modifiers::ALT),
+                Code::Space
+            ))
+        );
+
+        let action_ctrl_space = ActionHotkeySpec::new(false, true, false, HotkeyKey::Space);
+        assert_eq!(
+            action_spec_to_hotkey(action_ctrl_space),
+            Some(HotKey::new(Some(Modifiers::CONTROL), Code::Space))
+        );
+
+        assert_eq!(
+            spec_to_hotkey(HotkeySpec::new(false, false, false, ' ')),
+            None
+        );
+        assert_eq!(
+            spec_to_hotkey(HotkeySpec::new(false, false, true, ' ')),
+            None
+        );
+        assert_eq!(
+            action_spec_to_hotkey(ActionHotkeySpec::new(false, false, true, HotkeyKey::Space)),
+            None
+        );
     }
 }

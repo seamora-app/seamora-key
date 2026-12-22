@@ -284,3 +284,161 @@ fn p0_action_hotkey_spec_supports_letters_and_function_keys() {
         );
     }
 }
+
+#[test]
+fn space_hotkey_spec_and_key_roundtrip_and_validation() {
+    use seamora_core::hotkey::{ActionHotkeySpec, HotkeyKey};
+
+    let ctrl_space = HotkeySpec::new(false, true, false, ' ');
+    assert_eq!(ctrl_space.key, ' ');
+    assert!(ctrl_space.is_valid());
+    assert_eq!(ctrl_space.win32_modifiers(), HotkeySpec::MOD_CONTROL);
+    assert_eq!(ctrl_space.win32_vk(), 0x20);
+    assert_eq!(ctrl_space.to_ini(), "Ctrl+Space");
+    assert_eq!(ctrl_space.to_string(), "Ctrl + Space");
+    assert_eq!(ctrl_space.display_for(TargetOs::Windows), "Ctrl + Space");
+    assert_eq!(ctrl_space.display_for(TargetOs::MacOs), "Ctrl + Space");
+
+    let ctrl_opt_space = HotkeySpec::new(true, true, false, ' ');
+    assert_eq!(ctrl_opt_space.to_ini(), "Ctrl+Alt+Space");
+    assert_eq!(
+        ctrl_opt_space.display_for(TargetOs::Windows),
+        "Ctrl + Alt + Space"
+    );
+    assert_eq!(
+        ctrl_opt_space.display_for(TargetOs::MacOs),
+        "Ctrl + Option + Space"
+    );
+
+    for text in [
+        "Ctrl+Space",
+        "ctrl + space",
+        "CONTROL+SPACE",
+        "Space+Ctrl",
+        "Option + Space",
+        "Ctrl + Option + Shift + space",
+    ] {
+        assert!(
+            HotkeySpec::try_parse(text).is_some(),
+            "should accept [{text}]"
+        );
+    }
+    assert_eq!(HotkeySpec::try_parse("ctrl + space"), Some(ctrl_space));
+    assert_eq!(HotkeySpec::try_parse("Space+Ctrl"), Some(ctrl_space));
+
+    assert!(!HotkeySpec::new(false, false, false, ' ').is_valid());
+    assert!(!HotkeySpec::new(false, false, true, ' ').is_valid());
+    for bad in [
+        "Space",
+        "space",
+        "Shift+Space",
+        "shift + space",
+        "Ctrl+ ",
+        "Alt+ ",
+        " ",
+        "Ctrl+Space+Space",
+        "Ctrl+Space+A",
+        "Ctrl+A+Space",
+    ] {
+        assert!(
+            HotkeySpec::try_parse(bad).is_none(),
+            "should reject [{bad}]"
+        );
+    }
+
+    for mods in 1u8..8 {
+        if (mods & 3) == 0 {
+            continue;
+        }
+        let spec = HotkeySpec::new((mods & 1) != 0, (mods & 2) != 0, (mods & 4) != 0, ' ');
+        assert!(spec.is_valid());
+        assert_eq!(spec.win32_vk(), 0x20);
+        assert_eq!(HotkeySpec::try_parse(&spec.to_ini()), Some(spec));
+        assert_eq!(HotkeySpec::try_parse(&spec.to_string()), Some(spec));
+        assert_eq!(
+            HotkeySpec::try_parse(&spec.display_for(TargetOs::MacOs)),
+            Some(spec)
+        );
+    }
+
+    // HotkeyKey::Space & ActionHotkeySpec conversion both ways
+    assert!(HotkeyKey::Space.is_valid());
+    assert_eq!(HotkeyKey::Space.format_label(), "Space");
+    assert_eq!(HotkeyKey::try_parse("Space"), Some(HotkeyKey::Space));
+    assert_eq!(HotkeyKey::try_parse("space"), Some(HotkeyKey::Space));
+    assert_eq!(HotkeyKey::try_parse(" "), None);
+
+    let action_ctrl_space = ActionHotkeySpec::from_letter_spec(ctrl_space);
+    assert_eq!(
+        action_ctrl_space,
+        ActionHotkeySpec::new(false, true, false, HotkeyKey::Space)
+    );
+    assert!(action_ctrl_space.is_valid());
+    assert_eq!(action_ctrl_space.as_letter_spec(), Some(ctrl_space));
+    assert_eq!(action_ctrl_space.to_ini(), "Ctrl+Space");
+    assert_eq!(
+        action_ctrl_space.display_for(TargetOs::MacOs),
+        "Ctrl + Space"
+    );
+    assert_eq!(
+        ActionHotkeySpec::try_parse("ctrl + space"),
+        Some(action_ctrl_space)
+    );
+    for bad in ["Space", "Shift+Space", "Ctrl+ "] {
+        assert!(
+            ActionHotkeySpec::try_parse(bad).is_none(),
+            "ActionHotkeySpec should reject [{bad}]"
+        );
+    }
+
+    let mut ini = HashMap::new();
+    ini.insert("CustomHotkey".to_string(), "True".to_string());
+    ini.insert("CustomHotkeyKeys".to_string(), "Ctrl+Space".to_string());
+    assert_eq!(HotkeyIni::read(&ini), (true, ctrl_space));
+}
+
+#[test]
+fn space_os_hotkey_conflicts_on_windows_and_macos() {
+    let settings_path = "System Settings > Keyboard > Keyboard Shortcuts > Input Sources";
+
+    // macOS Ctrl+Space and Ctrl+Option+Space
+    let mac_prev = MacOsHotkeys::check(hk("Ctrl+Space"));
+    assert!(mac_prev.has_conflict());
+    assert!(!mac_prev.is_blocked);
+    assert!(mac_prev.message(true).contains("Ctrl + Space"));
+    assert!(mac_prev.message(true).contains("previous input source"));
+    assert!(mac_prev.message(true).contains(settings_path));
+    assert!(mac_prev.message(false).contains("Ctrl + Space"));
+    assert!(mac_prev.message(false).contains(settings_path));
+
+    let mac_next = MacOsHotkeys::check(hk("Ctrl+Option+Space"));
+    assert!(mac_next.has_conflict());
+    assert!(!mac_next.is_blocked);
+    assert!(mac_next.message(true).contains("Ctrl + Option + Space"));
+    assert!(mac_next.message(true).contains("next input source"));
+    assert!(mac_next.message(true).contains(settings_path));
+    assert!(mac_next.message(false).contains("Ctrl + Option + Space"));
+    assert!(mac_next.message(false).contains(settings_path));
+
+    assert!(!MacOsHotkeys::check(hk("Ctrl+Shift+Space")).has_conflict());
+
+    // Windows Ctrl+Space and Alt+Space (both Windows 10 and Windows 11, non-blocking)
+    for ed in [WindowsEdition::Windows10, WindowsEdition::Windows11] {
+        let win_ctrl_space = WindowsHotkeys::check(hk("Ctrl+Space"), ed);
+        assert!(win_ctrl_space.has_conflict());
+        assert!(!win_ctrl_space.is_blocked);
+        assert!(win_ctrl_space.message(true).contains("Ctrl + Space"));
+        assert!(win_ctrl_space.message(true).contains("IME"));
+        assert!(win_ctrl_space.message(false).contains("Ctrl + Space"));
+        assert!(win_ctrl_space.message(false).contains("IME"));
+
+        let win_alt_space = WindowsHotkeys::check(hk("Alt+Space"), ed);
+        assert!(win_alt_space.has_conflict());
+        assert!(!win_alt_space.is_blocked);
+        assert!(win_alt_space.message(true).contains("Alt + Space"));
+        assert!(win_alt_space.message(true).contains("window menu"));
+        assert!(win_alt_space.message(false).contains("Alt + Space"));
+
+        assert!(!WindowsHotkeys::check(hk("Ctrl+Shift+Space"), ed).has_conflict());
+    }
+}

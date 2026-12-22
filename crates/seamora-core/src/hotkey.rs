@@ -21,7 +21,7 @@ impl TargetOs {
     }
 }
 
-/// Custom toggle hotkey: Alt (Option on macOS) and/or Ctrl, optionally Shift, and one letter A-Z.
+/// Custom toggle hotkey: Alt (Option on macOS) and/or Ctrl, optionally Shift, and one key (A-Z or Space `' '`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotkeySpec {
     pub alt: bool,
@@ -52,9 +52,9 @@ impl HotkeySpec {
         }
     }
 
-    /// Valid when Alt/Option or Ctrl is present (Shift alone is not enough) and the key is ASCII A-Z.
+    /// Valid when Alt/Option or Ctrl is present (Shift alone is not enough) and the key is ASCII A-Z or Space (`' '`).
     pub fn is_valid(self) -> bool {
-        (self.alt || self.ctrl) && self.key.is_ascii_uppercase()
+        (self.alt || self.ctrl) && (self.key.is_ascii_uppercase() || self.key == ' ')
     }
 
     /// Win32 `RegisterHotKey` modifier bitmask (`MOD_ALT | MOD_CONTROL | MOD_SHIFT`).
@@ -64,7 +64,7 @@ impl HotkeySpec {
             | (if self.shift { Self::MOD_SHIFT } else { 0 })
     }
 
-    /// Win32 virtual-key code (for A-Z, equals ASCII uppercase code).
+    /// Win32 virtual-key code (for A-Z and Space `' '`, equals ASCII code; `0x20` = `VK_SPACE`).
     pub fn win32_vk(self) -> u32 {
         self.key as u32
     }
@@ -98,7 +98,11 @@ impl HotkeySpec {
         if !s.is_empty() {
             s.push_str(sep);
         }
-        s.push(self.key);
+        if self.key == ' ' {
+            s.push_str("Space");
+        } else {
+            s.push(self.key);
+        }
         s
     }
 
@@ -135,6 +139,11 @@ impl HotkeySpec {
                     return None;
                 }
                 shift = true;
+            } else if part.eq_ignore_ascii_case("Space") {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(' ');
             } else if part.len() == 1 {
                 let b = part.as_bytes()[0];
                 if !b.is_ascii_alphabetic() || key.is_some() {
@@ -218,11 +227,12 @@ impl HotkeyIni {
     }
 }
 
-/// Trigger key for tool/action shortcuts (supports ASCII `A..=Z` and function keys `F1..=F12`, P0.4).
+/// Trigger key for tool/action shortcuts (supports ASCII `A..=Z`, function keys `F1..=F12`, and `Space`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyKey {
     Letter(char),
     Function(u8),
+    Space,
 }
 
 impl HotkeyKey {
@@ -230,6 +240,7 @@ impl HotkeyKey {
         match self {
             HotkeyKey::Letter(c) => c.is_ascii_uppercase(),
             HotkeyKey::Function(n) => (1..=12).contains(&n),
+            HotkeyKey::Space => true,
         }
     }
 
@@ -237,11 +248,15 @@ impl HotkeyKey {
         match self {
             HotkeyKey::Letter(c) => c.to_string(),
             HotkeyKey::Function(n) => format!("F{n}"),
+            HotkeyKey::Space => "Space".to_string(),
         }
     }
 
     pub fn try_parse(part: &str) -> Option<Self> {
         let p = part.trim();
+        if p.eq_ignore_ascii_case("Space") {
+            return Some(HotkeyKey::Space);
+        }
         if p.len() == 1 {
             let b = p.as_bytes()[0];
             if b.is_ascii_alphabetic() {
@@ -314,6 +329,7 @@ impl ActionHotkeySpec {
         let normalized_key = match key {
             HotkeyKey::Letter(c) => HotkeyKey::Letter(c.to_ascii_uppercase()),
             HotkeyKey::Function(n) => HotkeyKey::Function(n),
+            HotkeyKey::Space => HotkeyKey::Space,
         };
         Self {
             alt,
@@ -324,17 +340,23 @@ impl ActionHotkeySpec {
     }
 
     pub fn from_letter_spec(spec: HotkeySpec) -> Self {
+        let key = if spec.key == ' ' {
+            HotkeyKey::Space
+        } else {
+            HotkeyKey::Letter(spec.key.to_ascii_uppercase())
+        };
         Self {
             alt: spec.alt,
             ctrl: spec.ctrl,
             shift: spec.shift,
-            key: HotkeyKey::Letter(spec.key.to_ascii_uppercase()),
+            key,
         }
     }
 
     pub fn as_letter_spec(self) -> Option<HotkeySpec> {
         match self.key {
             HotkeyKey::Letter(c) => Some(HotkeySpec::new(self.alt, self.ctrl, self.shift, c)),
+            HotkeyKey::Space => Some(HotkeySpec::new(self.alt, self.ctrl, self.shift, ' ')),
             HotkeyKey::Function(_) => None,
         }
     }

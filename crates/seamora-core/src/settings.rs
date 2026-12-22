@@ -137,7 +137,7 @@ impl Options {
         Self {
             english_ui: false,
             vietnamese: true,
-            method: InputMethod::SimpleTelex,
+            method: InputMethod::Telex,
             encoding: Charset::UnicodeNfc,
             both_shift: true,
             ctrl_shift: true,
@@ -157,7 +157,7 @@ impl Options {
             quick_telex: false,
             quick_start_consonant: false,
             quick_end_consonant: false,
-            allow_consonant_zfwj: false,
+            allow_consonant_zfwj: true,
             esc_restore: true,
             auto_capitalize: false,
             always_use_clipboard: false,
@@ -799,7 +799,7 @@ impl SettingsStore {
         }
         let method = get_ci(&d, "Method")
             .and_then(InputMethod::from_ini)
-            .unwrap_or(InputMethod::SimpleTelex);
+            .unwrap_or(InputMethod::Telex);
         let encoding = get_ci(&d, "Encoding")
             .and_then(Charset::from_ini)
             .unwrap_or(Charset::UnicodeNfc);
@@ -859,7 +859,7 @@ impl SettingsStore {
             quick_telex: parse_bool(&d, "QuickTelex", false),
             quick_start_consonant: parse_bool(&d, "QuickStartConsonant", false),
             quick_end_consonant: parse_bool(&d, "QuickEndConsonant", false),
-            allow_consonant_zfwj: parse_bool(&d, "AllowConsonantZfwj", false),
+            allow_consonant_zfwj: parse_bool(&d, "AllowConsonantZfwj", true),
             esc_restore: parse_bool(&d, "EscRestore", true),
             auto_capitalize: parse_bool(&d, "AutoCapitalize", false),
             always_use_clipboard: parse_bool(&d, "AlwaysUseClipboard", false),

@@ -47,7 +47,8 @@ fn first_run_creates_files_and_enables_startup() {
     assert!(!store.current().english_ui);
     assert!(store.current().vietnamese);
     assert!(store.current().esc_restore);
-    assert_eq!(store.current().method, InputMethod::SimpleTelex);
+    assert_eq!(store.current().method, InputMethod::Telex);
+    assert!(store.current().allow_consonant_zfwj);
     assert_eq!(store.current().shortcut_map.get("VN"), Some("Việt Nam"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -86,9 +87,9 @@ fn apply_startup_immediately_and_save_restore_roundtrip() {
     assert!(!startup.is_enabled());
     assert!(!store.current().startup);
 
-    // Reload from disk: method reverts to SimpleTelex while live startup stays false
+    // Reload from disk: method reverts to Telex while live startup stays false
     store.restore_saved();
-    assert_eq!(store.current().method, InputMethod::SimpleTelex);
+    assert_eq!(store.current().method, InputMethod::Telex);
     assert!(!store.current().startup);
 
     // Modify and save
@@ -411,6 +412,62 @@ fn immediate_startup_change_only_updates_root_and_preserves_extensions() {
     assert_eq!(text, format!("# Tiếng Việt\nStartup=True\n{extension}"));
     let reopened = SettingsStore::open(dir.clone(), startup);
     assert!(reopened.current().startup);
-    assert_eq!(reopened.current().method, InputMethod::SimpleTelex);
+    assert_eq!(reopened.current().method, InputMethod::Telex);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn defaults_fallback_and_explicit_old_values_preserved() {
+    let defaults = Options::defaults();
+    assert_eq!(defaults.method, InputMethod::Telex);
+    assert!(defaults.allow_consonant_zfwj);
+
+    // Missing keys in existing settings.ini fall back to Telex + allow_consonant_zfwj = true.
+    let dir_missing = temp_dir("missing-method-zfwj");
+    std::fs::create_dir_all(&dir_missing).unwrap();
+    std::fs::write(dir_missing.join("settings.ini"), "EnglishUi=True\n").unwrap();
+    let store_missing = SettingsStore::open(
+        dir_missing.clone(),
+        Arc::new(MemoryStartupAdapter::new(false)),
+    );
+    assert_eq!(store_missing.current().method, InputMethod::Telex);
+    assert!(store_missing.current().allow_consonant_zfwj);
+    let _ = std::fs::remove_dir_all(&dir_missing);
+
+    // Invalid Method falls back to Telex.
+    let dir_invalid = temp_dir("invalid-method");
+    std::fs::create_dir_all(&dir_invalid).unwrap();
+    std::fs::write(dir_invalid.join("settings.ini"), "Method=UnknownMethod\n").unwrap();
+    let store_invalid = SettingsStore::open(
+        dir_invalid.clone(),
+        Arc::new(MemoryStartupAdapter::new(false)),
+    );
+    assert_eq!(store_invalid.current().method, InputMethod::Telex);
+    assert!(store_invalid.current().allow_consonant_zfwj);
+    let _ = std::fs::remove_dir_all(&dir_invalid);
+
+    // Explicit stored old values stay preserved across load and save/reopen.
+    let dir_explicit = temp_dir("explicit-old-values");
+    std::fs::create_dir_all(&dir_explicit).unwrap();
+    std::fs::write(
+        dir_explicit.join("settings.ini"),
+        "Method=SimpleTelex\nAllowConsonantZfwj=False\nCustomHotkey=True\nCustomHotkeyKeys=Ctrl+Space\n",
+    )
+    .unwrap();
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store_explicit = SettingsStore::open(dir_explicit.clone(), startup.clone());
+    assert_eq!(store_explicit.current().method, InputMethod::SimpleTelex);
+    assert!(!store_explicit.current().allow_consonant_zfwj);
+    assert!(store_explicit.current().hotkey_enabled);
+    assert_eq!(
+        store_explicit.current().hotkey,
+        HotkeySpec::new(false, true, false, ' ')
+    );
+
+    store_explicit.save().unwrap();
+    let reopened = SettingsStore::open(dir_explicit.clone(), startup);
+    assert_eq!(reopened.current().method, InputMethod::SimpleTelex);
+    assert!(!reopened.current().allow_consonant_zfwj);
+    assert_eq!(reopened.current().hotkey.to_ini(), "Ctrl+Space");
+    let _ = std::fs::remove_dir_all(&dir_explicit);
 }
