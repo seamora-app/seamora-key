@@ -78,7 +78,7 @@ build_one_edition() {
     PROFILE="release-lite"
     PLIST="$ROOT/assets/macos/Info.plist"
     ENTITLEMENTS="$ROOT/assets/macos/entitlements.plist"
-    VOL_PREFIX="Seamora Key"
+    VOL_PREFIX="CakCak"
   fi
 
   local APP_BUNDLE="$DIST/$PKG_NAME.app"

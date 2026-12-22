@@ -179,12 +179,12 @@ fn windows_and_macos_conflict_tables() {
     assert!(en.contains("Ctrl + Shift + N"));
     assert!(en.contains("Windows 10, Windows 11"));
     assert!(en.contains("This computer runs Windows 11"));
-    assert!(en.contains("Seamora Key"));
-    assert!(vi.contains("CacCac"));
-    assert_eq!(seamora_core::i18n::app_name(false), "CacCac");
-    assert_eq!(seamora_core::i18n::app_name(true), "Seamora Key");
-    assert!(seamora_core::i18n::accessibility_banner(false).contains("CacCac"));
-    assert!(seamora_core::i18n::accessibility_banner(true).contains("Seamora Key"));
+    assert!(en.contains("CakCak"));
+    assert!(vi.contains("CakCak"));
+    assert_eq!(seamora_core::i18n::app_name(false), "CakCak");
+    assert_eq!(seamora_core::i18n::app_name(true), "CakCak");
+    assert!(seamora_core::i18n::accessibility_banner(false).contains("CakCak"));
+    assert!(seamora_core::i18n::accessibility_banner(true).contains("CakCak"));
     assert!(vi.contains("Windows 10, Windows 11"));
     assert!(vi.contains("Máy này đang chạy Windows 11"));
     assert_eq!(

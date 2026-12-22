@@ -12,7 +12,7 @@ use iced::{
 };
 
 // =============================================================================
-// Seamora Key — Flat Light & Dark Theme Palettes (zero shadows, crisp 1px borders)
+// CakCak — Flat Light & Dark Theme Palettes (zero shadows, crisp 1px borders)
 // =============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -125,7 +125,7 @@ pub const FONT_BOLD: Font = Font {
 pub fn app_theme() -> Theme {
     let pal = p();
     Theme::custom(
-        "Seamora Key",
+        "CakCak",
         theme::Palette {
             background: pal.canvas_bg,
             text: pal.text_primary,
@@ -324,7 +324,7 @@ pub fn color_dot<'a, M: 'a>(color: Color, size: f32) -> Element<'a, M> {
         .into()
 }
 
-/// Pure-vector Seamora Key "Seam Ribbon" app mark rendered at infinite resolution via `canvas`.
+/// Pure-vector CakCak "Seam Ribbon" app mark rendered at infinite resolution via `canvas`.
 pub fn app_mark<'a, M: 'a>(size: f32) -> Element<'a, M> {
     canvas::Canvas::new(SeamRibbonMark)
         .width(Length::Fixed(size))

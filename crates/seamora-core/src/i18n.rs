@@ -3,9 +3,9 @@ use crate::hotkey::TargetOs;
 /// Filesystem/registry/binary slug (kept stable across upgrades so config paths persist).
 pub const PRODUCT_NAME: &str = "seamora-key";
 /// User-facing application display name (English).
-pub const APP_NAME: &str = "Seamora Key";
+pub const APP_NAME: &str = "CakCak";
 /// User-facing application display name (Vietnamese).
-pub const APP_NAME_VI: &str = "CacCac";
+pub const APP_NAME_VI: &str = "CakCak";
 pub const BUNDLE_ID: &str = "vn.key.seamora.app";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_OWNER: &str = "Daniel Do";
@@ -21,7 +21,7 @@ pub fn t<'a>(english: bool, vi: &'a str, en: &'a str) -> &'a str {
     if english { en } else { vi }
 }
 
-/// Localized application display name (`"CacCac"` in Vietnamese, `"Seamora Key"` in English).
+/// Localized application display name (`"CakCak"` in Vietnamese, `"CakCak"` in English).
 #[inline]
 pub fn app_name(english: bool) -> &'static str {
     t(english, APP_NAME_VI, APP_NAME)
@@ -115,8 +115,8 @@ pub fn duplicate_instance_notice(os: TargetOs) -> String {
 pub fn accessibility_banner(english: bool) -> &'static str {
     t(
         english,
-        "Cần cấp quyền Trợ năng (Accessibility) trong Cài đặt Hệ thống để CacCac có thể gõ tiếng Việt. Sau khi bật, bộ gõ sẽ tự động hoạt động.",
-        "Accessibility permission is required in System Settings so Seamora Key can type Vietnamese. Once granted, typing starts automatically.",
+        "Cần cấp quyền Trợ năng (Accessibility) trong Cài đặt Hệ thống để CakCak có thể gõ tiếng Việt. Sau khi bật, bộ gõ sẽ tự động hoạt động.",
+        "Accessibility permission is required in System Settings so CakCak can type Vietnamese. Once granted, typing starts automatically.",
     )
 }
 

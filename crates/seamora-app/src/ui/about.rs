@@ -22,9 +22,13 @@ const MAILTO_EMAIL: &str = "mailto:connect@seamora.app";
 pub fn view(edition: Edition, tab: AboutTab, english: bool) -> Element<'static, Message> {
     let pal = theme::p();
     let version_pill = container(
-        text(format!("v{APP_VERSION} · {}", edition.badge_label()))
-            .size(11)
-            .color(pal.text_muted),
+        text(if edition.is_pro() {
+            format!("v{APP_VERSION} · Pro")
+        } else {
+            format!("v{APP_VERSION}")
+        })
+        .size(11)
+        .color(pal.text_muted),
     )
     .padding([2, 8])
     .style(theme::version_pill_style);
@@ -198,8 +202,8 @@ fn introduction_content(english: bool) -> Element<'static, Message> {
         rule::horizontal(1).style(theme::flat_divider),
         intro_paragraphs(vec![t(
             english,
-            "CacCac (tên tiếng Anh: Seamora Key) là bộ gõ tiếng Việt mã nguồn mở, nhỏ gọn và tốc độ cao. Tên gọi \"Seamora Key\" mang ý nghĩa gõ phím liền mạch — giữ nhịp gõ tự nhiên, không gián đoạn giữa tiếng Việt và tiếng Anh trên mọi ứng dụng.",
-            "Seamora Key (Vietnamese name: CacCac) is a compact, fast, open-source Vietnamese input method. \"Seamora Key\" means seamless typing — delivering a smooth, uninterrupted typing flow across Vietnamese and English in every app.",
+            "CakCak là bộ gõ tiếng Việt mã nguồn mở của Seamora, giúp bạn gõ tiếng Việt và tiếng Anh trong cùng một ứng dụng.",
+            "CakCak is an open-source Vietnamese keyboard by Seamora. You can type Vietnamese and English in the same app.",
         )]),
     ])
     .width(Length::Fill)

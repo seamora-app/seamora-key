@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Seamora Key Lite — Compact Vietnamese keyboard and encoding converter for Windows and macOS"
+description = "CakCak — Compact Vietnamese keyboard and encoding converter for Windows and macOS"
 
 [dependencies]
 seamora-app.workspace = true

@@ -59,13 +59,12 @@ impl Edition {
         }
     }
 
-    /// Localized user-facing application name (`CacCac` / `Seamora Key` for Lite, `CacCac Pro` / `Seamora Key Pro` for Pro).
+    /// Localized user-facing application name (`CakCak` for Lite, `CakCak Pro` / `Seamora Key Pro` for Pro).
     #[inline]
     pub const fn display_name(self, english: bool) -> &'static str {
         match (self, english) {
-            (Self::Lite, false) => "CacCac",
-            (Self::Lite, true) => "Seamora Key",
-            (Self::Pro, false) => "CacCac Pro",
+            (Self::Lite, _) => "CakCak",
+            (Self::Pro, false) => "CakCak Pro",
             (Self::Pro, true) => "Seamora Key Pro",
         }
     }
@@ -218,9 +217,9 @@ mod tests {
         assert_eq!(Edition::Lite.sibling_bundle_id(), Edition::Pro.bundle_id());
         assert_eq!(Edition::Pro.sibling_bundle_id(), Edition::Lite.bundle_id());
 
-        assert_eq!(Edition::Lite.display_name(false), "CacCac");
-        assert_eq!(Edition::Lite.display_name(true), "Seamora Key");
-        assert_eq!(Edition::Pro.display_name(false), "CacCac Pro");
+        assert_eq!(Edition::Lite.display_name(false), "CakCak");
+        assert_eq!(Edition::Lite.display_name(true), "CakCak");
+        assert_eq!(Edition::Pro.display_name(false), "CakCak Pro");
         assert_eq!(Edition::Pro.display_name(true), "Seamora Key Pro");
     }
 
