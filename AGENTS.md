@@ -18,7 +18,7 @@ Core product principles: **seamless** (liền mạch), **compact/lightweight** (
   - INI settings & shortcuts store: `settings.rs`
   - Bilingual VI/EN strings: `i18n.rs`
 - `crates/seamora-platform` — OS abstraction, shared `HookProcessor` state machine (`src/hook/processor.rs`), logging (`logger.rs`), config paths (`paths.rs`), and native backends:
-  - `src/macos/*`: `CGEventTap` + `CGEventKeyboardSetUnicodeString`, Accessibility permission flow, `IsSecureEventInputEnabled` password guard, Latin/ABC input source guard, per-app `DeliveryMode` (`GuardChar` vs `Direct`), LaunchAgent (`~/Library/LaunchAgents/vn.key.seamora.app.plist`), `flock` single-instance lock, Dock accessory mode (`LSUIElement`).
+  - `src/macos/*`: `CGEventTap` + `CGEventKeyboardSetUnicodeString`, Accessibility permission flow, `IsSecureEventInputEnabled` password guard, Latin/ABC input source guard, per-app `DeliveryMode` (`GuardChar` vs `Direct`), LaunchAgent (`~/Library/LaunchAgents/vn.key.seamora.app.plist`), `flock` single-instance lock, Dock presence (`LSUIElement` menu-bar accessory that becomes a regular Dock/Cmd+Tab app while a normal window is open).
   - `src/windows/*`: `WH_KEYBOARD_LL` + `WH_MOUSE_LL`, atomic `SendInput` + `GuardChar`, UIPI integrity & `ES_PASSWORD` guards, stale-key recovery, 2s `GetLastInputInfo` watchdog, WTS/Power resume resync, `HKCU\...\Run` startup, named Mutex (`Local\vn.key.seamora.app.2026`).
 - `crates/cakcak` — Keyboard binary entry point and Windows build resources.
 - `crates/seamora-app` — Desktop GUI & tray daemon (`iced::daemon` with `tiny-skia` software renderer, 0 open windows when hidden in tray/menu bar).

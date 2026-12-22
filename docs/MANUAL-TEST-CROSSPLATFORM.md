@@ -21,7 +21,7 @@ Automated tests (`cargo test --workspace --release`) already cover all 25 typing
    - **macOS:** Starts directly on the Menu Bar (0 windows open, **no Dock icon**, absent from `Cmd+Tab`).
    - **Windows:** Starts directly in the System Tray (0 windows open, no taskbar button).
 2. **Single-instance guard:** Launch a second instance of `CakCak` → bilingual duplicate-instance notice appears and the second process exits cleanly.
-3. **First-run defaults:** Confirm `settings.ini` and `shortcuts.ini` are created with defaults (`SimpleTelex`, `UnicodeNfc`, `Vietnamese`, `AutoEnglish=True`, `FlexibleTone=True`, `RepeatKeyUndo=True`, `EscRestore=True`, `StartToTray=True`, `Startup=True`).
+3. **First-run defaults:** Confirm `settings.ini` and `shortcuts.ini` are created with defaults (`Telex`, `AllowConsonantZfwj=True`, `UnicodeNfc`, `Vietnamese`, `AutoEnglish=True`, `FlexibleTone=True`, `RepeatKeyUndo=True`, `EscRestore=True`, `StartToTray=True`, `Startup=True`).
 4. **True Portable Mode (P2.1):**
    - Create an empty `seamora-key.portable` file next to the binary (or run `CakCak --portable`).
    - Verify the green `Portable` pill badge appears in Control Panel and About.
@@ -141,7 +141,7 @@ Type the core suite in each app:
    - Copy `1.250.000` in Excel, click **From clipboard** → confirms `Một triệu hai trăm năm mươi nghìn đồng chẵn`; toggle `đồng`, `chẵn`, and `lẻ`/`linh`; click **Copy words** and paste.
    - Click symbols in the 16-symbol grid (`₫`, `°`, `±`, `²`, `³`, `×`, `÷`, `—`, `≤`, `≥`, `≠`, `→`, …) → confirms immediate clipboard copy.
 4. **About & Manual Update Check (P2.4):**
-   - Open About (`i`), verify version, edition badge, and click **Check for updates…** → opens browser to `https://seamora.app/releases?v=...` only on explicit click (0 background network traffic).
+   - Open the **About** tab (last tab, after Advanced), verify version, edition badge, and click **Check for updates…** → opens browser to `https://seamora.app/releases?v=...` only on explicit click (0 background network traffic).
 
 
 ## Keyboard upgrade

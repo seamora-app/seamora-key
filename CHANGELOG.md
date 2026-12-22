@@ -6,11 +6,15 @@ Tất cả thay đổi đáng chú ý của **CakCak** (`vn.key.seamora.app`) đ
 
 ## Chưa phát hành
 
+- Kiểu gõ mặc định là **Telex**; mặc định bật "Cho phép dùng f, z, w, j làm phụ âm đầu". Cài đặt đã lưu của người dùng cũ được giữ nguyên.
+- macOS: khi có cửa sổ đang mở, CakCak hiện trên Dock và trong trình chuyển ứng dụng (Cmd+Tab); đóng hết cửa sổ thì trở về chỉ còn trên thanh menu.
+- Phím tắt tùy chỉnh có thêm phím **Space** (ví dụ Ctrl + Space), kèm cảnh báo khi trùng phím tắt hệ thống.
+- Biểu tượng trên thanh menu có thêm dấu chấm than khi Secure Input đang chặn bộ gõ.
+- Cửa sổ Thông tin được thay bằng tab **Giới thiệu** sau tab Nâng cao.
 - Đổi tên bộ gõ thành CakCak. Giữ định danh ứng dụng, cấu hình, khóa chạy đơn và đăng ký khởi động cũ.
 - Bỏ hai bản Lite/Pro và các thành phần giọng nói trong workspace bộ gõ. Gói mới chỉ chứa bộ gõ.
 - Giữ khóa INI chưa biết khi lưu. Hỗ trợ cả hai marker portable.
 - Đóng gói CakCak cho macOS và Windows. Giữ manifest lịch sử của bản 2026.12.18.
-- Thêm tab và menu **Giọng nói**, mặc định tắt. CakCak chỉ nối với ứng dụng Seamora Key cài riêng, không dùng micro hay mạng.
 - Nâng số phiên bản lên 2026.12.22 để bộ cài gộp cập nhật được bản 2026.12.18.
 
 ## [2026.12.18] — 2026-12-18 (Build 20261218)
