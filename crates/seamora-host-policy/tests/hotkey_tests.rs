@@ -403,3 +403,489 @@ fn escape_behavior_differs_inside_and_outside_session_and_queue_overflow_cancels
     assert!(shared.take_overflow_flag());
     assert!(!shared.take_overflow_flag());
 }
+
+#[test]
+fn right_shift_validation_is_windows_only_and_left_shift_stays_rejected() {
+    let mac = HotkeyValidationContext::for_os(HostOs::MacOs);
+    let win = HotkeyValidationContext::for_os(HostOs::Windows);
+    let rshift = VoiceHotkey::SoloModifier(ModifierKey::RightShift);
+    let lshift = VoiceHotkey::SoloModifier(ModifierKey::LeftShift);
+    let shift_chord = VoiceHotkey::chord(
+        ComboModifiers::new(false, false, true, false),
+        TriggerKey::Letter('a'),
+    );
+
+    assert_eq!(validate_voice_hotkey(rshift, &win), Ok(rshift));
+    assert_eq!(
+        validate_voice_hotkey(rshift, &mac),
+        Err(HotkeyRejectReason::ShiftOnlyNotAllowed)
+    );
+    assert_eq!(
+        validate_voice_hotkey(lshift, &win),
+        Err(HotkeyRejectReason::ShiftOnlyNotAllowed)
+    );
+    assert_eq!(
+        validate_voice_hotkey(lshift, &mac),
+        Err(HotkeyRejectReason::ShiftOnlyNotAllowed)
+    );
+    assert_eq!(
+        validate_voice_hotkey(shift_chord, &win),
+        Err(HotkeyRejectReason::ShiftOnlyNotAllowed)
+    );
+}
+
+#[test]
+fn right_shift_ptt_activates_on_first_repeat_passes_through_and_supports_escape() {
+    let mut tracker = HotkeyTracker::new(
+        VoiceHotkey::SoloModifier(ModifierKey::RightShift),
+        ActivationMode::PushToTalk,
+    );
+    let mut queue = BoundedSignalQueue::new(16);
+    let rshift = PolicyKey::Modifier(ModifierKey::RightShift);
+    let rshift_mod = ModifierState {
+        r_shift: true,
+        ..ModifierState::NONE
+    };
+
+    // Repeat without a prior tracked down never starts PTT.
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert!(queue.is_empty());
+    assert!(!tracker.is_active_down());
+
+    // Quick tap (down + up without repeat) emits nothing and passes through.
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(
+                rshift,
+                false,
+                false,
+                ModifierState::NONE,
+                EventOrigin::Physical
+            ),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert!(queue.is_empty());
+    assert!(!tracker.should_suppress_ve_modifier_toggle());
+
+    // Clean hold: down -> first repeat emits PttDown -> subsequent repeats silent -> up emits PttUp.
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert!(queue.is_empty());
+    assert!(!tracker.is_active_down());
+
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert_eq!(queue.drain_all(), vec![HotkeySignal::PttDown]);
+    assert!(tracker.is_active_down());
+    assert!(!tracker.should_suppress_ve_modifier_toggle());
+
+    // Second repeat emits nothing; ordinary key during hold emits UserKeyActivity; Escape cancels.
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+            true,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(
+                PolicyKey::Other,
+                true,
+                false,
+                rshift_mod,
+                EventOrigin::Physical
+            ),
+            true,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(
+                PolicyKey::Escape,
+                true,
+                false,
+                rshift_mod,
+                EventOrigin::Physical
+            ),
+            true,
+            &mut queue,
+        ),
+        HookCallbackDecision::Swallow {
+            suppress_ve_modifier_toggle: false,
+        }
+    );
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(
+                rshift,
+                false,
+                false,
+                ModifierState::NONE,
+                EventOrigin::Physical
+            ),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert!(!tracker.is_active_down());
+    assert!(!tracker.should_suppress_ve_modifier_toggle());
+    assert_eq!(
+        queue.drain_all(),
+        vec![
+            HotkeySignal::UserKeyActivity,
+            HotkeySignal::EscapePressed,
+            HotkeySignal::PttUp,
+        ]
+    );
+}
+
+#[test]
+fn right_shift_disqualified_by_other_key_modifier_pointer_and_reset() {
+    let mut tracker = HotkeyTracker::new(
+        VoiceHotkey::SoloModifier(ModifierKey::RightShift),
+        ActivationMode::PushToTalk,
+    );
+    let mut queue = BoundedSignalQueue::new(16);
+    let rshift = PolicyKey::Modifier(ModifierKey::RightShift);
+    let rshift_mod = ModifierState {
+        r_shift: true,
+        ..ModifierState::NONE
+    };
+
+    // Typing a capital letter disqualifies the hold until release.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            PolicyKey::Trigger(TriggerKey::Letter('A')),
+            true,
+            false,
+            rshift_mod,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert_eq!(queue.drain_all(), vec![HotkeySignal::UserKeyActivity]);
+    assert!(!tracker.is_active_down());
+
+    // Other modifier already held at down (e.g. LShift + RShift) disqualifies the press.
+    let both_shift = ModifierState {
+        l_shift: true,
+        r_shift: true,
+        ..ModifierState::NONE
+    };
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, both_shift, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, true, both_shift, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+
+    // Other modifier pressed after RShift down (e.g. RShift then LShift) disqualifies.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            PolicyKey::Modifier(ModifierKey::LeftShift),
+            true,
+            false,
+            both_shift,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, true, both_shift, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+
+    // Pointer activity (Shift+click) disqualifies until release.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    tracker.note_pointer_activity();
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+
+    // Hook reset clears both candidate and active PTT states.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    assert!(!tracker.reset_on_hook_reset());
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    assert_eq!(queue.drain_all(), vec![HotkeySignal::PttDown]);
+    assert!(tracker.reset_on_hook_reset());
+    assert!(!tracker.is_active_down());
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn right_shift_toggle_fires_only_on_clean_tap_release() {
+    let mut tracker = HotkeyTracker::new(
+        VoiceHotkey::SoloModifier(ModifierKey::RightShift),
+        ActivationMode::Toggle,
+    );
+    let mut queue = BoundedSignalQueue::new(16);
+    let rshift = PolicyKey::Modifier(ModifierKey::RightShift);
+    let rshift_mod = ModifierState {
+        r_shift: true,
+        ..ModifierState::NONE
+    };
+
+    // Clean tap: down -> up emits TogglePressed on release.
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert!(queue.is_empty());
+    assert_eq!(
+        tracker.handle_key_event(
+            key_event(
+                rshift,
+                false,
+                false,
+                ModifierState::NONE,
+                EventOrigin::Physical
+            ),
+            false,
+            &mut queue,
+        ),
+        HookCallbackDecision::PassThrough
+    );
+    assert_eq!(queue.drain_all(), vec![HotkeySignal::TogglePressed]);
+
+    // Hold with repeat disqualifies Toggle release.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, true, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+
+    // Pointer click in between disqualifies Toggle release.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    tracker.note_pointer_activity();
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+
+    // Shift + Escape disqualifies Toggle release.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            PolicyKey::Escape,
+            true,
+            false,
+            rshift_mod,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+
+    // Reconfigure clears pending candidate so release emits nothing.
+    let _ = tracker.handle_key_event(
+        key_event(rshift, true, false, rshift_mod, EventOrigin::Physical),
+        false,
+        &mut queue,
+    );
+    tracker.reconfigure(
+        VoiceHotkey::SoloModifier(ModifierKey::RightShift),
+        ActivationMode::Toggle,
+    );
+    let _ = tracker.handle_key_event(
+        key_event(
+            rshift,
+            false,
+            false,
+            ModifierState::NONE,
+            EventOrigin::Physical,
+        ),
+        false,
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+}

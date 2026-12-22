@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetClassNameW, GetW
 pub use crate::{
     WINDOWS_ES_PASSWORD as ES_PASSWORD, is_classic_edit_class, is_classic_password_style,
 };
+pub use system::AccessibilityShortcutGuard;
 
 /// RAII guard for a Win32 kernel `HANDLE` closed via `CloseHandle`.
 pub(crate) struct OwnedHandle(HANDLE);

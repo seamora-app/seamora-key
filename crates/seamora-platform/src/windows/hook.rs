@@ -698,7 +698,10 @@ unsafe extern "system" fn on_win_event(
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         HOOK_STATE.with(|slot| {
-            if let Some(st) = slot.borrow_mut().as_mut() {
+            // Re-entrant callbacks triggered while HOOK_STATE is borrowed must skip cleanly.
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
                 let _ = validate_target(st);
             }
         });
@@ -710,7 +713,9 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code >= 0 {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             HOOK_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(st) = guard.as_mut()
+                {
                     next_hook = st.mouse_hook;
                     st.last_mouse_tick = unsafe { GetTickCount() };
                     let m = wparam as u32;
@@ -748,7 +753,11 @@ unsafe extern "system" fn on_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
     if code >= 0 && lparam != 0 {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             HOOK_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
+                // SendInput from inside handle_win_key re-enters on_keyboard on this thread;
+                // pass the injected event on with null hhk rather than panicking on borrow_mut.
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(st) = guard.as_mut()
+                {
                     next_hook = st.keyboard_hook;
                     st.last_key_tick = unsafe { GetTickCount() };
                     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };

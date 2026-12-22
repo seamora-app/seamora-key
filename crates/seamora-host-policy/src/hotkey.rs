@@ -266,7 +266,9 @@ pub fn validate_voice_hotkey(
 
     match normalized {
         VoiceHotkey::SoloModifier(mod_key) => {
-            if matches!(mod_key, ModifierKey::LeftShift | ModifierKey::RightShift) {
+            if mod_key == ModifierKey::LeftShift
+                || (mod_key == ModifierKey::RightShift && ctx.os != HostOs::Windows)
+            {
                 return Err(HotkeyRejectReason::ShiftOnlyNotAllowed);
             }
             if ctx.os == HostOs::Windows
@@ -341,7 +343,10 @@ fn is_suitable_solo_modifier(key: ModifierKey, os: HostOs) -> bool {
                 | ModifierKey::RightCtrl
                 | ModifierKey::Fn
         ),
-        HostOs::Windows => matches!(key, ModifierKey::RightCtrl | ModifierKey::RightAlt),
+        HostOs::Windows => matches!(
+            key,
+            ModifierKey::RightCtrl | ModifierKey::RightAlt | ModifierKey::RightShift
+        ),
     }
 }
 
@@ -493,6 +498,14 @@ pub enum HookCallbackDecision {
     QueueOverflowCancel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightShiftState {
+    Idle,
+    Candidate,
+    Disqualified,
+    PttActive,
+}
+
 /// Tracks physical hotkey down/up pairs, suppresses repeats, ignores self-injected events, and
 /// emits non-blocking signals into a bounded queue.
 #[derive(Debug, Clone)]
@@ -502,6 +515,7 @@ pub struct HotkeyTracker {
     active_down: bool,
     consumed_trigger_up: bool,
     suppress_ve_on_release: bool,
+    right_shift: RightShiftState,
 }
 
 impl HotkeyTracker {
@@ -512,6 +526,7 @@ impl HotkeyTracker {
             active_down: false,
             consumed_trigger_up: false,
             suppress_ve_on_release: false,
+            right_shift: RightShiftState::Idle,
         }
     }
 
@@ -538,6 +553,7 @@ impl HotkeyTracker {
         self.active_down = false;
         self.consumed_trigger_up = false;
         self.suppress_ve_on_release = false;
+        self.right_shift = RightShiftState::Idle;
     }
 
     /// Clear pressed state on hook loss, reinstall, sleep, or lock.
@@ -547,7 +563,15 @@ impl HotkeyTracker {
         self.active_down = false;
         self.consumed_trigger_up = false;
         self.suppress_ve_on_release = false;
+        self.right_shift = RightShiftState::Idle;
         had_active_down
+    }
+
+    // Disqualify a pending RightShift press when a pointer event happens (e.g. Shift+click).
+    pub fn note_pointer_activity(&mut self) {
+        if self.right_shift == RightShiftState::Candidate {
+            self.right_shift = RightShiftState::Disqualified;
+        }
     }
 
     /// Evaluate a single key event and push any resulting `HotkeySignal` into `queue` without
@@ -572,6 +596,9 @@ impl HotkeyTracker {
         // Escape cancels an active voice session before CakCak EscRestore (including while the
         // PTT hotkey modifier is still held), but passes through untouched outside a session.
         if matches!(event.key, PolicyKey::Escape) {
+            if event.pressed && self.right_shift == RightShiftState::Candidate {
+                self.right_shift = RightShiftState::Disqualified;
+            }
             let allowed_escape = !event.modifiers.any_held() || self.active_down;
             if event.pressed && !event.is_repeat && allowed_escape && session_active {
                 return push_or_overflow(
@@ -586,6 +613,9 @@ impl HotkeyTracker {
         }
 
         match self.hotkey {
+            VoiceHotkey::SoloModifier(ModifierKey::RightShift) => {
+                self.handle_right_shift(event, queue)
+            }
             VoiceHotkey::SoloModifier(target_mod) => {
                 self.handle_solo_modifier(target_mod, event, queue)
             }
@@ -593,6 +623,104 @@ impl HotkeyTracker {
                 modifiers: required_mods,
                 key: required_key,
             } => self.handle_chord(required_mods, required_key, event, queue),
+        }
+    }
+
+    // RightShift stays PassThrough so normal typing, selection, and V/E toggles still work.
+    fn handle_right_shift(
+        &mut self,
+        event: RawKeyEvent,
+        queue: &mut BoundedSignalQueue<HotkeySignal>,
+    ) -> HookCallbackDecision {
+        let other_mods = event.alt_gr_produces_text
+            || event.modifiers.alt_gr
+            || event
+                .modifiers
+                .other_modifiers_held(ModifierKey::RightShift);
+        match event.key {
+            PolicyKey::Modifier(ModifierKey::RightShift) => {
+                if event.pressed {
+                    if event.is_repeat {
+                        if self.right_shift == RightShiftState::Candidate {
+                            match self.mode {
+                                ActivationMode::PushToTalk => {
+                                    if other_mods {
+                                        self.right_shift = RightShiftState::Disqualified;
+                                    } else {
+                                        self.right_shift = RightShiftState::PttActive;
+                                        self.active_down = true;
+                                        return push_or_overflow(
+                                            queue,
+                                            HotkeySignal::PttDown,
+                                            HookCallbackDecision::PassThrough,
+                                        );
+                                    }
+                                }
+                                ActivationMode::Toggle => {
+                                    self.right_shift = RightShiftState::Disqualified;
+                                }
+                            }
+                        }
+                        return HookCallbackDecision::PassThrough;
+                    }
+                    if self.right_shift != RightShiftState::PttActive {
+                        self.right_shift = if other_mods {
+                            RightShiftState::Disqualified
+                        } else {
+                            RightShiftState::Candidate
+                        };
+                    }
+                    HookCallbackDecision::PassThrough
+                } else {
+                    let prev = self.right_shift;
+                    self.right_shift = RightShiftState::Idle;
+                    match prev {
+                        RightShiftState::PttActive => {
+                            self.active_down = false;
+                            push_or_overflow(
+                                queue,
+                                HotkeySignal::PttUp,
+                                HookCallbackDecision::PassThrough,
+                            )
+                        }
+                        RightShiftState::Candidate if self.mode == ActivationMode::Toggle => {
+                            if other_mods {
+                                HookCallbackDecision::PassThrough
+                            } else {
+                                push_or_overflow(
+                                    queue,
+                                    HotkeySignal::TogglePressed,
+                                    HookCallbackDecision::PassThrough,
+                                )
+                            }
+                        }
+                        RightShiftState::Candidate
+                        | RightShiftState::Disqualified
+                        | RightShiftState::Idle => HookCallbackDecision::PassThrough,
+                    }
+                }
+            }
+            PolicyKey::Modifier(_) => {
+                if event.pressed && self.right_shift == RightShiftState::Candidate {
+                    self.right_shift = RightShiftState::Disqualified;
+                }
+                HookCallbackDecision::PassThrough
+            }
+            PolicyKey::Trigger(_) | PolicyKey::Other => {
+                if event.pressed && self.right_shift == RightShiftState::Candidate {
+                    self.right_shift = RightShiftState::Disqualified;
+                }
+                if event.pressed && !event.is_repeat {
+                    push_or_overflow(
+                        queue,
+                        HotkeySignal::UserKeyActivity,
+                        HookCallbackDecision::PassThrough,
+                    )
+                } else {
+                    HookCallbackDecision::PassThrough
+                }
+            }
+            PolicyKey::Escape => HookCallbackDecision::PassThrough,
         }
     }
 

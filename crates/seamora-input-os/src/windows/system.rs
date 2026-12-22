@@ -14,6 +14,7 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 use windows_sys::Win32::System::WindowsProgramming::{
     QueryInterruptTime, QueryUnbiasedInterruptTime,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
 use windows_sys::core::PWSTR;
 
 use crate::system_state::{SystemStateSample, SystemStateSource};
@@ -183,4 +184,270 @@ fn utf16_eq_ascii_ignore_case(units: &[u16], ascii: &[u8]) -> bool {
             .iter()
             .zip(ascii.iter())
             .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+}
+
+// Win32 accessibility shortcut constants and structs are defined locally because windows-sys in
+// this crate does not enable Win32_UI_Accessibility.
+const SPI_GETFILTERKEYS: u32 = 0x0032;
+const SPI_SETFILTERKEYS: u32 = 0x0033;
+const SPI_GETSTICKYKEYS: u32 = 0x003A;
+const SPI_SETSTICKYKEYS: u32 = 0x003B;
+
+const FKF_FILTERKEYSON: u32 = 0x0000_0001;
+const FKF_HOTKEYACTIVE: u32 = 0x0000_0004;
+const FKF_CONFIRMHOTKEY: u32 = 0x0000_0008;
+
+const SKF_STICKYKEYSON: u32 = 0x0000_0001;
+const SKF_HOTKEYACTIVE: u32 = 0x0000_0004;
+const SKF_CONFIRMHOTKEY: u32 = 0x0000_0008;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FilterKeys {
+    cb_size: u32,
+    dw_flags: u32,
+    i_wait_msec: u32,
+    i_delay_msec: u32,
+    i_repeat_msec: u32,
+    i_bounce_msec: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StickyKeys {
+    cb_size: u32,
+    dw_flags: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SavedFlags {
+    original: u32,
+    written: u32,
+}
+
+fn suppress_shortcut_flags(
+    current: u32,
+    on_bit: u32,
+    hotkey_active_bit: u32,
+    confirm_hotkey_bit: u32,
+) -> Option<u32> {
+    if (current & on_bit) != 0 || (current & hotkey_active_bit) == 0 {
+        return None;
+    }
+    Some(current & !(hotkey_active_bit | confirm_hotkey_bit))
+}
+
+fn restore_shortcut_flags(current: u32, saved: SavedFlags) -> Option<u32> {
+    (current == saved.written).then_some(saved.original)
+}
+
+// Temporarily suppresses Windows Filter Keys (hold Right Shift 8 s) and Sticky Keys (5 Shift taps)
+// activation shortcuts while Right Shift is used as the voice hotkey, without persisting changes.
+#[derive(Debug)]
+pub struct AccessibilityShortcutGuard {
+    filter_keys: Option<SavedFlags>,
+    sticky_keys: Option<SavedFlags>,
+}
+
+impl AccessibilityShortcutGuard {
+    pub fn new() -> Self {
+        let filter_keys = suppress_filter_keys();
+        let sticky_keys = suppress_sticky_keys();
+        Self {
+            filter_keys,
+            sticky_keys,
+        }
+    }
+}
+
+impl Default for AccessibilityShortcutGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AccessibilityShortcutGuard {
+    fn drop(&mut self) {
+        if let Some(saved) = self.filter_keys.take() {
+            restore_filter_keys(saved);
+        }
+        if let Some(saved) = self.sticky_keys.take() {
+            restore_sticky_keys(saved);
+        }
+    }
+}
+
+fn suppress_filter_keys() -> Option<SavedFlags> {
+    let mut fk = FilterKeys {
+        cb_size: size_of::<FilterKeys>() as u32,
+        dw_flags: 0,
+        i_wait_msec: 0,
+        i_delay_msec: 0,
+        i_repeat_msec: 0,
+        i_bounce_msec: 0,
+    };
+    let size = fk.cb_size;
+    // SAFETY: fk is a valid FILTERKEYS struct with cb_size set to its byte size.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETFILTERKEYS, size, (&raw mut fk).cast(), 0) };
+    if ok == 0 {
+        return None;
+    }
+    let original = fk.dw_flags;
+    let written = suppress_shortcut_flags(
+        original,
+        FKF_FILTERKEYSON,
+        FKF_HOTKEYACTIVE,
+        FKF_CONFIRMHOTKEY,
+    )?;
+    fk.dw_flags = written;
+    // SAFETY: fk is an initialized FILTERKEYS struct with matching cb_size; fWinIni = 0 applies
+    // in memory only without persisting to the user profile.
+    let set_ok = unsafe { SystemParametersInfoW(SPI_SETFILTERKEYS, size, (&raw mut fk).cast(), 0) };
+    (set_ok != 0).then_some(SavedFlags { original, written })
+}
+
+fn restore_filter_keys(saved: SavedFlags) {
+    let mut fk = FilterKeys {
+        cb_size: size_of::<FilterKeys>() as u32,
+        dw_flags: 0,
+        i_wait_msec: 0,
+        i_delay_msec: 0,
+        i_repeat_msec: 0,
+        i_bounce_msec: 0,
+    };
+    let size = fk.cb_size;
+    // SAFETY: fk is a valid FILTERKEYS struct with cb_size set to its byte size.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETFILTERKEYS, size, (&raw mut fk).cast(), 0) };
+    if ok == 0 {
+        return;
+    }
+    if let Some(original) = restore_shortcut_flags(fk.dw_flags, saved) {
+        fk.dw_flags = original;
+        // SAFETY: fk is an initialized FILTERKEYS struct with matching cb_size; fWinIni = 0
+        // restores the previous in-memory flags without touching persisted settings.
+        let _ = unsafe { SystemParametersInfoW(SPI_SETFILTERKEYS, size, (&raw mut fk).cast(), 0) };
+    }
+}
+
+fn suppress_sticky_keys() -> Option<SavedFlags> {
+    let mut sk = StickyKeys {
+        cb_size: size_of::<StickyKeys>() as u32,
+        dw_flags: 0,
+    };
+    let size = sk.cb_size;
+    // SAFETY: sk is a valid STICKYKEYS struct with cb_size set to its byte size.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETSTICKYKEYS, size, (&raw mut sk).cast(), 0) };
+    if ok == 0 {
+        return None;
+    }
+    let original = sk.dw_flags;
+    let written = suppress_shortcut_flags(
+        original,
+        SKF_STICKYKEYSON,
+        SKF_HOTKEYACTIVE,
+        SKF_CONFIRMHOTKEY,
+    )?;
+    sk.dw_flags = written;
+    // SAFETY: sk is an initialized STICKYKEYS struct with matching cb_size; fWinIni = 0 applies
+    // in memory only without persisting to the user profile.
+    let set_ok = unsafe { SystemParametersInfoW(SPI_SETSTICKYKEYS, size, (&raw mut sk).cast(), 0) };
+    (set_ok != 0).then_some(SavedFlags { original, written })
+}
+
+fn restore_sticky_keys(saved: SavedFlags) {
+    let mut sk = StickyKeys {
+        cb_size: size_of::<StickyKeys>() as u32,
+        dw_flags: 0,
+    };
+    let size = sk.cb_size;
+    // SAFETY: sk is a valid STICKYKEYS struct with cb_size set to its byte size.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETSTICKYKEYS, size, (&raw mut sk).cast(), 0) };
+    if ok == 0 {
+        return;
+    }
+    if let Some(original) = restore_shortcut_flags(sk.dw_flags, saved) {
+        sk.dw_flags = original;
+        // SAFETY: sk is an initialized STICKYKEYS struct with matching cb_size; fWinIni = 0
+        // restores the previous in-memory flags without touching persisted settings.
+        let _ = unsafe { SystemParametersInfoW(SPI_SETSTICKYKEYS, size, (&raw mut sk).cast(), 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FKF_AVAILABLE: u32 = 0x0000_0002;
+    const FKF_HOTKEYSOUND: u32 = 0x0000_0010;
+    const SKF_AVAILABLE: u32 = 0x0000_0002;
+    const SKF_HOTKEYSOUND: u32 = 0x0000_0010;
+
+    #[test]
+    fn suppress_clears_only_hotkey_and_confirm_bits_when_feature_is_off() {
+        let initial = FKF_AVAILABLE | FKF_HOTKEYACTIVE | FKF_CONFIRMHOTKEY | FKF_HOTKEYSOUND;
+        let written = suppress_shortcut_flags(
+            initial,
+            FKF_FILTERKEYSON,
+            FKF_HOTKEYACTIVE,
+            FKF_CONFIRMHOTKEY,
+        );
+        assert_eq!(written, Some(FKF_AVAILABLE | FKF_HOTKEYSOUND));
+
+        let sk_initial = SKF_AVAILABLE | SKF_HOTKEYACTIVE | SKF_HOTKEYSOUND;
+        let sk_written = suppress_shortcut_flags(
+            sk_initial,
+            SKF_STICKYKEYSON,
+            SKF_HOTKEYACTIVE,
+            SKF_CONFIRMHOTKEY,
+        );
+        assert_eq!(sk_written, Some(SKF_AVAILABLE | SKF_HOTKEYSOUND));
+    }
+
+    #[test]
+    fn suppress_skips_when_feature_on_or_hotkey_already_inactive() {
+        let already_on = FKF_FILTERKEYSON | FKF_HOTKEYACTIVE | FKF_CONFIRMHOTKEY;
+        assert_eq!(
+            suppress_shortcut_flags(
+                already_on,
+                FKF_FILTERKEYSON,
+                FKF_HOTKEYACTIVE,
+                FKF_CONFIRMHOTKEY,
+            ),
+            None
+        );
+
+        let hotkey_off = SKF_AVAILABLE | SKF_CONFIRMHOTKEY;
+        assert_eq!(
+            suppress_shortcut_flags(
+                hotkey_off,
+                SKF_STICKYKEYSON,
+                SKF_HOTKEYACTIVE,
+                SKF_CONFIRMHOTKEY,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_only_writes_when_current_flags_still_match_written() {
+        let saved = SavedFlags {
+            original: FKF_AVAILABLE | FKF_HOTKEYACTIVE | FKF_CONFIRMHOTKEY,
+            written: FKF_AVAILABLE,
+        };
+        assert_eq!(
+            restore_shortcut_flags(saved.written, saved),
+            Some(saved.original)
+        );
+        assert_eq!(
+            restore_shortcut_flags(saved.written | FKF_FILTERKEYSON, saved),
+            None
+        );
+        assert_eq!(restore_shortcut_flags(saved.original, saved), None);
+    }
+
+    #[test]
+    fn win32_struct_sizes_match_abi() {
+        assert_eq!(size_of::<FilterKeys>(), 24);
+        assert_eq!(size_of::<StickyKeys>(), 8);
+    }
 }
