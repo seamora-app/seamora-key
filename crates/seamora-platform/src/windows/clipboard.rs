@@ -14,6 +14,7 @@ use windows_sys::Win32::System::Memory::{
 
 use crate::clipboard::RichClipboardData;
 
+const CF_TEXT: u32 = 1;
 const CF_UNICODETEXT: u32 = 13;
 const MAX_CLIPBOARD_BACKUP_BYTES: usize = 128 * 1024;
 const MAX_RICH_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024;
@@ -100,6 +101,14 @@ fn mark_clipboard_private_locked() {
 }
 
 fn write_clipboard_utf16_locked(wide_nul: &[u16], private_transient: bool) -> bool {
+    write_clipboard_text_locked(wide_nul, None, private_transient)
+}
+
+fn write_clipboard_text_locked(
+    wide_nul: &[u16],
+    ansi_nul: Option<&[u8]>,
+    private_transient: bool,
+) -> bool {
     let byte_len = wide_nul.len().saturating_mul(2);
     if byte_len == 0 {
         return false;
@@ -122,6 +131,27 @@ fn write_clipboard_utf16_locked(wide_nul: &[u16], private_transient: bool) -> bo
         if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
             GlobalFree(hmem);
             return false;
+        }
+    }
+    if let Some(bytes) = ansi_nul
+        && !bytes.is_empty()
+    {
+        let hmem_ansi = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+        if !hmem_ansi.is_null() {
+            let dst_ansi = unsafe { GlobalLock(hmem_ansi) } as *mut u8;
+            if dst_ansi.is_null() {
+                unsafe {
+                    GlobalFree(hmem_ansi);
+                }
+            } else {
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ansi, bytes.len());
+                    GlobalUnlock(hmem_ansi);
+                    if SetClipboardData(CF_TEXT, hmem_ansi).is_null() {
+                        GlobalFree(hmem_ansi);
+                    }
+                }
+            }
         }
     }
     if private_transient {
@@ -182,12 +212,29 @@ fn schedule_restore(expected_seq: u32, previous_utf16: Option<Vec<u16>>) {
 /// injection (`DeliveryMode::Clipboard`), and schedule safe debounced restoration guarded by
 /// `GetClipboardSequenceNumber()`.
 pub fn stage_clipboard_for_paste(text: &str) -> bool {
+    stage_clipboard_for_paste_with_ansi(text, false)
+}
+
+/// Same as [`stage_clipboard_for_paste`], and when `raw_ansi` is `true` (legacy 8-bit charsets
+/// such as TCVN3, VNI Windows, VISCII, CP1258) also writes raw 8-bit bytes as `CF_TEXT` so ANSI
+/// applications (`GetClipboardData(CF_TEXT)`) receive exact byte codes regardless of system ACP.
+pub fn stage_clipboard_for_paste_with_ansi(text: &str, raw_ansi: bool) -> bool {
     if !open_clipboard_with_retry() {
         return false;
     }
     let prev = read_clipboard_utf16_locked();
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let ok = write_clipboard_utf16_locked(&wide, true);
+    let ansi_buf: Option<Vec<u8>> = if raw_ansi && text.chars().all(|c| (c as u32) <= 0xFF) {
+        Some(
+            text.chars()
+                .map(|c| c as u8)
+                .chain(std::iter::once(0))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let ok = write_clipboard_text_locked(&wide, ansi_buf.as_deref(), true);
     let seq_after = unsafe { GetClipboardSequenceNumber() };
     unsafe {
         CloseClipboard();

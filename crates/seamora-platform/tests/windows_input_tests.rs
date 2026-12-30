@@ -309,3 +309,112 @@ fn windows_input_os_adapters_preserve_markers_and_classic_password_primitive() {
         "Edit", 0
     ));
 }
+
+#[test]
+fn windows_ansi_window_and_tcvn3_avoid_guard_char_and_remap_ansi_bytes() {
+    use seamora_core::app_rules::AppDeliveryOverride;
+    use seamora_core::converter::Charset;
+    use seamora_core::settings::Options;
+    use seamora_platform::windows::hook::{
+        ansi_language_of_hkl, build_ansi_reverse_map_for_cp, is_raw_legacy_byte_charset,
+        resolve_windows_delivery_mode_for_target,
+    };
+    use seamora_platform::windows::input::build_edit_inputs_with_ansi_map;
+
+    assert!(is_raw_legacy_byte_charset(Charset::Tcvn3));
+    assert!(is_raw_legacy_byte_charset(Charset::VniWindows));
+    assert!(is_raw_legacy_byte_charset(Charset::Viscii));
+    assert!(is_raw_legacy_byte_charset(Charset::Cp1258));
+    assert!(!is_raw_legacy_byte_charset(Charset::UnicodeNfc));
+    assert!(!is_raw_legacy_byte_charset(Charset::UnicodeNfd));
+    assert!(!is_raw_legacy_byte_charset(Charset::Viqr));
+
+    // ANSI window (e.g. Visual FoxPro 7 `vfp7.exe`, `IsWindowUnicode == FALSE`) must never
+    // receive `GuardChar` (`U+202F`), even when `UnicodeNfc` is active.
+    let unicode_opts = Options::defaults();
+    assert_eq!(
+        resolve_windows_delivery_mode_for_target(
+            Some("vfp7.exe"),
+            "VFP766000000",
+            false,
+            &unicode_opts,
+        ),
+        DeliveryMode::Direct
+    );
+
+    // TCVN3 mode must also avoid `GuardChar` (`U+202F`) on any non-overridden target.
+    let mut tcvn_opts = Options::defaults();
+    tcvn_opts.encoding = Charset::Tcvn3;
+    assert_eq!(
+        resolve_windows_delivery_mode_for_target(
+            Some("vfp7.exe"),
+            "VFP766000000",
+            true,
+            &tcvn_opts,
+        ),
+        DeliveryMode::Direct
+    );
+
+    // Explicit per-app overrides and AlwaysUseClipboard still take precedence.
+    tcvn_opts.always_use_clipboard = true;
+    assert_eq!(
+        resolve_windows_delivery_mode_for_target(
+            Some("vfp7.exe"),
+            "VFP766000000",
+            false,
+            &tcvn_opts,
+        ),
+        DeliveryMode::Clipboard
+    );
+    tcvn_opts
+        .app_profiles
+        .set("vfp7.exe", AppDeliveryOverride::GuardChar);
+    assert_eq!(
+        resolve_windows_delivery_mode_for_target(
+            Some("vfp7.exe"),
+            "VFP766000000",
+            false,
+            &tcvn_opts,
+        ),
+        DeliveryMode::GuardChar
+    );
+
+    // HKL language extraction matches Windows TranslateMessage layout-language rules.
+    assert_eq!(ansi_language_of_hkl(0x0409_0409), 0x0409);
+    assert_eq!(ansi_language_of_hkl(0x0409_042A), 0x0409);
+    assert_eq!(ansi_language_of_hkl(0x042A_042A), 0x042A);
+    assert_eq!(ansi_language_of_hkl(0xF001_0409u32 as isize), 0x0409);
+    assert_eq!(ansi_language_of_hkl(0xE001_0411u32 as isize), 0x0411);
+
+    // CP1252 maps 0x80 -> U+20AC (€) and preserves TCVN3 0xA1..=0xFE 1:1.
+    let cp1252 = build_ansi_reverse_map_for_cp(1252);
+    assert_eq!(cp1252[0x80], 0x20AC);
+    assert_eq!(cp1252[0xA7], 0x00A7); // TCVN3 'Đ'
+    assert_eq!(cp1252[0xB8], 0x00B8); // TCVN3 'á'
+    assert_eq!(cp1252[0xD5], 0x00D5); // TCVN3 'ế'
+
+    // CP1258 maps TCVN3 bytes like 0xD5 ('ế') -> U+01A0 ('Ơ') and 0xE3 ('ó') -> U+0103 ('ă')
+    // so Windows TranslateMessage converts them back to exact bytes 0xD5 and 0xE3 in ANSI windows.
+    let cp1258 = build_ansi_reverse_map_for_cp(1258);
+    assert_eq!(cp1258[0xD5], 0x01A0);
+    assert_eq!(cp1258[0xE3], 0x0103);
+    assert_eq!(cp1258[0xF0], 0x0111);
+
+    let seq = build_edit_inputs_with_ansi_map(
+        &Edit::new(1, "\u{00D5}ng"),
+        TrailingAction::None,
+        DeliveryMode::Direct,
+        0,
+        false,
+        Some(&cp1258),
+    );
+    // 1 backspace (2) + 3 chars (6) = 8 events; no GuardChar, and 0xD5 remapped to U+01A0.
+    assert_eq!(seq.len(), 8);
+    unsafe {
+        assert_eq!(seq[0].Anonymous.ki.wVk, VK_BACK);
+        assert_eq!(seq[2].Anonymous.ki.wScan, 0x01A0);
+        assert_eq!(seq[2].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+        assert_eq!(seq[4].Anonymous.ki.wScan, 'n' as u16);
+        assert_eq!(seq[6].Anonymous.ki.wScan, 'g' as u16);
+    }
+}

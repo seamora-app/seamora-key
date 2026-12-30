@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
+use seamora_core::converter::Charset;
 use seamora_core::settings::{Options, SettingsStore};
 use seamora_core::viet::Edit;
 use seamora_input_os::hook_port::VoiceHookPort;
@@ -17,6 +18,10 @@ use seamora_input_os::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
     LRESULT, WPARAM,
+};
+use windows_sys::Win32::Globalization::{
+    GetACP, GetLocaleInfoW, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_RETURN_NUMBER,
+    MB_ERR_INVALID_CHARS, MultiByteToWideChar,
 };
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
@@ -45,9 +50,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GUITHREADINFO, GetForegroundWindow,
-    GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-    KillTimer, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT,
-    PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
+    GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, IsWindowUnicode,
+    KBDLLHOOKSTRUCT, KillTimer, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED,
+    MSLLHOOKSTRUCT, PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
     WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
@@ -64,9 +69,9 @@ use crate::traits::{DeliveryMode, HookEvent, HookEventSink};
 use crate::voice::{
     HookHealthState, apply_voice_decision, is_own_family_exe, modifier_state_from_logical_keys,
 };
-use crate::windows::clipboard::stage_clipboard_for_paste;
+use crate::windows::clipboard::stage_clipboard_for_paste_with_ansi;
 use crate::windows::input::{
-    build_clipboard_paste_inputs_with_options, build_edit_inputs_with_options, make_key_input,
+    build_clipboard_paste_inputs_with_options, build_edit_inputs_with_ansi_map, make_key_input,
 };
 
 const WATCHDOG_TIMER_ID: usize = 1;
@@ -205,11 +210,98 @@ pub fn default_windows_delivery_mode(exe_name: Option<&str>, window_class: &str)
     }
 }
 
+/// Returns `true` when `encoding` emits raw 8-bit legacy bytes encoded as `U+0000..=U+00FF`
+/// (TCVN3, VNI Windows, VISCII, CP1258) rather than Unicode or pure 7-bit ASCII (VIQR).
+pub fn is_raw_legacy_byte_charset(encoding: Charset) -> bool {
+    matches!(
+        encoding,
+        Charset::Tcvn3 | Charset::VniWindows | Charset::Viscii | Charset::Cp1258
+    )
+}
+
+/// Extract the Win32 keyboard-layout language ID whose ANSI code page `TranslateMessage` uses
+/// when converting `KEYEVENTF_UNICODE` (`VK_PACKET`) characters for an ANSI (`!IsWindowUnicode`)
+/// window.
+pub fn ansi_language_of_hkl(hkl: isize) -> u16 {
+    let raw = (hkl as usize) & 0xFFFF_FFFF;
+    let low = (raw & 0xFFFF) as u16;
+    let high = ((raw >> 16) & 0xFFFF) as u16;
+    if high == 0 || (high & 0xF000) == 0xE000 || (high & 0xF000) == 0xF000 {
+        low
+    } else {
+        high
+    }
+}
+
+/// Build a reverse lookup table mapping each raw byte `0x80..=0xFF` to the single UTF-16 code unit
+/// that Windows `cp` decodes that byte into. Sending the mapped UTF-16 unit via `KEYEVENTF_UNICODE`
+/// makes Windows convert it back to the exact raw byte when delivering `WM_CHAR` to an ANSI window.
+pub fn build_ansi_reverse_map_for_cp(cp: u32) -> [u16; 256] {
+    let mut map = [0u16; 256];
+    if cp == 0 {
+        return map;
+    }
+    for b in 0x80u8..=0xFFu8 {
+        let mut out = [0u16; 4];
+        let n = unsafe {
+            MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                &b as *const u8,
+                1,
+                out.as_mut_ptr(),
+                out.len() as i32,
+            )
+        };
+        if n == 1 {
+            map[b as usize] = out[0];
+        }
+    }
+    map
+}
+
+fn build_ansi_reverse_map_for_hkl(hkl: isize) -> [u16; 256] {
+    let lang = ansi_language_of_hkl(hkl);
+    let mut cp: u32 = 0;
+    if lang != 0 {
+        let ok = unsafe {
+            GetLocaleInfoW(
+                u32::from(lang),
+                LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                (&mut cp as *mut u32).cast::<u16>(),
+                (size_of::<u32>() / size_of::<u16>()) as i32,
+            )
+        };
+        if ok == 0 {
+            cp = 0;
+        }
+    }
+    if cp == 0 {
+        cp = unsafe { GetACP() };
+    }
+    build_ansi_reverse_map_for_cp(cp)
+}
+
 /// Resolve effective Windows delivery mode honoring `app_profiles.ini`, `AlwaysUseClipboard`,
 /// and built-in executable/control defaults (P0.2).
 pub fn resolve_windows_delivery_mode(
     exe_name: Option<&str>,
     window_class: &str,
+    opts: &Options,
+) -> DeliveryMode {
+    resolve_windows_delivery_mode_for_target(exe_name, window_class, true, opts)
+}
+
+/// Resolve effective Windows delivery mode taking target window Unicode capability (`IsWindowUnicode`)
+/// and active output charset into account.
+///
+/// Never defaults to `DeliveryMode::GuardChar` (`U+202F`) for ANSI (`!is_unicode_window`) apps
+/// such as Visual FoxPro or when typing legacy non-Unicode charsets (TCVN3, VNI Windows, CP1258,
+/// VISCII), where `U+202F` cannot be represented natively and corrupts backspace counts or glyphs.
+pub fn resolve_windows_delivery_mode_for_target(
+    exe_name: Option<&str>,
+    window_class: &str,
+    is_unicode_window: bool,
     opts: &Options,
 ) -> DeliveryMode {
     if let Some(exe) = exe_name
@@ -220,7 +312,12 @@ pub fn resolve_windows_delivery_mode(
     if opts.always_use_clipboard {
         return DeliveryMode::Clipboard;
     }
-    default_windows_delivery_mode(exe_name, window_class)
+    let default = default_windows_delivery_mode(exe_name, window_class);
+    if default == DeliveryMode::GuardChar && (!is_unicode_window || !opts.encoding.is_unicode()) {
+        DeliveryMode::Direct
+    } else {
+        default
+    }
 }
 
 struct WinHookState {
@@ -251,6 +348,9 @@ struct WinHookState {
     elevation_blocked_app: Option<String>,
     last_opts_gen_for_target: u64,
     allowed: bool,
+    target_is_unicode: bool,
+    ansi_map_hkl: Option<isize>,
+    ansi_map: [u16; 256],
     delivery_mode: DeliveryMode,
     synthesized_shift_release: bool,
     last_key_tick: u32,
@@ -408,6 +508,9 @@ fn run_win_hook_thread(
             elevation_blocked_app: None,
             last_opts_gen_for_target: 0,
             allowed: false,
+            target_is_unicode: true,
+            ansi_map_hkl: None,
+            ansi_map: [0; 256],
             delivery_mode: DeliveryMode::Direct,
             synthesized_shift_release: false,
             last_key_tick: now,
@@ -1066,10 +1169,23 @@ fn validate_target(st: &mut WinHookState) -> bool {
         }
         st.allowed =
             latin_layout && !is_own_app && !excluded && il_allowed && !is_classic_password(f);
-        let cls = window_class_name(if !f.is_null() { f } else { fg });
+        let target_hwnd = if !f.is_null() { f } else { fg };
+        let cls = window_class_name(target_hwnd);
+        let is_unicode_window =
+            !target_hwnd.is_null() && unsafe { IsWindowUnicode(target_hwnd) } != 0;
+        st.target_is_unicode = is_unicode_window;
+        if !is_unicode_window && st.ansi_map_hkl != Some(hkl) {
+            st.ansi_map = build_ansi_reverse_map_for_hkl(hkl);
+            st.ansi_map_hkl = Some(hkl);
+        }
         let opts = st.settings.current();
         st.delivery_mode = if st.allowed {
-            resolve_windows_delivery_mode(st.target_app_id.as_deref(), &cls, &opts)
+            resolve_windows_delivery_mode_for_target(
+                st.target_app_id.as_deref(),
+                &cls,
+                is_unicode_window,
+                &opts,
+            )
         } else {
             DeliveryMode::Direct
         };
@@ -1106,7 +1222,9 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
         insert_text.push(ch);
     }
 
-    let multiline_shift_enter = st.settings.current().multiline_shift_enter;
+    let opts = st.settings.current();
+    let multiline_shift_enter = opts.multiline_shift_enter;
+    let raw_legacy = is_raw_legacy_byte_charset(opts.encoding);
     let long_multiline_paste =
         !multiline_shift_enter && insert_text.contains('\n') && insert_text.chars().count() > 32;
     let use_clipboard = long_multiline_paste
@@ -1114,7 +1232,7 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
             && !insert_text.is_empty()
             && !insert_text.is_ascii());
 
-    let seq = if use_clipboard && stage_clipboard_for_paste(&insert_text) {
+    let seq = if use_clipboard && stage_clipboard_for_paste_with_ansi(&insert_text, raw_legacy) {
         let use_shift_insert = st.target_app_id.as_deref().is_some_and(|exe| {
             matches!(
                 exe,
@@ -1138,12 +1256,14 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
         } else {
             st.delivery_mode
         };
-        build_edit_inputs_with_options(
+        let ansi_map = (!st.target_is_unicode && raw_legacy).then_some(&st.ansi_map);
+        build_edit_inputs_with_ansi_map(
             edit,
             trailing,
             effective_mode,
             st.back_scan,
             multiline_shift_enter,
+            ansi_map,
         )
     };
     if !seq.is_empty() && send_inputs(&seq) != seq.len() as u32 {
