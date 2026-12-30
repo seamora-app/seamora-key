@@ -10,9 +10,10 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSRunningApplication;
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 use seamora_host_policy::hotkey::ModifierState;
@@ -31,6 +32,9 @@ type AXValueType = u32;
 
 const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.2;
 const MAX_INTERNED_ELEMENTS: usize = 32;
+const MAX_MANUAL_AX_PIDS: usize = 32;
+const MANUAL_AX_RETRY_COUNT: usize = 3;
+const MANUAL_AX_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_AX_ERROR_FAILURE: AXError = -25200;
@@ -57,6 +61,11 @@ unsafe extern "C" {
         element: AXUIElementRef,
         attribute: *const c_void,
         value: *mut *const c_void,
+    ) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: *const c_void,
+        value: *const c_void,
     ) -> AXError;
     fn AXUIElementIsAttributeSettable(
         element: AXUIElementRef,
@@ -315,12 +324,42 @@ impl AxInternTable {
     }
 }
 
+/// Bounded LRU cache of `(pid, start_time_ticks)` for which `AXManualAccessibility` was tried.
+struct ManualAxCache {
+    entries: Vec<(libc::pid_t, Option<u64>)>,
+}
+
+impl ManualAxCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(MAX_MANUAL_AX_PIDS),
+        }
+    }
+
+    /// Record `(pid, start_time_ticks)` and return `true` only on the first attempt for this
+    /// process instance.
+    fn mark_attempted(&mut self, pid: libc::pid_t, start_time_ticks: Option<u64>) -> bool {
+        let key = (pid, start_time_ticks);
+        if let Some(pos) = self.entries.iter().position(|&existing| existing == key) {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+            return false;
+        }
+        if self.entries.len() >= MAX_MANUAL_AX_PIDS {
+            self.entries.remove(0);
+        }
+        self.entries.push(key);
+        true
+    }
+}
+
 /// macOS Accessibility target snapshot provider for a single background thread.
 pub struct MacTargetProvider {
     policy: Arc<dyn AppPolicy>,
     ime: Arc<InputSourceProbe>,
     pending: Arc<AtomicU64>,
     intern: RefCell<AxInternTable>,
+    manual_ax: RefCell<ManualAxCache>,
 }
 
 impl fmt::Debug for MacTargetProvider {
@@ -340,11 +379,18 @@ impl MacTargetProvider {
             ime,
             pending,
             intern: RefCell::new(AxInternTable::new()),
+            manual_ax: RefCell::new(ManualAxCache::new()),
         }
     }
 
     fn intern_element(&self, element: &CfRef) -> Option<u64> {
         self.intern.borrow_mut().intern(element)
+    }
+
+    fn mark_manual_ax_attempted(&self, pid: libc::pid_t, start_time_ticks: Option<u64>) -> bool {
+        self.manual_ax
+            .borrow_mut()
+            .mark_attempted(pid, start_time_ticks)
     }
 }
 
@@ -397,7 +443,8 @@ impl MacTargetProvider {
         let app_pid = focused_app
             .as_ref()
             .and_then(ax_get_pid)
-            .filter(|&pid| pid > 0);
+            .filter(|&pid| pid > 0)
+            .or_else(frontmost_application_pid);
 
         let Some(app_pid) = app_pid else {
             return TargetSnapshot {
@@ -418,7 +465,8 @@ impl MacTargetProvider {
             };
         };
 
-        let app_el = ax_create_application(app_pid).or(focused_app);
+        let app_el = ax_create_application(app_pid)
+            .or_else(|| focused_app.filter(|el| ax_get_pid(el) == Some(app_pid)));
         let pid_u32 = app_pid as u32;
         let start_time_ticks = process_start_time_ticks(app_pid);
         let bundle_id = bundle_id_for_pid(app_pid);
@@ -429,11 +477,40 @@ impl MacTargetProvider {
         });
         let app = self.policy.app_context(bundle_id.as_deref(), pid_u32);
 
-        let focused_el = app_el
-            .as_ref()
-            .and_then(|el| ax_copy_element_attr(el, "AXFocusedUIElement"))
-            .or_else(|| ax_copy_element_attr(&system_wide, "AXFocusedUIElement"))
-            .filter(|el| ax_get_pid(el) == Some(app_pid));
+        let mut focused_el = query_focused_element(&system_wide, app_el.as_ref(), app_pid);
+        let mut focused_role = focused_el.as_ref().and_then(ax_copy_role);
+
+        let should_try_manual_ax = focused_el.is_none()
+            || focused_role
+                .as_deref()
+                .is_some_and(is_coarse_container_role);
+
+        if should_try_manual_ax
+            && let Some(el) = app_el.as_ref()
+            && self.mark_manual_ax_attempted(app_pid, start_time_ticks)
+            && ax_set_bool_attr(el, "AXManualAccessibility", true)
+        {
+            // Electron/Chromium builds its macOS accessibility tree asynchronously after
+            // `AXManualAccessibility = true` is set. Poll briefly (bounded, once per
+            // process instance) so the first dictation sees the real focused DOM element.
+            for attempt in 0..=MANUAL_AX_RETRY_COUNT {
+                if attempt > 0 {
+                    std::thread::sleep(MANUAL_AX_RETRY_DELAY);
+                }
+                let candidate = query_focused_element(&system_wide, app_el.as_ref(), app_pid);
+                let candidate_role = candidate.as_ref().and_then(ax_copy_role);
+                if candidate.is_some() {
+                    focused_el = candidate;
+                    focused_role = candidate_role;
+                    if !focused_role
+                        .as_deref()
+                        .is_some_and(is_coarse_container_role)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
 
         let window_el = focused_el
             .as_ref()
@@ -443,6 +520,12 @@ impl MacTargetProvider {
                 app_el
                     .as_ref()
                     .and_then(|el| ax_copy_element_attr(el, "AXFocusedWindow"))
+                    .filter(|w| ax_get_pid(w) == Some(app_pid))
+            })
+            .or_else(|| {
+                app_el
+                    .as_ref()
+                    .and_then(|el| ax_copy_element_attr(el, "AXMainWindow"))
                     .filter(|w| ax_get_pid(w) == Some(app_pid))
             });
 
@@ -454,17 +537,15 @@ impl MacTargetProvider {
                 tab_or_document_token: None,
             });
 
-        let focus = focused_el.as_ref().map(|el| {
-            let role = match ax_copy_string_attr(el, "AXRole") {
-                AxStringAttr::Value(s) => Some(s),
-                AxStringAttr::Absent | AxStringAttr::Error => None,
-            };
-            FocusElementIdentity {
-                element_token: self.intern_element(el),
-                is_single_line: role.as_deref() != Some("AXTextArea"),
-                is_terminal: app.is_terminal_app,
-                is_password_field: classify_password_field(el, role.as_deref()),
-            }
+        let focus = focused_el.as_ref().map(|el| FocusElementIdentity {
+            element_token: self.intern_element(el),
+            is_single_line: focused_role.as_deref() != Some("AXTextArea"),
+            is_terminal: app.is_terminal_app,
+            is_password_field: classify_password_field(
+                el,
+                focused_role.as_deref(),
+                secure_event_input,
+            ),
         });
 
         let ime_composition = match ime_snap.kind {
@@ -631,24 +712,111 @@ fn ax_is_attribute_settable(element: &CfRef, attr: &str) -> bool {
     err == K_AX_ERROR_SUCCESS && settable != 0
 }
 
-fn classify_password_field(element: &CfRef, role: Option<&str>) -> Option<bool> {
-    match ax_copy_string_attr(element, "AXSubrole") {
-        AxStringAttr::Value(subrole) if subrole == "AXSecureTextField" => return Some(true),
-        AxStringAttr::Value(_) | AxStringAttr::Absent => {}
-        AxStringAttr::Error => return None,
+fn ax_set_bool_attr(element: &CfRef, attr: &str, value: bool) -> bool {
+    let cf_attr = CFString::from_str(attr);
+    let cf_val = CFBoolean::new(value);
+    // SAFETY: `element` is a valid `AXUIElementRef`, `cf_attr` is a live `CFStringRef`, and
+    // `cf_val` is an immortal framework `CFBooleanRef`.
+    let err = unsafe {
+        AXUIElementSetAttributeValue(
+            element.as_ptr(),
+            (&*cf_attr as *const CFString).cast::<c_void>(),
+            (cf_val as *const CFBoolean).cast::<c_void>(),
+        )
+    };
+    err == K_AX_ERROR_SUCCESS
+}
+
+fn query_focused_element(
+    system_wide: &CfRef,
+    app_el: Option<&CfRef>,
+    app_pid: libc::pid_t,
+) -> Option<CfRef> {
+    app_el
+        .and_then(|el| ax_copy_element_attr(el, "AXFocusedUIElement"))
+        .or_else(|| ax_copy_element_attr(system_wide, "AXFocusedUIElement"))
+        .filter(|el| ax_get_pid(el) == Some(app_pid))
+}
+
+fn ax_copy_role(element: &CfRef) -> Option<String> {
+    match ax_copy_string_attr(element, "AXRole") {
+        AxStringAttr::Value(s) => Some(s),
+        AxStringAttr::Absent | AxStringAttr::Error => None,
+    }
+}
+
+fn is_coarse_container_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXWebArea" | "AXWindow" | "AXApplication" | "AXScrollArea" | "AXGroup"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubroleKind {
+    SecureTextField,
+    OtherOrAbsent,
+    Error,
+}
+
+fn classify_password_field_signals(
+    subrole: SubroleKind,
+    role: Option<&str>,
+    has_settable_text_attr: bool,
+    secure_event_input: Option<bool>,
+) -> Option<bool> {
+    match subrole {
+        SubroleKind::SecureTextField => return Some(true),
+        SubroleKind::Error => return None,
+        SubroleKind::OtherOrAbsent => {}
+    }
+
+    if role == Some("AXSecureTextField") {
+        return Some(true);
+    }
+
+    let is_editable_role = matches!(
+        role,
+        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+    );
+    if is_editable_role && has_settable_text_attr {
+        return Some(false);
+    }
+
+    // Non-AppKit controls (Electron/Chromium contenteditable, Monaco/ProseMirror,
+    // custom GPU/terminal views) may report `AXWebArea`, `AXGroup`, `AXScrollArea`,
+    // `AXStaticText`, or `AXTextArea` without settable `AXValue`/`AXSelectedTextRange`.
+    // When `IsSecureEventInputEnabled()` is definitively `false`, `AXSubrole` succeeded
+    // without matching `AXSecureTextField`, and `AXRole` is present, treat the element as
+    // non-password instead of failing closed.
+    if secure_event_input == Some(false) && role.is_some_and(|r| !r.is_empty()) {
+        return Some(false);
+    }
+
+    None
+}
+
+fn classify_password_field(
+    element: &CfRef,
+    role: Option<&str>,
+    secure_event_input: Option<bool>,
+) -> Option<bool> {
+    let subrole = match ax_copy_string_attr(element, "AXSubrole") {
+        AxStringAttr::Value(s) if s == "AXSecureTextField" => SubroleKind::SecureTextField,
+        AxStringAttr::Value(_) | AxStringAttr::Absent => SubroleKind::OtherOrAbsent,
+        AxStringAttr::Error => SubroleKind::Error,
+    };
+    if subrole != SubroleKind::OtherOrAbsent || role == Some("AXSecureTextField") {
+        return classify_password_field_signals(subrole, role, false, secure_event_input);
     }
     let is_editable_role = matches!(
         role,
         Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
     );
-    if is_editable_role
+    let has_settable_text_attr = is_editable_role
         && (ax_is_attribute_settable(element, "AXSelectedTextRange")
-            || ax_is_attribute_settable(element, "AXValue"))
-    {
-        Some(false)
-    } else {
-        None
-    }
+            || ax_is_attribute_settable(element, "AXValue"));
+    classify_password_field_signals(subrole, role, has_settable_text_attr, secure_event_input)
 }
 
 fn query_marked_range_state(element: &CfRef) -> ImeCompositionState {
@@ -709,6 +877,15 @@ fn process_start_time_ticks(pid: libc::pid_t) -> Option<u64> {
     info.pbi_start_tvsec
         .checked_mul(1_000_000)
         .and_then(|us| us.checked_add(info.pbi_start_tvusec))
+}
+
+fn frontmost_application_pid() -> Option<libc::pid_t> {
+    autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
+            .filter(|&pid| pid > 0)
+    })
 }
 
 fn bundle_id_for_pid(pid: libc::pid_t) -> Option<String> {
@@ -782,5 +959,120 @@ mod tests {
         assert_eq!(snap.kind, SourceKind::Unknown);
         assert_eq!(snap.keyboard_layout(), KeyboardLayoutKind::Unknown);
         assert_eq!(snap.macos_latin_input_source(), None);
+    }
+
+    #[test]
+    fn manual_ax_cache_deduplicates_by_pid_and_start_time_and_bounds_entries() {
+        let mut cache = ManualAxCache::new();
+        assert!(cache.mark_attempted(100, Some(1000)));
+        assert!(!cache.mark_attempted(100, Some(1000)));
+        // Recycled PID with a different start time gets a fresh attempt.
+        assert!(cache.mark_attempted(100, Some(2000)));
+        assert!(!cache.mark_attempted(100, Some(2000)));
+
+        for i in 0..MAX_MANUAL_AX_PIDS {
+            let pid = (i as libc::pid_t) + 200;
+            assert!(cache.mark_attempted(pid, Some(i as u64)));
+        }
+        assert_eq!(cache.entries.len(), MAX_MANUAL_AX_PIDS);
+        // Oldest entry (100, Some(1000)) was evicted.
+        assert!(cache.mark_attempted(100, Some(1000)));
+    }
+
+    #[test]
+    fn password_field_classification_preserves_security_guards_and_allows_non_appkit_editors() {
+        // Explicit AXSecureTextField subrole or role always blocks, even when SEI is false.
+        assert_eq!(
+            classify_password_field_signals(
+                SubroleKind::SecureTextField,
+                Some("AXTextField"),
+                true,
+                Some(false),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            classify_password_field_signals(
+                SubroleKind::OtherOrAbsent,
+                Some("AXSecureTextField"),
+                false,
+                Some(false),
+            ),
+            Some(true)
+        );
+
+        // Subrole AX query failure always fails closed.
+        assert_eq!(
+            classify_password_field_signals(
+                SubroleKind::Error,
+                Some("AXTextArea"),
+                true,
+                Some(false),
+            ),
+            None
+        );
+
+        // Standard AppKit editable role with settable text attribute is safe.
+        assert_eq!(
+            classify_password_field_signals(
+                SubroleKind::OtherOrAbsent,
+                Some("AXTextArea"),
+                true,
+                Some(false),
+            ),
+            Some(false)
+        );
+
+        // Non-AppKit / Electron / Chromium / Terminal controls with SEI definitively false.
+        for role in [
+            "AXWebArea",
+            "AXGroup",
+            "AXScrollArea",
+            "AXStaticText",
+            "AXTextArea",
+        ] {
+            assert_eq!(
+                classify_password_field_signals(
+                    SubroleKind::OtherOrAbsent,
+                    Some(role),
+                    false,
+                    Some(false),
+                ),
+                Some(false)
+            );
+        }
+
+        // Fail closed when SEI is true or unknown, or role is missing/empty.
+        assert_eq!(
+            classify_password_field_signals(
+                SubroleKind::OtherOrAbsent,
+                Some("AXWebArea"),
+                false,
+                Some(true),
+            ),
+            None
+        );
+        assert_eq!(
+            classify_password_field_signals(
+                SubroleKind::OtherOrAbsent,
+                Some("AXWebArea"),
+                false,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_password_field_signals(SubroleKind::OtherOrAbsent, None, false, Some(false)),
+            None
+        );
+        assert_eq!(
+            classify_password_field_signals(
+                SubroleKind::OtherOrAbsent,
+                Some(""),
+                false,
+                Some(false),
+            ),
+            None
+        );
     }
 }

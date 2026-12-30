@@ -15,7 +15,7 @@ objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSString"] }
 objc2-core-foundation = { workspace = true, features = ["CFArray", "CFBase", "CFData", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString", "CFDate", "CFUserNotification"] }
 objc2-core-graphics = { workspace = true, features = ["CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation", "CGSession"] }
-objc2-app-kit = { workspace = true, features = ["NSRunningApplication"] }
+objc2-app-kit = { workspace = true, features = ["NSRunningApplication", "NSWorkspace"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [
