@@ -198,6 +198,7 @@ pub struct HookProcessor {
     down_mods: HashSet<LogicalKey>,
     consumed: HashSet<u32>,
     last_options_gen: u64,
+    last_encoding: Option<Charset>,
     /// 0 = none, 1 = L-Shift + R-Shift, 2 = Ctrl + Shift (toggles only on release)
     chord: u8,
     chord_invalid: bool,
@@ -232,6 +233,7 @@ impl HookProcessor {
             down_mods: HashSet::new(),
             consumed: HashSet::new(),
             last_options_gen: 0,
+            last_encoding: None,
             chord: 0,
             chord_invalid: false,
             voice_reset_pending: false,
@@ -448,10 +450,35 @@ impl HookProcessor {
         now_ms: u64,
         now_dt: Option<DateTimeSnapshot>,
     ) -> HookAction {
+        self.handle_key_at_with_encoding(
+            input,
+            options,
+            options_gen,
+            options.encoding,
+            target_allowed,
+            now_ms,
+            now_dt,
+        )
+    }
+
+    /// Process a single normalized keyboard event using an explicit effective output `encoding`
+    /// (for per-application encoding overrides without mutating global [`Options`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_key_at_with_encoding(
+        &mut self,
+        input: KeyInput,
+        options: &Options,
+        options_gen: u64,
+        encoding: Charset,
+        target_allowed: bool,
+        now_ms: u64,
+        now_dt: Option<DateTimeSnapshot>,
+    ) -> HookAction {
         self.consume_pending_voice_reset();
 
-        if self.last_options_gen != options_gen {
+        if self.last_options_gen != options_gen || self.last_encoding != Some(encoding) {
             self.last_options_gen = options_gen;
+            self.last_encoding = Some(encoding);
             self.engine.reset();
             self.emitted_word.clear();
             self.en_macro_word.clear();
@@ -611,8 +638,7 @@ impl HookProcessor {
                         && !template.is_empty()
                     {
                         let expanded_nfc = expand_shortcut_value(&trigger, template, now_dt);
-                        let target_enc =
-                            converter::encode_for_typing(&expanded_nfc, options.encoding);
+                        let target_enc = converter::encode_for_typing(&expanded_nfc, encoding);
                         let edit = Edit::between(&trigger, &target_enc);
                         if edit.delete > 0 || !edit.insert.is_empty() {
                             self.consumed.insert(input.raw_code);
@@ -658,7 +684,7 @@ impl HookProcessor {
                 self.emitted_word.clear();
                 return HookAction::PassThrough;
             }
-            if options.encoding == Charset::UnicodeNfc {
+            if encoding == Charset::UnicodeNfc {
                 self.engine.backspace();
                 self.emitted_word = self.engine.word().to_string();
                 return HookAction::PassThrough;
@@ -666,7 +692,7 @@ impl HookProcessor {
             let was_empty = self.engine.word().is_empty();
             let old_emitted = self.emitted_word.clone();
             self.engine.backspace();
-            let new_encoded = converter::encode_for_typing(self.engine.word(), options.encoding);
+            let new_encoded = converter::encode_for_typing(self.engine.word(), encoding);
             if was_empty {
                 self.emitted_word = new_encoded;
                 return HookAction::PassThrough;
@@ -694,12 +720,11 @@ impl HookProcessor {
                     if !restored_word.is_empty() {
                         self.last_esc_restored = Some(restored_word);
                     }
-                    let restore_edit = if options.encoding == Charset::UnicodeNfc {
+                    let restore_edit = if encoding == Charset::UnicodeNfc {
                         self.emitted_word = self.engine.word().to_string();
                         nfc_restore
                     } else {
-                        let target_enc =
-                            converter::encode_for_typing(self.engine.word(), options.encoding);
+                        let target_enc = converter::encode_for_typing(self.engine.word(), encoding);
                         let edit = Edit::between(&old_emitted, &target_enc);
                         self.emitted_word = target_enc;
                         edit
@@ -727,11 +752,11 @@ impl HookProcessor {
             let boundary_res = self.engine.commit_boundary(delimiter, &typing_opts);
             self.emitted_word.clear();
             if let Some(nfc_edit) = boundary_res {
-                let edit = if options.encoding == Charset::UnicodeNfc {
+                let edit = if encoding == Charset::UnicodeNfc {
                     nfc_edit
                 } else {
                     let fixed_nfc = apply_edit_to_str(&old_nfc, &nfc_edit);
-                    let target_enc = converter::encode_for_typing(&fixed_nfc, options.encoding);
+                    let target_enc = converter::encode_for_typing(&fixed_nfc, encoding);
                     Edit::between(&old_emitted, &target_enc)
                 };
                 if edit.delete == 0 && edit.insert.is_empty() {
@@ -786,10 +811,10 @@ impl HookProcessor {
             .as_typing_options()
             .with_caps_lock(input.caps_lock_on);
         let next_nfc = self.engine.push(c, &typing_opts);
-        let next_encoded = if options.encoding == Charset::UnicodeNfc {
+        let next_encoded = if encoding == Charset::UnicodeNfc {
             next_nfc
         } else {
-            converter::encode_for_typing(&next_nfc, options.encoding)
+            converter::encode_for_typing(&next_nfc, encoding)
         };
 
         let mut expected_passthrough = old_emitted.clone();

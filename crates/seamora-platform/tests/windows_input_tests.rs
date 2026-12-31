@@ -355,6 +355,34 @@ fn windows_ansi_window_and_tcvn3_avoid_guard_char_and_remap_ansi_bytes() {
         DeliveryMode::Direct
     );
 
+    // Per-app TCVN3 override must also avoid `GuardChar` when `per_app_encoding` is enabled,
+    // even while global `opts.encoding` stays `UnicodeNfc` and the window is Unicode.
+    let mut per_app_opts = Options::defaults();
+    per_app_opts.encoding = Charset::UnicodeNfc;
+    per_app_opts.per_app_encoding = true;
+    per_app_opts
+        .app_profiles
+        .set_encoding("chrome.exe", Some(Charset::Tcvn3));
+    assert_eq!(
+        resolve_windows_delivery_mode_for_target(
+            Some("chrome.exe"),
+            "Chrome_WidgetWin_1",
+            true,
+            &per_app_opts,
+        ),
+        DeliveryMode::Direct
+    );
+    per_app_opts.per_app_encoding = false;
+    assert_eq!(
+        resolve_windows_delivery_mode_for_target(
+            Some("chrome.exe"),
+            "Chrome_WidgetWin_1",
+            true,
+            &per_app_opts,
+        ),
+        DeliveryMode::GuardChar
+    );
+
     // Explicit per-app overrides and AlwaysUseClipboard still take precedence.
     tcvn_opts.always_use_clipboard = true;
     assert_eq!(

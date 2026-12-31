@@ -106,6 +106,7 @@ pub struct Options {
     pub startup: bool,
     // P2 opt-in advanced options
     pub smart_switch: bool,
+    pub per_app_encoding: bool,
     pub excluded_apps: ExcludedApps,
     pub quick_telex: bool,
     pub quick_start_consonant: bool,
@@ -153,6 +154,7 @@ impl Options {
             start_to_tray: true,
             startup: true,
             smart_switch: false,
+            per_app_encoding: false,
             excluded_apps: ExcludedApps::new(),
             quick_telex: false,
             quick_start_consonant: false,
@@ -231,6 +233,27 @@ impl Options {
         next
     }
 
+    pub fn with_per_app_encoding(&self, enabled: bool) -> Self {
+        let mut next = self.clone();
+        next.per_app_encoding = enabled;
+        next
+    }
+
+    /// Resolve effective output encoding for a target application identifier,
+    /// honoring `per_app_encoding` and per-app overrides stored in `app_profiles.ini`.
+    pub fn effective_encoding_for_app(&self, app_id: Option<&str>) -> Charset {
+        self.app_encoding_override(app_id).unwrap_or(self.encoding)
+    }
+
+    /// Return `Some(charset)` only when `per_app_encoding` is enabled and `app_id` matches an
+    /// explicit encoding override in `app_profiles.ini`.
+    pub fn app_encoding_override(&self, app_id: Option<&str>) -> Option<Charset> {
+        if !self.per_app_encoding {
+            return None;
+        }
+        app_id.and_then(|id| self.app_profiles.get_encoding(id))
+    }
+
     pub fn as_typing_options(&self) -> TypingOptions<'_> {
         TypingOptions::new(
             self.method,
@@ -270,6 +293,7 @@ impl Options {
             && (!include_startup || self.startup == other.startup)
             && self.shortcut_map.semantic_eq(&other.shortcut_map)
             && self.smart_switch == other.smart_switch
+            && self.per_app_encoding == other.per_app_encoding
             && self.excluded_apps.semantic_eq(&other.excluded_apps)
             && self.quick_telex == other.quick_telex
             && self.quick_start_consonant == other.quick_start_consonant
@@ -582,6 +606,23 @@ impl SettingsStore {
         self.inner.read().unwrap().current.app_profiles.get(app_id)
     }
 
+    pub fn lookup_app_encoding(&self, app_id: &str) -> Option<Charset> {
+        self.inner
+            .read()
+            .unwrap()
+            .current
+            .app_profiles
+            .get_encoding(app_id)
+    }
+
+    pub fn effective_encoding_for_app(&self, app_id: Option<&str>) -> Charset {
+        self.inner
+            .read()
+            .unwrap()
+            .current
+            .effective_encoding_for_app(app_id)
+    }
+
     pub fn lookup_app_mode(&self, app_id: &str) -> Option<bool> {
         self.smart_switch_map.read().unwrap().get(app_id)
     }
@@ -700,6 +741,18 @@ impl SettingsStore {
             let mut g = self.inner.write().unwrap();
             g.current = Arc::new(g.current.with_run_as_admin(enabled));
             g.persisted = Arc::new(g.persisted.with_run_as_admin(enabled));
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Persist `PerAppEncoding` immediately in `settings.ini` without marking other live edits dirty.
+    pub fn apply_per_app_encoding(&self, enabled: bool) -> io::Result<()> {
+        self.persist_key_bool("PerAppEncoding", enabled)?;
+        {
+            let mut g = self.inner.write().unwrap();
+            g.current = Arc::new(g.current.with_per_app_encoding(enabled));
+            g.persisted = Arc::new(g.persisted.with_per_app_encoding(enabled));
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -855,6 +908,7 @@ impl SettingsStore {
             start_to_tray: parse_bool(&d, "StartToTray", true),
             startup,
             smart_switch: parse_bool(&d, "SmartSwitch", false),
+            per_app_encoding: parse_bool(&d, "PerAppEncoding", false),
             excluded_apps,
             quick_telex: parse_bool(&d, "QuickTelex", false),
             quick_start_consonant: parse_bool(&d, "QuickStartConsonant", false),
@@ -914,6 +968,7 @@ impl SettingsStore {
             format!("StartToTray={}", format_bool(s.start_to_tray)),
             format!("Startup={}", format_bool(s.startup)),
             format!("SmartSwitch={}", format_bool(s.smart_switch)),
+            format!("PerAppEncoding={}", format_bool(s.per_app_encoding)),
             format!("QuickTelex={}", format_bool(s.quick_telex)),
             format!(
                 "QuickStartConsonant={}",
@@ -974,6 +1029,8 @@ impl SettingsStore {
                 persisted.startup = enabled;
             } else if key_name.eq_ignore_ascii_case("RunAsAdmin") {
                 persisted.run_as_admin = enabled;
+            } else if key_name.eq_ignore_ascii_case("PerAppEncoding") {
+                persisted.per_app_encoding = enabled;
             }
             return self.write_ini(&persisted);
         }

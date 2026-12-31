@@ -3,6 +3,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use seamora_core::converter::Charset;
 use seamora_core::i18n::BUNDLE_ID;
 use seamora_core::settings::{Options, SettingsStore};
 
@@ -159,6 +160,7 @@ pub struct MacOsContextCache {
     is_own_app: AtomicBool,
     is_excluded_app: AtomicBool,
     delivery_mode: AtomicU8, // 0 = Direct, 1 = GuardChar, 2 = Clipboard
+    app_encoding_override: AtomicU8, // 0 = None, 1..=7 = Some(Charset as u8 + 1)
     latin_input_source: AtomicBool,
     frontmost_app_id: RwLock<Option<String>>,
     last_external_app_id: RwLock<Option<String>>,
@@ -173,6 +175,7 @@ impl MacOsContextCache {
             is_own_app: AtomicBool::new(false),
             is_excluded_app: AtomicBool::new(false),
             delivery_mode: AtomicU8::new(0),
+            app_encoding_override: AtomicU8::new(0),
             latin_input_source: AtomicBool::new(true),
             frontmost_app_id: RwLock::new(None),
             last_external_app_id: RwLock::new(None),
@@ -198,6 +201,13 @@ impl MacOsContextCache {
                 DeliveryMode::Clipboard => 2u8,
             };
             self.delivery_mode.store(mode, Ordering::Release);
+            let enc_ov = if own {
+                None
+            } else {
+                opts.app_encoding_override(bundle_id.as_deref())
+            };
+            self.app_encoding_override
+                .store(enc_ov.map_or(0, |c| c as u8 + 1), Ordering::Release);
 
             let excluded = !own
                 && bundle_id
@@ -296,6 +306,19 @@ impl MacOsContextCache {
             1 => DeliveryMode::GuardChar,
             2 => DeliveryMode::Clipboard,
             _ => DeliveryMode::Direct,
+        }
+    }
+
+    pub fn app_encoding_override(&self) -> Option<Charset> {
+        match self.app_encoding_override.load(Ordering::Acquire) {
+            1 => Some(Charset::UnicodeNfc),
+            2 => Some(Charset::UnicodeNfd),
+            3 => Some(Charset::Tcvn3),
+            4 => Some(Charset::VniWindows),
+            5 => Some(Charset::Viqr),
+            6 => Some(Charset::Cp1258),
+            7 => Some(Charset::Viscii),
+            _ => None,
         }
     }
 

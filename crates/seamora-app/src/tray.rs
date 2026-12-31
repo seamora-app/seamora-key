@@ -1,3 +1,4 @@
+use seamora_core::converter::Charset;
 use seamora_core::i18n::t;
 use seamora_core::settings::Options;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
@@ -349,7 +350,7 @@ impl TrayController {
             last_extension_menu: extension_menu,
             exit_item,
         };
-        ctrl.refresh_host_items(opts, hook_ok, permission, None, None, None);
+        ctrl.refresh_host_items(opts, hook_ok, permission, None, None, None, None);
         ctrl.sync_extension_switch();
         Ok((ctrl, ids))
     }
@@ -361,6 +362,7 @@ impl TrayController {
         hook_ok: bool,
         permission: PermissionStatus,
         excluded_app: Option<&str>,
+        active_encoding_override: Option<(&str, Charset)>,
         elevation_app: Option<&str>,
         secure_input_blocker: Option<&SecureInputInfo>,
         extension_menu: Option<ExtensionMenu>,
@@ -370,18 +372,21 @@ impl TrayController {
             hook_ok,
             permission,
             excluded_app,
+            active_encoding_override,
             elevation_app,
             secure_input_blocker,
         );
         self.refresh_extension_menu(extension_menu);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_host_items(
         &mut self,
         opts: &Options,
         hook_ok: bool,
         permission: PermissionStatus,
         excluded_app: Option<&str>,
+        active_encoding_override: Option<(&str, Charset)>,
         elevation_app: Option<&str>,
         secure_input_blocker: Option<&SecureInputInfo>,
     ) {
@@ -428,6 +433,10 @@ impl TrayController {
             format!(" ({}: {app})", t(en, "cần quyền Admin", "Admin required"))
         } else if let Some(app) = excluded_app {
             format!(" ({}: {app})", t(en, "loại trừ", "excluded"))
+        } else if opts.vietnamese
+            && let Some((app, charset)) = active_encoding_override
+        {
+            format!(" · {} ({app})", charset.display_name())
         } else {
             String::new()
         };

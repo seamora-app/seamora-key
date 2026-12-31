@@ -312,8 +312,11 @@ pub fn resolve_windows_delivery_mode_for_target(
     if opts.always_use_clipboard {
         return DeliveryMode::Clipboard;
     }
+    let effective_encoding = opts.effective_encoding_for_app(exe_name);
     let default = default_windows_delivery_mode(exe_name, window_class);
-    if default == DeliveryMode::GuardChar && (!is_unicode_window || !opts.encoding.is_unicode()) {
+    if default == DeliveryMode::GuardChar
+        && (!is_unicode_window || !effective_encoding.is_unicode())
+    {
         DeliveryMode::Direct
     } else {
         default
@@ -351,6 +354,7 @@ struct WinHookState {
     target_is_unicode: bool,
     ansi_map_hkl: Option<isize>,
     ansi_map: [u16; 256],
+    effective_encoding: Charset,
     delivery_mode: DeliveryMode,
     synthesized_shift_release: bool,
     last_key_tick: u32,
@@ -511,6 +515,7 @@ fn run_win_hook_thread(
             target_is_unicode: true,
             ansi_map_hkl: None,
             ansi_map: [0; 256],
+            effective_encoding: Charset::UnicodeNfc,
             delivery_mode: DeliveryMode::Direct,
             synthesized_shift_release: false,
             last_key_tick: now,
@@ -996,9 +1001,15 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
         None
     };
 
-    let action =
-        st.processor
-            .handle_key_at(key_input, &opts, opts_gen, target_allowed, now_ms, now_dt);
+    let action = st.processor.handle_key_at_with_encoding(
+        key_input,
+        &opts,
+        opts_gen,
+        st.effective_encoding,
+        target_allowed,
+        now_ms,
+        now_dt,
+    );
     if let Some(restored) = st.processor.take_last_esc_restored() {
         (st.sink)(HookEvent::EscRestoredWord(restored));
     }
@@ -1179,6 +1190,11 @@ fn validate_target(st: &mut WinHookState) -> bool {
             st.ansi_map_hkl = Some(hkl);
         }
         let opts = st.settings.current();
+        st.effective_encoding = if st.allowed {
+            opts.effective_encoding_for_app(st.target_app_id.as_deref())
+        } else {
+            opts.encoding
+        };
         st.delivery_mode = if st.allowed {
             resolve_windows_delivery_mode_for_target(
                 st.target_app_id.as_deref(),
@@ -1224,7 +1240,7 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
 
     let opts = st.settings.current();
     let multiline_shift_enter = opts.multiline_shift_enter;
-    let raw_legacy = is_raw_legacy_byte_charset(opts.encoding);
+    let raw_legacy = is_raw_legacy_byte_charset(st.effective_encoding);
     let long_multiline_paste =
         !multiline_shift_enter && insert_text.contains('\n') && insert_text.chars().count() > 32;
     let use_clipboard = long_multiline_paste

@@ -769,6 +769,34 @@ fn cakcak_app_policy_reflects_settings_exclusions_terminals_charset_and_own_app(
         assert!(!ctx.clipboard_paste_allowed);
         assert!(ctx.unicode_direct_allowed);
     }
+
+    // Per-app encoding override: only apps mapped to legacy charsets report encoding_is_unicode == false
+    // while per_app_encoding is enabled; global Unicode apps stay enabled.
+    let mut opts = (*store.current()).clone();
+    opts.encoding = Charset::UnicodeNfc;
+    opts.per_app_encoding = true;
+    opts.app_profiles
+        .set_encoding("vfp*.exe", Some(Charset::Tcvn3));
+    store.set(opts);
+    assert!(
+        !policy
+            .app_context(Some("vfp7.exe"), foreign_pid)
+            .encoding_is_unicode
+    );
+    assert!(
+        policy
+            .app_context(Some("chrome.exe"), foreign_pid)
+            .encoding_is_unicode
+    );
+
+    let mut disabled = (*store.current()).clone();
+    disabled.per_app_encoding = false;
+    store.set(disabled);
+    assert!(
+        policy
+            .app_context(Some("vfp7.exe"), foreign_pid)
+            .encoding_is_unicode
+    );
 }
 
 #[cfg(target_os = "macos")]

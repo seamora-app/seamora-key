@@ -132,6 +132,7 @@ const HOTKEY_KEYS: [HotkeyKeyItem; 27] = [
 fn count_active_advanced(opts: &Options, os: TargetOs) -> usize {
     let mut count = [
         opts.smart_switch,
+        opts.per_app_encoding,
         opts.quick_telex,
         opts.quick_start_consonant,
         opts.quick_end_consonant,
@@ -528,7 +529,12 @@ pub fn view<'a>(
                 .into(),
             None => general_tab(opts, os, en),
         },
-        MainTab::Advanced => advanced_tab(opts, os, is_elevated, en),
+        MainTab::Advanced => {
+            scrollable(container(advanced_tab(opts, os, is_elevated, en)).width(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
         MainTab::About => about::view(en, about_info.unwrap_or_default()),
     };
     body_col = body_col.push(tab_content);
@@ -1255,6 +1261,54 @@ fn advanced_tab<'a>(
     )
     .padding([8, 13]);
 
+    let encoding_rules_count = opts.app_profiles.encoding_count();
+    let encoding_btn_label = if encoding_rules_count > 0 {
+        format!(
+            "{} ({encoding_rules_count}) →",
+            t(en, "Chọn ứng dụng", "Select apps")
+        )
+    } else {
+        t(en, "Chọn ứng dụng →", "Select apps →").to_string()
+    };
+
+    let per_app_encoding_row = container(
+        row![
+            column![
+                text(t(
+                    en,
+                    "Chuyển bảng mã theo ứng dụng",
+                    "Per-app encoding switch",
+                ))
+                .size(12.5)
+                .color(pal.text_primary),
+                text(t(
+                    en,
+                    "Tự đổi bảng mã (TCVN3, VNI Windows…) khi chuyển sang ứng dụng đã chọn",
+                    "Auto-switch output charset (TCVN3, VNI Windows…) for selected apps",
+                ))
+                .size(11)
+                .color(pal.text_muted),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+            row![
+                button(text(encoding_btn_label).size(12))
+                    .padding([5, 11])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::OpenAppProfiles),
+                toggler(opts.per_app_encoding)
+                    .size(18.0)
+                    .style(theme::flat_toggler)
+                    .on_toggle(Message::SetPerAppEncoding),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 13]);
+
     let clipboard_row = setting_toggle_row(
         t(
             en,
@@ -1274,6 +1328,8 @@ fn advanced_tab<'a>(
         smart_header,
         rule::horizontal(1).style(theme::flat_divider),
         smart_row,
+        rule::horizontal(1).style(theme::flat_divider),
+        per_app_encoding_row,
         rule::horizontal(1).style(theme::flat_divider),
         clipboard_row,
     ];

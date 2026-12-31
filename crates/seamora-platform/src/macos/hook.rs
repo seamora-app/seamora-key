@@ -700,9 +700,21 @@ unsafe extern "C-unwind" fn tap_callback(
             None
         };
 
-        let action =
-            ctx.processor
-                .handle_key_at(key_input, &opts, opts_gen, target_allowed, now_ms, now_dt);
+        let effective_encoding = if opts.per_app_encoding && target_allowed {
+            ctx.app_ctx.app_encoding_override().unwrap_or(opts.encoding)
+        } else {
+            opts.encoding
+        };
+
+        let action = ctx.processor.handle_key_at_with_encoding(
+            key_input,
+            &opts,
+            opts_gen,
+            effective_encoding,
+            target_allowed,
+            now_ms,
+            now_dt,
+        );
         if let Some(restored) = ctx.processor.take_last_esc_restored() {
             (ctx.sink)(HookEvent::EscRestoredWord(restored));
         }

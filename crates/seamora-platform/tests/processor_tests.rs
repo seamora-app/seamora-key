@@ -1904,3 +1904,61 @@ fn after_on_voice_event_next_telex_word_starts_clean() {
     assert_eq!(p.engine().word(), "việt");
     assert!(!p.is_voice_reset_pending());
 }
+
+#[test]
+fn handle_key_at_with_encoding_switches_cleanly_between_unicode_and_tcvn3() {
+    use seamora_core::converter::{self, Charset};
+
+    let mut p = HookProcessor::new();
+    let opts = Options::defaults(); // global encoding stays UnicodeNfc
+
+    let type_word = |p: &mut HookProcessor, encoding: Charset, keys: &str| -> String {
+        let mut screen = String::new();
+        for ch in keys.chars() {
+            let logical = LogicalKey::Letter(ch.to_ascii_uppercase() as u8);
+            let raw = ch as u32;
+            let action = p.handle_key_at_with_encoding(
+                key(logical, raw, true, false, false, false, false, false),
+                &opts,
+                1,
+                encoding,
+                true,
+                0,
+                None,
+            );
+            match action {
+                HookAction::PassThrough => screen.push(ch),
+                HookAction::Inject { edit, .. } => {
+                    let chars: Vec<char> = screen.chars().collect();
+                    let keep = chars.len().saturating_sub(edit.delete);
+                    screen = chars[..keep].iter().collect();
+                    screen.push_str(&edit.insert);
+                }
+                HookAction::Swallow => {}
+                other => panic!("unexpected action: {other:?}"),
+            }
+            let _ = p.handle_key_at_with_encoding(
+                key(logical, raw, false, false, false, false, false, false),
+                &opts,
+                1,
+                encoding,
+                true,
+                0,
+                None,
+            );
+        }
+        screen
+    };
+
+    // Start typing a Unicode word, then switch directly to TCVN3 without bumping opts_gen:
+    // HookProcessor resets the active word and encodes subsequent keystrokes in TCVN3.
+    let uni = type_word(&mut p, Charset::UnicodeNfc, "tieengs");
+    assert_eq!(uni, "tiếng");
+
+    let tcvn = type_word(&mut p, Charset::Tcvn3, "vieejt");
+    assert_eq!(tcvn, converter::encode_for_typing("việt", Charset::Tcvn3));
+
+    // Switch back to UnicodeNfc on the same opts_gen -> clean Unicode output again.
+    let uni_again = type_word(&mut p, Charset::UnicodeNfc, "nam");
+    assert_eq!(uni_again, "nam");
+}

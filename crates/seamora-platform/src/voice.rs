@@ -367,7 +367,10 @@ impl AppPolicy for CakCakAppPolicy {
         let is_own_app = pid == std::process::id() || is_own_app_id(app_id);
         let is_excluded_app = app_id.is_some_and(|id| self.settings.is_app_excluded(id));
         let is_terminal_app = app_id.is_some_and(is_terminal_app_id);
-        let encoding_is_unicode = self.settings.current().encoding.is_unicode();
+        let encoding_is_unicode = self
+            .settings
+            .effective_encoding_for_app((!is_own_app).then_some(app_id).flatten())
+            .is_unicode();
         AppContext {
             app_id: app_id.map(str::to_owned),
             is_own_app,

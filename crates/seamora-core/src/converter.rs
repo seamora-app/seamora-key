@@ -62,15 +62,35 @@ impl Charset {
     }
 
     pub fn from_ini(s: &str) -> Option<Self> {
-        match s.trim() {
-            "UnicodeNfc" => Some(Charset::UnicodeNfc),
-            "UnicodeNfd" => Some(Charset::UnicodeNfd),
-            "Tcvn3" => Some(Charset::Tcvn3),
-            "VniWindows" => Some(Charset::VniWindows),
-            "Viqr" => Some(Charset::Viqr),
-            "Cp1258" => Some(Charset::Cp1258),
-            "Viscii" => Some(Charset::Viscii),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("UnicodeNfc") {
+            Some(Charset::UnicodeNfc)
+        } else if t.eq_ignore_ascii_case("UnicodeNfd") {
+            Some(Charset::UnicodeNfd)
+        } else if t.eq_ignore_ascii_case("Tcvn3") {
+            Some(Charset::Tcvn3)
+        } else if t.eq_ignore_ascii_case("VniWindows") {
+            Some(Charset::VniWindows)
+        } else if t.eq_ignore_ascii_case("Viqr") {
+            Some(Charset::Viqr)
+        } else if t.eq_ignore_ascii_case("Cp1258") {
+            Some(Charset::Cp1258)
+        } else if t.eq_ignore_ascii_case("Viscii") {
+            Some(Charset::Viscii)
+        } else {
+            None
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Charset::UnicodeNfc => "Unicode",
+            Charset::UnicodeNfd => "Unicode NFD",
+            Charset::Tcvn3 => "TCVN3",
+            Charset::VniWindows => "VNI",
+            Charset::Viqr => "VIQR",
+            Charset::Cp1258 => "CP1258",
+            Charset::Viscii => "VISCII",
         }
     }
 

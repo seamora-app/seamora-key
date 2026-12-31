@@ -471,3 +471,121 @@ fn defaults_fallback_and_explicit_values_preserved() {
     assert_eq!(reopened.current().hotkey.to_ini(), "Ctrl+Space");
     let _ = std::fs::remove_dir_all(&dir_explicit);
 }
+
+#[test]
+fn per_app_encoding_profiles_merge_wildcards_and_settings_roundtrip() {
+    use seamora_core::app_rules::{AppDeliveryOverride, AppProfile, AppProfileMap};
+    use seamora_core::converter::Charset;
+
+    // 1. Parsing & formatting backward-compatible delivery-only, encoding-only, and combined entries.
+    let raw = "\u{FEFF}# comment\n\
+               HTKK.exe=Clipboard\n\
+               vfp*.exe=Tcvn3\n\
+               vfp7.exe=Direct\n\
+               vfp9.exe=UnicodeNfc\n\
+               fast.exe=Tcvn3,Direct\n\
+               legacy.exe=vni\n\
+               bad.exe=Direct,NotACharset\n";
+    let mut profiles = AppProfileMap::parse_ini(raw);
+    assert_eq!(profiles.len(), 6);
+    assert_eq!(profiles.encoding_count(), 4);
+
+    // Independent precedence per dimension: vfp7.exe gets Direct (exact) + Tcvn3 (wildcard).
+    assert_eq!(
+        profiles.get_profile("vfp7.exe"),
+        Some(AppProfile::new(
+            Some(AppDeliveryOverride::Direct),
+            Some(Charset::Tcvn3)
+        ))
+    );
+    // Exact encoding override beats wildcard encoding.
+    assert_eq!(profiles.get_encoding("vfp9.exe"), Some(Charset::UnicodeNfc));
+    assert_eq!(profiles.get("vfp9.exe"), None);
+    // Wildcard encoding for other VFP runtimes.
+    assert_eq!(profiles.get_encoding("vfp8.exe"), Some(Charset::Tcvn3));
+    // Reversed token order parses identically.
+    assert_eq!(
+        profiles.get_profile("FAST.EXE"),
+        Some(AppProfile::new(
+            Some(AppDeliveryOverride::Direct),
+            Some(Charset::Tcvn3)
+        ))
+    );
+    assert_eq!(
+        profiles.get_encoding("legacy.exe"),
+        Some(Charset::VniWindows)
+    );
+    assert_eq!(profiles.get_profile("bad.exe"), None);
+
+    // Updating one dimension preserves the other.
+    assert!(profiles.set_encoding("HTKK.exe", Some(Charset::VniWindows)));
+    assert_eq!(
+        profiles.get_profile("HTKK.exe"),
+        Some(AppProfile::new(
+            Some(AppDeliveryOverride::Clipboard),
+            Some(Charset::VniWindows)
+        ))
+    );
+    assert!(profiles.set("vfp9.exe", AppDeliveryOverride::Direct));
+    assert_eq!(
+        profiles.get_profile("vfp9.exe"),
+        Some(AppProfile::new(
+            Some(AppDeliveryOverride::Direct),
+            Some(Charset::UnicodeNfc)
+        ))
+    );
+
+    // Round-trip through INI file format.
+    let reparsed = AppProfileMap::parse_ini(&profiles.format_file());
+    assert!(reparsed.semantic_eq(&profiles));
+
+    // 2. SettingsStore persistence & effective_encoding_for_app gating.
+    let dir = temp_dir("per-app-encoding-roundtrip");
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup.clone());
+    assert!(!store.current().per_app_encoding);
+
+    store.save_app_profiles_only(profiles.clone()).unwrap();
+    // Disabled by default -> falls back to global UnicodeNfc even though vfp7.exe=Tcvn3 exists.
+    assert_eq!(
+        store.effective_encoding_for_app(Some("vfp7.exe")),
+        Charset::UnicodeNfc
+    );
+    assert_eq!(
+        store.current().app_encoding_override(Some("vfp7.exe")),
+        None
+    );
+
+    // Apply immediate persistence toggle without disturbing other live edits.
+    store.apply_per_app_encoding(true).unwrap();
+    assert!(store.current().per_app_encoding);
+    assert_eq!(
+        store.effective_encoding_for_app(Some("vfp7.exe")),
+        Charset::Tcvn3
+    );
+    assert_eq!(
+        store.effective_encoding_for_app(Some("chrome.exe")),
+        Charset::UnicodeNfc
+    );
+    assert_eq!(
+        store.current().app_encoding_override(Some("vfp7.exe")),
+        Some(Charset::Tcvn3)
+    );
+    assert_eq!(
+        store.current().app_encoding_override(Some("chrome.exe")),
+        None
+    );
+
+    let store2 = SettingsStore::open(dir.clone(), startup);
+    assert!(store2.current().per_app_encoding);
+    assert_eq!(
+        store2.effective_encoding_for_app(Some("vfp7.exe")),
+        Charset::Tcvn3
+    );
+    assert_eq!(
+        store2.effective_encoding_for_app(Some("vfp9.exe")),
+        Charset::UnicodeNfc
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

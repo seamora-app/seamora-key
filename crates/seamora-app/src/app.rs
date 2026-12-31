@@ -208,6 +208,7 @@ pub enum Message {
     ToggleStartupImmediate(bool),
     SetMainTab(MainTab),
     SetSmartSwitch(bool),
+    SetPerAppEncoding(bool),
     SetQuickTelex(bool),
     SetQuickStartConsonant(bool),
     SetQuickEndConsonant(bool),
@@ -238,6 +239,7 @@ pub enum Message {
     CheckUpdatesManual,
     OpenShortcuts,
     OpenExcludedApps,
+    OpenAppProfiles,
     OpenAccessibilitySettings,
     RecheckPermissions,
 
@@ -262,6 +264,9 @@ pub enum Message {
     AppProfilesEditorAction(text_editor::Action),
     AppProfilesAddSelected(AppDeliveryOverride),
     AppProfilesAddRecent(AppDeliveryOverride),
+    AppProfilesSelectEncoding(Charset),
+    AppProfilesAddSelectedEncoding(Charset),
+    AppProfilesAddRecentEncoding(Charset),
     AppProfilesApplyPreset(AppRulePreset),
     AppProfilesSave,
     AppProfilesRestore,
@@ -595,6 +600,7 @@ pub struct App {
     main_tab: MainTab,
     last_external_app_id: Option<String>,
     active_app_excluded: Option<String>,
+    active_app_encoding: Option<(String, Charset)>,
     elevation_required_app: Option<String>,
     secure_input_blocker: Option<SecureInputInfo>,
     competing_imes: Vec<String>,
@@ -701,6 +707,7 @@ impl App {
             main_tab: MainTab::General,
             last_external_app_id: None,
             active_app_excluded: None,
+            active_app_encoding: None,
             elevation_required_app: None,
             secure_input_blocker: None,
             competing_imes: Vec::new(),
@@ -945,6 +952,7 @@ impl App {
                 Task::none()
             }
             Message::SetSmartSwitch(v) => self.mutate_live(|o| o.smart_switch = v),
+            Message::SetPerAppEncoding(v) => self.mutate_live(|o| o.per_app_encoding = v),
             Message::SetQuickTelex(v) => self.mutate_live(|o| o.quick_telex = v),
             Message::SetQuickStartConsonant(v) => self.mutate_live(|o| o.quick_start_consonant = v),
             Message::SetQuickEndConsonant(v) => self.mutate_live(|o| o.quick_end_consonant = v),
@@ -1119,20 +1127,9 @@ impl App {
                 self.open_or_focus(WindowKind::Shortcuts)
             }
 
-            Message::OpenExcludedApps => {
-                if let Some(id) = self.hook.as_ref().and_then(|h| h.last_external_app_id()) {
-                    self.last_external_app_id = Some(id);
-                }
-                let cur = self.store.current();
-                self.excluded_apps_editor.reload(
-                    cur.excluded_apps.format_text(),
-                    cur.app_profiles.format_text(),
-                    cur.user_english.format_text(),
-                );
-                self.excluded_apps_editor
-                    .set_running_apps(list_running_apps());
-                self.open_or_focus(WindowKind::ExcludedApps)
-            }
+            Message::OpenExcludedApps => self.open_app_rules_window(None),
+
+            Message::OpenAppProfiles => self.open_app_rules_window(Some(AppRulesTab::Profiles)),
 
             Message::OpenAccessibilitySettings => {
                 prompt_accessibility_permission();
@@ -1260,16 +1257,42 @@ impl App {
                 }
                 Task::none()
             }
+            Message::AppProfilesSelectEncoding(charset) => {
+                self.excluded_apps_editor.selected_encoding = charset;
+                Task::none()
+            }
+            Message::AppProfilesAddSelectedEncoding(charset) => {
+                if let Some(app) = self.excluded_apps_editor.selected_running.clone() {
+                    self.excluded_apps_editor
+                        .set_profile_app_encoding(&app.app_id, charset);
+                }
+                Task::none()
+            }
+            Message::AppProfilesAddRecentEncoding(charset) => {
+                if let Some(id) = self.last_external_app_id.clone() {
+                    self.excluded_apps_editor
+                        .set_profile_app_encoding(&id, charset);
+                }
+                Task::none()
+            }
             Message::AppProfilesApplyPreset(preset) => {
                 self.excluded_apps_editor
                     .apply_preset(preset, TargetOs::current());
                 Task::none()
             }
             Message::AppProfilesSave => {
+                let prev_encoding_count = self.store.current().app_profiles.encoding_count();
                 let text = self.excluded_apps_editor.profiles_content.text();
                 let parsed = AppProfileMap::parse_ini(&text);
+                let new_encoding_count = parsed.encoding_count();
                 match self.store.save_app_profiles_only(parsed) {
-                    Ok(_) => {
+                    Ok(saved) => {
+                        if prev_encoding_count == 0
+                            && new_encoding_count > 0
+                            && !saved.per_app_encoding
+                        {
+                            let _ = self.store.apply_per_app_encoding(true);
+                        }
                         self.excluded_apps_editor.mark_profiles_saved();
                         self.refresh_tray();
                         self.dispatch_host_event(HostEvent::OptionsChanged)
@@ -1798,8 +1821,36 @@ impl App {
         self.dispatch_host_event(HostEvent::OptionsChanged)
     }
 
+    fn open_app_rules_window(&mut self, tab: Option<AppRulesTab>) -> Task<Message> {
+        if let Some(id) = self.hook.as_ref().and_then(|h| h.last_external_app_id()) {
+            self.last_external_app_id = Some(id);
+        }
+        let cur = self.store.current();
+        self.excluded_apps_editor.reload(
+            cur.excluded_apps.format_text(),
+            cur.app_profiles.format_text(),
+            cur.user_english.format_text(),
+        );
+        if let Some(tab) = tab {
+            self.excluded_apps_editor.tab = tab;
+        }
+        self.excluded_apps_editor
+            .set_running_apps(list_running_apps());
+        self.open_or_focus(WindowKind::ExcludedApps)
+    }
+
+    fn compute_active_app_encoding(&self, opts: &Options) -> Option<(String, Charset)> {
+        if self.active_app_excluded.is_some() {
+            return None;
+        }
+        let app_id = self.last_external_app_id.as_deref()?;
+        opts.app_encoding_override(Some(app_id))
+            .map(|charset| (app_id.to_string(), charset))
+    }
+
     fn refresh_tray(&mut self) {
         self.sync_ui_cache();
+        self.active_app_encoding = self.compute_active_app_encoding(&self.cached_opts);
         let ext_menu = self.extension_menu_for_tray(&self.cached_opts);
         if extension_reap_faulted(
             &mut self.extension,
@@ -1810,12 +1861,17 @@ impl App {
             self.main_tab = MainTab::General;
         }
         let final_menu = if self.has_extension() { ext_menu } else { None };
+        let active_encoding = self
+            .active_app_encoding
+            .as_ref()
+            .map(|(app, charset)| (app.as_str(), *charset));
         if let Some(tray) = &mut self.tray {
             tray.refresh(
                 &self.cached_opts,
                 self.hook_ok,
                 self.permission,
                 self.active_app_excluded.as_deref(),
+                active_encoding,
                 self.elevation_required_app.as_deref(),
                 self.secure_input_blocker.as_ref(),
                 final_menu,
@@ -1916,9 +1972,11 @@ impl App {
                     let next_excl = if excluded { Some(app_id) } else { None };
                     let excl_changed = self.active_app_excluded != next_excl;
                     self.active_app_excluded = next_excl;
+                    let next_enc = self.compute_active_app_encoding(&self.store.current());
+                    let enc_changed = self.active_app_encoding != next_enc;
                     let sec_changed = self.secure_input_blocker != secure_blocker;
                     self.secure_input_blocker = secure_blocker;
-                    if mode_changed || excl_changed || sec_changed {
+                    if mode_changed || excl_changed || enc_changed || sec_changed {
                         self.refresh_tray();
                     }
                     if mode_changed {
@@ -1948,8 +2006,11 @@ impl App {
                 HookEvent::FrontmostAppChanged { app_id, excluded } => {
                     self.last_external_app_id = Some(app_id.clone());
                     let next_excl = if excluded { Some(app_id) } else { None };
-                    if self.active_app_excluded != next_excl {
-                        self.active_app_excluded = next_excl;
+                    let excl_changed = self.active_app_excluded != next_excl;
+                    self.active_app_excluded = next_excl;
+                    let next_enc = self.compute_active_app_encoding(&self.store.current());
+                    let enc_changed = self.active_app_encoding != next_enc;
+                    if excl_changed || enc_changed {
                         self.refresh_tray();
                     }
                     Task::none()
@@ -2826,7 +2887,7 @@ impl App {
                 } else {
                     0.0
                 };
-                Size::new(900.0, 575.0 + extra + win_admin_extra)
+                Size::new(900.0, 625.0 + extra + win_admin_extra)
             }
             WindowKind::Converter => Size::new(630.0, 625.0),
             WindowKind::Shortcuts => Size::new(560.0, 490.0),

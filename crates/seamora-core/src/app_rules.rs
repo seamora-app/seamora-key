@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::converter::Charset;
+
 /// Persistent per-application Vietnamese/English input mode map (`app_modes.ini`).
 /// Keys are normalized to lowercase (`com.apple.terminal` on macOS, `code.exe` on Windows).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -117,8 +119,8 @@ impl ExcludedApps {
         true
     }
 
-    /// True if `app_id` matches any excluded entry (exact case-insensitive match, or prefix match
-    /// when an entry ends with `*`, e.g. `com.jetbrains.*`).
+    /// True if `app_id` matches any excluded entry (exact case-insensitive match, or wildcard `*`
+    /// match such as `com.jetbrains.*` or `steam*.exe`).
     pub fn contains(&self, app_id: &str) -> bool {
         let lower = normalize_app_id(app_id);
         if lower.is_empty() {
@@ -129,9 +131,7 @@ impl ExcludedApps {
         }
         self.entries.iter().any(|entry| {
             let e_low = normalize_app_id(entry);
-            e_low
-                .strip_suffix('*')
-                .is_some_and(|prefix| !prefix.is_empty() && lower.starts_with(prefix))
+            wildcard_match_specificity(&e_low, &lower).is_some()
         })
     }
 
@@ -186,6 +186,39 @@ pub fn normalize_app_id(app_id: &str) -> String {
     app_id.trim().to_ascii_lowercase()
 }
 
+/// Match `value` against `pattern` where `*` matches zero or more characters (e.g. `vfp*.exe`,
+/// `com.jetbrains.*`). Returns `Some(specificity)` equal to the number of literal characters when
+/// matched, or `None` if `pattern` has no `*`, has no literal characters, or does not match.
+fn wildcard_match_specificity(pattern: &str, value: &str) -> Option<usize> {
+    if !pattern.contains('*') {
+        return None;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = value;
+    if let Some(&first) = parts.first()
+        && !first.is_empty()
+    {
+        rest = rest.strip_prefix(first)?;
+    }
+    if parts.len() > 1
+        && let Some(&last) = parts.last()
+        && !last.is_empty()
+    {
+        rest = rest.strip_suffix(last)?;
+    }
+    if parts.len() > 2 {
+        for &mid in &parts[1..parts.len() - 1] {
+            if mid.is_empty() {
+                continue;
+            }
+            let pos = rest.find(mid)?;
+            rest = &rest[pos + mid.len()..];
+        }
+    }
+    let literal_len: usize = parts.iter().map(|p| p.len()).sum();
+    (literal_len > 0).then_some(literal_len)
+}
+
 /// Per-application text-injection strategy override (`app_profiles.ini`, P0.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppDeliveryOverride {
@@ -220,13 +253,73 @@ impl AppDeliveryOverride {
     }
 }
 
-/// Ordered, case-insensitive per-application delivery-mode overrides (`app_profiles.ini`).
-/// Supports exact matches and trailing `*` prefix wildcards (exact matches take precedence,
-/// followed by the longest matching `*` prefix).
+/// Combined per-application overrides stored in `app_profiles.ini`.
+/// Each entry may specify a text-injection delivery override, an output encoding override, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AppProfile {
+    pub delivery: Option<AppDeliveryOverride>,
+    pub encoding: Option<Charset>,
+}
+
+impl AppProfile {
+    pub const fn new(delivery: Option<AppDeliveryOverride>, encoding: Option<Charset>) -> Self {
+        Self { delivery, encoding }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.delivery.is_none() && self.encoding.is_none()
+    }
+
+    pub fn as_ini(self) -> String {
+        match (self.delivery, self.encoding) {
+            (Some(d), Some(e)) => format!("{},{}", d.as_ini(), e.as_ini()),
+            (Some(d), None) => d.as_ini().to_string(),
+            (None, Some(e)) => e.as_ini().to_string(),
+            (None, None) => String::new(),
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        let mut profile = AppProfile::default();
+        for raw_token in s.split(',') {
+            let tok = raw_token.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(delivery) = AppDeliveryOverride::from_ini(tok) {
+                profile.delivery = Some(delivery);
+            } else {
+                profile.encoding = Some(parse_profile_charset(tok)?);
+            }
+        }
+        (!profile.is_empty()).then_some(profile)
+    }
+}
+
+fn parse_profile_charset(tok: &str) -> Option<Charset> {
+    if let Some(c) = Charset::from_ini(tok) {
+        return Some(c);
+    }
+    let t = tok.trim();
+    if t.eq_ignore_ascii_case("Unicode") {
+        Some(Charset::UnicodeNfc)
+    } else if t.eq_ignore_ascii_case("ABC") {
+        Some(Charset::Tcvn3)
+    } else if t.eq_ignore_ascii_case("Vni") {
+        Some(Charset::VniWindows)
+    } else {
+        None
+    }
+}
+
+/// Ordered, case-insensitive per-application overrides (`app_profiles.ini`).
+/// Supports delivery overrides, output encoding overrides, or both (`app_id=Direct,Tcvn3`),
+/// with exact matches and trailing `*` prefix wildcards (exact matches take precedence,
+/// followed by the longest matching `*` prefix for each dimension).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppProfileMap {
-    entries: Vec<(String, AppDeliveryOverride)>,
-    lower_map: HashMap<String, AppDeliveryOverride>,
+    entries: Vec<(String, AppProfile)>,
+    lower_map: HashMap<String, AppProfile>,
 }
 
 impl AppProfileMap {
@@ -234,25 +327,64 @@ impl AppProfileMap {
         Self::default()
     }
 
+    /// Set a delivery-mode override for `app_id`, preserving any existing encoding override.
     pub fn set(&mut self, app_id: impl Into<String>, mode: AppDeliveryOverride) -> bool {
+        self.set_delivery(app_id, Some(mode))
+    }
+
+    /// Update the delivery-mode override for `app_id`, preserving any existing encoding override.
+    /// Removes the entry if both delivery and encoding become `None`.
+    pub fn set_delivery(
+        &mut self,
+        app_id: impl Into<String>,
+        mode: Option<AppDeliveryOverride>,
+    ) -> bool {
         let trimmed = app_id.into().trim().to_string();
         let lower = normalize_app_id(&trimmed);
         if lower.is_empty() {
             return false;
         }
-        if self.lower_map.get(&lower) == Some(&mode) {
+        let mut next = self.lower_map.get(&lower).copied().unwrap_or_default();
+        next.delivery = mode;
+        self.set_profile(trimmed, next)
+    }
+
+    /// Update the output encoding override for `app_id`, preserving any existing delivery override.
+    /// Removes the entry if both delivery and encoding become `None`.
+    pub fn set_encoding(&mut self, app_id: impl Into<String>, encoding: Option<Charset>) -> bool {
+        let trimmed = app_id.into().trim().to_string();
+        let lower = normalize_app_id(&trimmed);
+        if lower.is_empty() {
             return false;
         }
-        if self.lower_map.insert(lower.clone(), mode).is_some() {
+        let mut next = self.lower_map.get(&lower).copied().unwrap_or_default();
+        next.encoding = encoding;
+        self.set_profile(trimmed, next)
+    }
+
+    /// Replace the full [`AppProfile`] for `app_id`. Removes the entry if `profile.is_empty()`.
+    pub fn set_profile(&mut self, app_id: impl Into<String>, profile: AppProfile) -> bool {
+        let trimmed = app_id.into().trim().to_string();
+        let lower = normalize_app_id(&trimmed);
+        if lower.is_empty() {
+            return false;
+        }
+        if profile.is_empty() {
+            return self.remove(&trimmed);
+        }
+        if self.lower_map.get(&lower) == Some(&profile) {
+            return false;
+        }
+        if self.lower_map.insert(lower.clone(), profile).is_some() {
             if let Some(slot) = self
                 .entries
                 .iter_mut()
                 .find(|(k, _)| normalize_app_id(k) == lower)
             {
-                slot.1 = mode;
+                slot.1 = profile;
             }
         } else {
-            self.entries.push((trimmed, mode));
+            self.entries.push((trimmed, profile));
         }
         true
     }
@@ -266,26 +398,68 @@ impl AppProfileMap {
         true
     }
 
+    /// Lookup the effective delivery-mode override for `app_id`.
     pub fn get(&self, app_id: &str) -> Option<AppDeliveryOverride> {
         let lower = normalize_app_id(app_id);
         if lower.is_empty() {
             return None;
         }
-        if let Some(&exact) = self.lower_map.get(&lower) {
-            return Some(exact);
+        if let Some(delivery) = self.lower_map.get(&lower).and_then(|p| p.delivery) {
+            return Some(delivery);
         }
         let mut best: Option<(usize, AppDeliveryOverride)> = None;
-        for (pattern, mode) in &self.entries {
+        for (pattern, profile) in &self.entries {
+            let Some(delivery) = profile.delivery else {
+                continue;
+            };
             let p_low = normalize_app_id(pattern);
-            if let Some(prefix) = p_low.strip_suffix('*')
-                && !prefix.is_empty()
-                && lower.starts_with(prefix)
-                && best.is_none_or(|(best_len, _)| prefix.len() > best_len)
+            if let Some(spec) = wildcard_match_specificity(&p_low, &lower)
+                && best.is_none_or(|(best_spec, _)| spec > best_spec)
             {
-                best = Some((prefix.len(), *mode));
+                best = Some((spec, delivery));
             }
         }
-        best.map(|(_, m)| m)
+        best.map(|(_, d)| d)
+    }
+
+    /// Lookup the effective output encoding override for `app_id`.
+    pub fn get_encoding(&self, app_id: &str) -> Option<Charset> {
+        let lower = normalize_app_id(app_id);
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(encoding) = self.lower_map.get(&lower).and_then(|p| p.encoding) {
+            return Some(encoding);
+        }
+        let mut best: Option<(usize, Charset)> = None;
+        for (pattern, profile) in &self.entries {
+            let Some(encoding) = profile.encoding else {
+                continue;
+            };
+            let p_low = normalize_app_id(pattern);
+            if let Some(spec) = wildcard_match_specificity(&p_low, &lower)
+                && best.is_none_or(|(best_spec, _)| spec > best_spec)
+            {
+                best = Some((spec, encoding));
+            }
+        }
+        best.map(|(_, e)| e)
+    }
+
+    /// Lookup the combined effective [`AppProfile`] for `app_id`.
+    pub fn get_profile(&self, app_id: &str) -> Option<AppProfile> {
+        let profile = AppProfile {
+            delivery: self.get(app_id),
+            encoding: self.get_encoding(app_id),
+        };
+        (!profile.is_empty()).then_some(profile)
+    }
+
+    pub fn encoding_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|(_, p)| p.encoding.is_some())
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -296,7 +470,7 @@ impl AppProfileMap {
         self.entries.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&str, AppDeliveryOverride)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, AppProfile)> {
         self.entries.iter().map(|(k, v)| (k.as_str(), *v))
     }
 
@@ -313,9 +487,9 @@ impl AppProfileMap {
             }
             if let Some(eq) = line.find('=')
                 && eq > 0
-                && let Some(mode) = AppDeliveryOverride::from_ini(&line[eq + 1..])
+                && let Some(profile) = AppProfile::from_ini(&line[eq + 1..])
             {
-                map.set(&line[..eq], mode);
+                map.set_profile(&line[..eq], profile);
             }
         }
         map
@@ -332,7 +506,7 @@ impl AppProfileMap {
     pub fn format_file(&self) -> String {
         let mut lines = Vec::with_capacity(self.entries.len() + 1);
         lines.push(
-            "# seamora-key per-application delivery overrides (app_id=Direct|GuardChar|Clipboard; trailing * allowed)"
+            "# seamora-key per-application overrides (app_id=Direct|GuardChar|Clipboard and/or UnicodeNfc|UnicodeNfd|Tcvn3|VniWindows|Viqr|Cp1258|Viscii; comma-separated; trailing * allowed)"
                 .to_string(),
         );
         for (k, v) in &self.entries {
