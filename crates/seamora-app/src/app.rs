@@ -30,14 +30,16 @@ use seamora_platform::apps::list_running_apps;
 use seamora_platform::clipboard::{RichClipboardData, read_rich_clipboard, write_rich_clipboard};
 use seamora_platform::conflicts::{detect_competing_imes, is_system_dark_mode};
 use seamora_platform::hotkey::{HotkeySlot, PlatformHotkeyManager};
+#[cfg(target_os = "macos")]
+use seamora_platform::register_macos_app_activate_callback;
 use seamora_platform::traits::{HookEvent, HotkeyRegisterError, PermissionStatus, SecureInputInfo};
 use seamora_platform::voice::{VoiceHookPort, VoicePortSlot};
 use seamora_platform::{
     PlatformInputHook, SingleInstanceGuard, activate_app_on_main_thread, check_hotkey_conflicts,
     check_permissions, configure_background_app_on_main_thread,
     configure_hud_window_on_main_thread, is_process_elevated, open_accessibility_settings,
-    open_external_url, paths, platform_startup, prompt_accessibility_permission,
-    register_macos_app_activate_callback, restart_as_admin, set_dock_presence_on_main_thread,
+    open_external_url, paths, platform_startup, prompt_accessibility_permission, restart_as_admin,
+    set_dock_presence_on_main_thread,
 };
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -792,6 +794,7 @@ impl App {
         self.reap_faulted_extension();
         match message {
             Message::InitPlatformOnMainThread => {
+                #[cfg(target_os = "macos")]
                 if let Some(tx) = bridge_tx() {
                     register_macos_app_activate_callback(Arc::new(move || {
                         let _ = tx.unbounded_send(PlatformBridgeEvent::RefreshMacContext);
