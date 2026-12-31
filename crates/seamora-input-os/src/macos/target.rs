@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use objc2::rc::autoreleasepool;
@@ -18,8 +18,9 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 use seamora_host_policy::hotkey::ModifierState;
 use seamora_host_policy::target::{
-    FocusElementIdentity, ImeCompositionState, IntegrityStatus, KeyboardLayoutKind,
-    ProcessIdentity, TargetProvider, TargetSecuritySignals, TargetSnapshot, WindowIdentity,
+    ContinuityConfidence, FocusElementIdentity, ImeCompositionState, IntegrityStatus,
+    KeyboardLayoutKind, ProcessIdentity, TargetProvider, TargetSecuritySignals, TargetSnapshot,
+    WindowIdentity,
 };
 
 use crate::hook_port::AppPolicy;
@@ -90,6 +91,7 @@ unsafe extern "C" {
     static kTISPropertyInputSourceType: *const c_void;
     static kTISTypeKeyboardLayout: *const c_void;
     static kTISPropertyInputSourceIsASCIICapable: *const c_void;
+    static kTISPropertyInputSourceID: *const c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -170,6 +172,16 @@ enum SourceKind {
 struct InputSourceSnapshot {
     kind: SourceKind,
     ascii_capable: Option<bool>,
+    input_source_token: Option<u64>,
+}
+
+fn fnv1a_56(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash & 0x00FF_FFFF_FFFF_FFFF
 }
 
 impl InputSourceSnapshot {
@@ -194,17 +206,19 @@ impl InputSourceSnapshot {
 ///
 /// [`InputSourceProbe::refresh_on_main_thread`] **must only be called on the macOS main thread**
 /// (macOS 13+ HIToolbox asserts the main dispatch queue inside TIS calls). Readers on any
-/// background thread observe the latest state through a single atomic load.
+/// background thread observe the latest state through a single atomic load (kind, ASCII-capable
+/// flag, and a 56-bit non-PII hash of `kTISPropertyInputSourceID` packed together without tearing).
 #[derive(Debug, Default)]
 pub struct InputSourceProbe {
-    // Bit 0: refreshed with a valid TIS source; bits 1..=2: SourceKind; bits 3..=4: ascii_capable.
-    packed: AtomicU8,
+    // Bit 0: valid; bits 1..=2: SourceKind; bits 3..=4: ascii_capable; bit 5: has_id_hash;
+    // bits 8..=63: 56-bit FNV-1a hash of `kTISPropertyInputSourceID`.
+    packed: AtomicU64,
 }
 
 impl InputSourceProbe {
     pub const fn new() -> Self {
         Self {
-            packed: AtomicU8::new(0),
+            packed: AtomicU64::new(0),
         }
     }
 
@@ -230,7 +244,7 @@ impl InputSourceProbe {
             unsafe { TISGetInputSourceProperty(src.as_ptr(), kTISPropertyInputSourceType) };
         // SAFETY: `kTISTypeKeyboardLayout` is a Carbon framework constant CFStringRef.
         let layout_const = unsafe { kTISTypeKeyboardLayout };
-        let kind_bits: u8 = if !type_prop.is_null() && !layout_const.is_null() {
+        let kind_bits: u64 = if !type_prop.is_null() && !layout_const.is_null() {
             // SAFETY: Both pointers are non-null valid CFTypeRefs.
             if unsafe { CFEqual(type_prop, layout_const) != 0 } {
                 1 // PlainLayout
@@ -245,7 +259,7 @@ impl InputSourceProbe {
         let ascii_prop = unsafe {
             TISGetInputSourceProperty(src.as_ptr(), kTISPropertyInputSourceIsASCIICapable)
         };
-        let ascii_bits: u8 = if !ascii_prop.is_null()
+        let ascii_bits: u64 = if !ascii_prop.is_null()
             // SAFETY: `ascii_prop` is a non-null CFTypeRef; `CFBooleanGetTypeID` is constant.
             && unsafe { CFGetTypeID(ascii_prop) == CFBooleanGetTypeID() }
         {
@@ -259,7 +273,31 @@ impl InputSourceProbe {
             0 // None
         };
 
-        let encoded = 1u8 | (kind_bits << 1) | (ascii_bits << 3);
+        // Hash `kTISPropertyInputSourceID` into an opaque 56-bit token so Dvorak vs ABC layout
+        // switches are detectable on coarse containers without storing or leaking raw IDs.
+        let id_prop = unsafe { TISGetInputSourceProperty(src.as_ptr(), kTISPropertyInputSourceID) };
+        let (has_id_bit, id_hash_bits): (u64, u64) =
+            if !id_prop.is_null() && unsafe { CFGetTypeID(id_prop) == CFStringGetTypeID() } {
+                let mut buf = [0u8; 256];
+                let ok = unsafe {
+                    CFStringGetCString(
+                        id_prop,
+                        buf.as_mut_ptr().cast::<c_char>(),
+                        buf.len() as isize,
+                        K_CF_STRING_ENCODING_UTF8,
+                    )
+                };
+                if ok != 0 {
+                    let bytes = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) }.to_bytes();
+                    (1u64 << 5, fnv1a_56(bytes) << 8)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+
+        let encoded = 1u64 | (kind_bits << 1) | (ascii_bits << 3) | has_id_bit | id_hash_bits;
         self.packed.store(encoded, Ordering::Release);
     }
 
@@ -269,6 +307,7 @@ impl InputSourceProbe {
             return InputSourceSnapshot {
                 kind: SourceKind::Unknown,
                 ascii_capable: None,
+                input_source_token: None,
             };
         }
         let kind = match (raw >> 1) & 0b11 {
@@ -281,9 +320,11 @@ impl InputSourceProbe {
             2 => Some(true),
             _ => None,
         };
+        let input_source_token = ((raw & (1u64 << 5)) != 0).then_some(raw >> 8);
         InputSourceSnapshot {
             kind,
             ascii_capable,
+            input_source_token,
         }
     }
 }
@@ -414,8 +455,9 @@ impl MacTargetProvider {
                     macos_latin_input_source: ime_snap.macos_latin_input_source(),
                     keyboard_layout: ime_snap.keyboard_layout(),
                     ime_composition: ime_state_without_element(ime_snap.kind),
+                    input_source_token: ime_snap.input_source_token,
                 },
-                continuity_verifiable: false,
+                continuity: ContinuityConfidence::Unverifiable,
                 user_activity_epoch: 0,
             };
         }
@@ -433,8 +475,9 @@ impl MacTargetProvider {
                     macos_latin_input_source: ime_snap.macos_latin_input_source(),
                     keyboard_layout: ime_snap.keyboard_layout(),
                     ime_composition: ime_state_without_element(ime_snap.kind),
+                    input_source_token: ime_snap.input_source_token,
                 },
-                continuity_verifiable: false,
+                continuity: ContinuityConfidence::Unverifiable,
                 user_activity_epoch: 0,
             };
         };
@@ -459,8 +502,9 @@ impl MacTargetProvider {
                     macos_latin_input_source: ime_snap.macos_latin_input_source(),
                     keyboard_layout: ime_snap.keyboard_layout(),
                     ime_composition: ime_state_without_element(ime_snap.kind),
+                    input_source_token: ime_snap.input_source_token,
                 },
-                continuity_verifiable: false,
+                continuity: ContinuityConfidence::Unverifiable,
                 user_activity_epoch: 0,
             };
         };
@@ -537,6 +581,14 @@ impl MacTargetProvider {
                 tab_or_document_token: None,
             });
 
+        let has_settable_text_attr = focused_el.as_ref().is_some_and(|el| {
+            focused_role
+                .as_deref()
+                .is_some_and(is_verified_editable_role)
+                && (ax_is_attribute_settable(el, "AXSelectedTextRange")
+                    || ax_is_attribute_settable(el, "AXValue"))
+        });
+
         let focus = focused_el.as_ref().map(|el| FocusElementIdentity {
             element_token: self.intern_element(el),
             is_single_line: focused_role.as_deref() != Some("AXTextArea"),
@@ -544,6 +596,7 @@ impl MacTargetProvider {
             is_password_field: classify_password_field(
                 el,
                 focused_role.as_deref(),
+                has_settable_text_attr,
                 secure_event_input,
             ),
         });
@@ -556,11 +609,18 @@ impl MacTargetProvider {
                 .map_or(ImeCompositionState::Unknown, query_marked_range_state),
         };
 
-        let continuity_verifiable = process
+        let base_verifiable = process
             .as_ref()
             .is_some_and(|p| p.start_time_ticks.is_some())
             && window.is_some()
             && focus.as_ref().and_then(|f| f.element_token).is_some();
+
+        let continuity = classify_continuity_confidence(
+            base_verifiable,
+            focused_role.as_deref(),
+            has_settable_text_attr,
+            app.is_terminal_app,
+        );
 
         TargetSnapshot {
             process,
@@ -574,8 +634,9 @@ impl MacTargetProvider {
                 macos_latin_input_source: ime_snap.macos_latin_input_source(),
                 keyboard_layout: ime_snap.keyboard_layout(),
                 ime_composition,
+                input_source_token: ime_snap.input_source_token,
             },
-            continuity_verifiable,
+            continuity,
             user_activity_epoch: 0,
         }
     }
@@ -752,6 +813,35 @@ fn is_coarse_container_role(role: &str) -> bool {
     )
 }
 
+fn is_verified_editable_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    )
+}
+
+/// Positively identify verified leaf editors; all other non-empty AX roles (including coarse
+/// web/Electron containers and unproven roles such as `AXStaticText` or `AXButton`) receive at
+/// most `CoarseContainer` confidence so they never obtain clipboard-paste privileges.
+fn classify_continuity_confidence(
+    base_verifiable: bool,
+    role: Option<&str>,
+    has_settable_text_attr: bool,
+    is_terminal_app: bool,
+) -> ContinuityConfidence {
+    if !base_verifiable {
+        return ContinuityConfidence::Unverifiable;
+    }
+    let Some(role) = role.filter(|r| !r.is_empty()) else {
+        return ContinuityConfidence::Unverifiable;
+    };
+    if (is_verified_editable_role(role) && has_settable_text_attr) || is_terminal_app {
+        ContinuityConfidence::VerifiedEditor
+    } else {
+        ContinuityConfidence::CoarseContainer
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubroleKind {
     SecureTextField,
@@ -799,6 +889,7 @@ fn classify_password_field_signals(
 fn classify_password_field(
     element: &CfRef,
     role: Option<&str>,
+    has_settable_text_attr: bool,
     secure_event_input: Option<bool>,
 ) -> Option<bool> {
     let subrole = match ax_copy_string_attr(element, "AXSubrole") {
@@ -809,13 +900,6 @@ fn classify_password_field(
     if subrole != SubroleKind::OtherOrAbsent || role == Some("AXSecureTextField") {
         return classify_password_field_signals(subrole, role, false, secure_event_input);
     }
-    let is_editable_role = matches!(
-        role,
-        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
-    );
-    let has_settable_text_attr = is_editable_role
-        && (ax_is_attribute_settable(element, "AXSelectedTextRange")
-            || ax_is_attribute_settable(element, "AXValue"));
     classify_password_field_signals(subrole, role, has_settable_text_attr, secure_event_input)
 }
 
@@ -1074,5 +1158,69 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn coarse_and_non_editor_ax_roles_never_receive_verified_editor_confidence() {
+        // Explicit editable roles with settable text attributes -> VerifiedEditor.
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
+            assert_eq!(
+                classify_continuity_confidence(true, Some(role), true, false),
+                ContinuityConfidence::VerifiedEditor,
+                "settable {role} should be VerifiedEditor"
+            );
+        }
+
+        // Terminal apps with non-empty role remain VerifiedEditor.
+        assert_eq!(
+            classify_continuity_confidence(true, Some("AXTextArea"), false, true),
+            ContinuityConfidence::VerifiedEditor
+        );
+
+        // Coarse containers AND non-editor roles (`AXStaticText`, `AXButton`, `AXLink`,
+        // read-only/non-settable `AXTextArea`) must NEVER receive VerifiedEditor privileges.
+        for role in [
+            "AXWebArea",
+            "AXGroup",
+            "AXScrollArea",
+            "AXWindow",
+            "AXApplication",
+            "AXStaticText",
+            "AXButton",
+            "AXLink",
+            "AXImage",
+            "AXTextArea",
+            "AXTextField",
+        ] {
+            assert_eq!(
+                classify_continuity_confidence(true, Some(role), false, false),
+                ContinuityConfidence::CoarseContainer,
+                "{role} without settable text attr must not be VerifiedEditor"
+            );
+        }
+
+        // Unverifiable base or empty/missing role -> Unverifiable.
+        assert_eq!(
+            classify_continuity_confidence(false, Some("AXTextField"), true, false),
+            ContinuityConfidence::Unverifiable
+        );
+        assert_eq!(
+            classify_continuity_confidence(true, None, true, false),
+            ContinuityConfidence::Unverifiable
+        );
+        assert_eq!(
+            classify_continuity_confidence(true, Some(""), true, true),
+            ContinuityConfidence::Unverifiable
+        );
+    }
+
+    #[test]
+    fn input_source_token_hash_distinguishes_latin_layouts() {
+        let abc = fnv1a_56(b"com.apple.keylayout.ABC");
+        let dvorak = fnv1a_56(b"com.apple.keylayout.Dvorak");
+        let us = fnv1a_56(b"com.apple.keylayout.US");
+        assert_ne!(abc, dvorak);
+        assert_ne!(abc, us);
+        assert_ne!(dvorak, us);
     }
 }

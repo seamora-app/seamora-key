@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use seamora_host_policy::hotkey::ModifierState;
 use seamora_host_policy::target::{
-    FocusElementIdentity, ImeCompositionState, IntegrityStatus, KeyboardLayoutKind,
-    ProcessIdentity, TargetProvider, TargetSecuritySignals, TargetSnapshot, WindowIdentity,
+    ContinuityConfidence, FocusElementIdentity, ImeCompositionState, IntegrityStatus,
+    KeyboardLayoutKind, ProcessIdentity, TargetProvider, TargetSecuritySignals, TargetSnapshot,
+    WindowIdentity,
 };
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
@@ -220,8 +221,9 @@ impl WindowsTargetProvider {
                 macos_latin_input_source: None,
                 keyboard_layout: KeyboardLayoutKind::Unknown,
                 ime_composition: ImeCompositionState::Unknown,
+                input_source_token: None,
             },
-            continuity_verifiable: false,
+            continuity: ContinuityConfidence::Unverifiable,
             user_activity_epoch: 0,
         }
     }
@@ -314,9 +316,14 @@ impl WindowsTargetProvider {
             identity_token: proc_info.app_id,
         });
 
-        let continuity_verifiable = process.is_some()
+        let continuity = if process.is_some()
             && window.is_some()
-            && focus.as_ref().and_then(|f| f.element_token).is_some();
+            && focus.as_ref().and_then(|f| f.element_token).is_some()
+        {
+            ContinuityConfidence::VerifiedEditor
+        } else {
+            ContinuityConfidence::Unverifiable
+        };
 
         TargetSnapshot {
             process,
@@ -330,8 +337,9 @@ impl WindowsTargetProvider {
                 macos_latin_input_source: None,
                 keyboard_layout,
                 ime_composition,
+                input_source_token: None,
             },
-            continuity_verifiable,
+            continuity,
             user_activity_epoch: 0,
         }
     }

@@ -220,7 +220,11 @@ impl VoiceTextInjector {
 
         let utf16_len = sanitized.encode_utf16().count();
         let is_short = utf16_len <= self.config.short_direct_max_utf16_units;
-        let paste_allowed = verified_snap.app.clipboard_paste_allowed;
+        // Coarse containers (e.g. Electron AXWebArea or unproven AX roles) never receive
+        // clipboard paste privileges; they must use direct modifier-free Unicode batches with
+        // per-batch target re-checks, and hold the transcript if direct Unicode is disallowed.
+        let paste_allowed = verified_snap.app.clipboard_paste_allowed
+            && verified_snap.is_field_continuity_verified();
 
         // Step 5: Prefer guarded clipboard paste ONLY when text is not short, paste is enabled,
         // target allows paste, and all clipboard formats can be preserved without clobbering.

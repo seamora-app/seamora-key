@@ -36,6 +36,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::{
+    RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+};
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
@@ -46,17 +49,17 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, INPUT, KEYEVENTF_KEYUP,
-    LASTINPUTINFO, MapVirtualKeyW, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_5,
-    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, HKL, INPUT,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, MapVirtualKeyW, SendInput, ToUnicodeEx, VK_BACK, VK_CAPITAL,
+    VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_1, VK_OEM_2,
+    VK_OEM_3, VK_OEM_5, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
+    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GA_ROOT, GUITHREADINFO, GetAncestor,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK,
-    HWND_MESSAGE, IsWindowUnicode, KBDLLHOOKSTRUCT, KillTimer, LLKHF_LOWER_IL_INJECTED,
+    CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GA_ROOT, GUITHREADINFO,
+    GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
+    HHOOK, HWND_MESSAGE, IsWindowUnicode, KBDLLHOOKSTRUCT, KillTimer, LLKHF_LOWER_IL_INJECTED,
     LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, PeekMessageW, PostThreadMessageW,
     RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
@@ -66,7 +69,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use crate::hook::processor::{
-    HookAction, HookProcessor, KeyInput, LogicalKey, PunctKey, TrailingAction,
+    HookAction, HookProcessor, KeyInput, LogicalKey, NfdBackspaceMode, PunctKey, TrailingAction,
 };
 use crate::logger::log_hook;
 use crate::time::current_local_datetime;
@@ -74,7 +77,9 @@ use crate::traits::{DeliveryMode, HookEvent, HookEventSink};
 use crate::voice::{
     HookHealthState, apply_voice_decision, is_own_family_exe, modifier_state_from_logical_keys,
 };
-use crate::windows::clipboard::stage_clipboard_for_paste_with_ansi;
+use crate::windows::clipboard::{
+    abort_staged_clipboard_now, stage_clipboard_for_paste_with_ansi, warm_clipboard_worker,
+};
 use crate::windows::input::{
     build_clipboard_paste_inputs_with_options, build_edit_inputs_with_ansi_map, make_key_input,
 };
@@ -364,6 +369,7 @@ struct WinHookState {
     ansi_map_hkl: Option<isize>,
     ansi_map: [u16; 256],
     effective_encoding: Charset,
+    nfd_backspace_mode: NfdBackspaceMode,
     delivery_mode: DeliveryMode,
     synthesized_shift_release: bool,
     last_key_tick: u32,
@@ -399,6 +405,9 @@ impl WindowsInputHook {
         if own_integrity < 0 {
             return Err("Cannot determine process integrity.".to_string());
         }
+
+        // Pre-warm the off-hook Windows clipboard owner thread outside `LowLevelKeyboardProc`.
+        warm_clipboard_worker();
 
         let tid_bg = Arc::clone(&thread_id);
         let app_id_bg = Arc::clone(&last_external_app_id);
@@ -529,6 +538,7 @@ fn run_win_hook_thread(
             ansi_map_hkl: None,
             ansi_map: [0; 256],
             effective_encoding: Charset::UnicodeNfc,
+            nfd_backspace_mode: NfdBackspaceMode::GraphemeCluster,
             delivery_mode: DeliveryMode::Direct,
             synthesized_shift_release: false,
             last_key_tick: now,
@@ -570,9 +580,14 @@ fn run_win_hook_thread(
         let _ = validate_target(&mut state);
 
         // Hidden message-only window for watchdog timer, WTS session notifications, and power resume.
+        // `HWND_MESSAGE` windows do not receive broadcast `WM_POWERBROADCAST`, so register
+        // explicitly with `RegisterSuspendResumeNotification` (covers both S3 and Modern Standby).
         let msg_hwnd = create_message_window();
+        let mut power_notify = 0isize;
         if !msg_hwnd.is_null() {
             WTSRegisterSessionNotification(msg_hwnd, NOTIFY_FOR_THIS_SESSION);
+            power_notify =
+                RegisterSuspendResumeNotification(msg_hwnd as HANDLE, DEVICE_NOTIFY_WINDOW_HANDLE);
             SetTimer(msg_hwnd, WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None);
         }
 
@@ -589,6 +604,9 @@ fn run_win_hook_thread(
 
         if !msg_hwnd.is_null() {
             KillTimer(msg_hwnd, WATCHDOG_TIMER_ID);
+            if power_notify != 0 {
+                UnregisterSuspendResumeNotification(power_notify);
+            }
             WTSUnRegisterSessionNotification(msg_hwnd);
             DestroyWindow(msg_hwnd);
         }
@@ -763,6 +781,7 @@ fn check_hooks_watchdog(st: &mut WinHookState) {
         let active = query_live_modifiers();
         st.processor.resync_modifiers(&active);
         st.password_monitor.on_session_resume();
+        invalidate_target_cache(st);
         if st.voice.is_some() {
             st.voice_tracker
                 .resync_modifiers(modifier_state_from_logical_keys(&active));
@@ -778,10 +797,22 @@ fn check_hooks_watchdog(st: &mut WinHookState) {
     if ok && let Some(port) = st.voice.as_deref() {
         st.voice_health.report(port, true);
     }
+    if session {
+        // Re-classify the foreground window immediately after unlock/resume so UIA password
+        // probing restarts proactively even when the user unlocks back into the same browser HWND.
+        let _ = validate_target(st);
+    }
     log_hook(format!(
         "Hook re-installed ({}): {reason}",
         if ok { "ok" } else { "failed" }
     ));
+}
+
+fn invalidate_target_cache(st: &mut WinHookState) {
+    st.foreground = ptr::null_mut();
+    st.root_hwnd = ptr::null_mut();
+    st.focus = ptr::null_mut();
+    st.target_pid = 0;
 }
 
 fn query_live_modifiers() -> Vec<LogicalKey> {
@@ -951,11 +982,79 @@ fn is_live_shift_down(st: &WinHookState) -> bool {
         }
 }
 
+/// Returns `true` only when the physical layout device ID is standard US QWERTY (`0x0409`).
+/// Alternate physical layouts paired with US English language ID (e.g. US-Dvorak, US-Colemak,
+/// US-International) have a different high word (`device_id`) and therefore still resolve their
+/// real layout characters via `ToUnicodeEx`.
+fn is_us_qwerty_hkl(hkl: isize) -> bool {
+    let raw = (hkl as usize) & 0xFFFF_FFFF;
+    let device_id = ((raw >> 16) & 0xFFFF) as u16;
+    device_id == US_DEVICE_ID
+}
+
+/// Resolve the active Windows layout's exact printable character for non-US-QWERTY layouts
+/// (e.g., UK Shift+2 -> `"`, UK `VK_OEM_8`/`VK_OEM_102`, US-Dvorak brackets/punctuation) without
+/// altering kernel dead-key state (`0x04`).
+fn resolve_windows_non_us_printable(
+    vk: u32,
+    scan_code: u32,
+    shift_down: bool,
+    caps_lock_on: bool,
+    hkl: isize,
+) -> Option<LogicalKey> {
+    if hkl == 0 || is_us_qwerty_hkl(hkl) {
+        return None;
+    }
+    let mut kb_state = [0u8; 256];
+    if shift_down {
+        kb_state[VK_SHIFT as usize] = 0x80;
+    }
+    if caps_lock_on {
+        kb_state[VK_CAPITAL as usize] = 0x01;
+    }
+    let mut buf = [0u16; 4];
+    // Flag 0x04 (Win10 1607+): do not change keyboard dead-key state.
+    let n = unsafe {
+        ToUnicodeEx(
+            vk,
+            scan_code,
+            kb_state.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            0x04,
+            hkl as HKL,
+        )
+    };
+    if n != 1 {
+        return None;
+    }
+    let ch = char::from_u32(u32::from(buf[0]))?;
+    if ch.is_control() || ch.is_whitespace() {
+        return None;
+    }
+    if ch.is_ascii_alphabetic() {
+        return Some(LogicalKey::Letter(ch.to_ascii_uppercase() as u8));
+    }
+    if ch.is_ascii_digit() && !shift_down {
+        return Some(LogicalKey::Digit(ch as u8));
+    }
+    match ch {
+        '[' | '{' => Some(LogicalKey::LeftBracket),
+        ']' | '}' => Some(LogicalKey::RightBracket),
+        _ => Some(LogicalKey::PunctChar(ch)),
+    }
+}
+
 fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     let press = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let release = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     if !press && !release {
         return false;
+    }
+    // Consume any pending WTS unlock or power-resume resync immediately on the first physical key
+    // instead of waiting up to 2 seconds for the watchdog timer.
+    if st.resync_requested && (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) == 0 {
+        check_hooks_watchdog(st);
     }
     match classify_windows_hook_event((kb.flags & LLKHF_INJECTED) != 0, kb.dwExtraInfo, press) {
         MarkedEventDisposition::PassThroughKeepWord => return false,
@@ -992,24 +1091,49 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
     let vk = kb.vkCode;
     drop_stale_keys(st, vk as u16);
 
-    let key_input = KeyInput {
-        key: map_win_vk(vk),
-        raw_code: vk,
-        pressed: press,
-        shift_down: is_live_shift_down(st),
-        caps_lock_on: unsafe { (GetKeyState(VK_CAPITAL as i32) & 1) != 0 },
-        ctrl_down: st.processor.is_mod_down(LogicalKey::LCtrl)
-            || st.processor.is_mod_down(LogicalKey::RCtrl),
-        alt_down: st.processor.is_mod_down(LogicalKey::LAlt)
-            || st.processor.is_mod_down(LogicalKey::RAlt),
-        meta_down: st.processor.is_mod_down(LogicalKey::LMeta)
-            || st.processor.is_mod_down(LogicalKey::RMeta),
-    };
+    let shift_down = is_live_shift_down(st);
+    let caps_lock_on = unsafe { (GetKeyState(VK_CAPITAL as i32) & 1) != 0 };
+    let ctrl_down =
+        st.processor.is_mod_down(LogicalKey::LCtrl) || st.processor.is_mod_down(LogicalKey::RCtrl);
+    let alt_down =
+        st.processor.is_mod_down(LogicalKey::LAlt) || st.processor.is_mod_down(LogicalKey::RAlt);
+    let meta_down =
+        st.processor.is_mod_down(LogicalKey::LMeta) || st.processor.is_mod_down(LogicalKey::RMeta);
 
-    let target_allowed = if press && !key_input.key.is_modifier() {
+    let base_key = map_win_vk(vk);
+    let target_allowed = if press && !base_key.is_modifier() {
         validate_target(st)
     } else {
         true
+    };
+    let mapped_key = if press
+        && target_allowed
+        && !ctrl_down
+        && !alt_down
+        && !meta_down
+        && (matches!(
+            base_key,
+            LogicalKey::Punctuation(_)
+                | LogicalKey::LeftBracket
+                | LogicalKey::RightBracket
+                | LogicalKey::Other(_)
+        ) || (matches!(base_key, LogicalKey::Digit(_)) && shift_down))
+    {
+        resolve_windows_non_us_printable(vk, kb.scanCode, shift_down, caps_lock_on, st.layout)
+            .unwrap_or(base_key)
+    } else {
+        base_key
+    };
+
+    let key_input = KeyInput {
+        key: mapped_key,
+        raw_code: vk,
+        pressed: press,
+        shift_down,
+        caps_lock_on,
+        ctrl_down,
+        alt_down,
+        meta_down,
     };
     let opts = st.settings.current();
     let opts_gen = st.settings.generation();
@@ -1020,11 +1144,12 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
         None
     };
 
-    let action = st.processor.handle_key_at_with_encoding(
+    let action = st.processor.handle_key_at_with_encoding_and_nfd(
         key_input,
         &opts,
         opts_gen,
         st.effective_encoding,
+        st.nfd_backspace_mode,
         target_allowed,
         now_ms,
         now_dt,
@@ -1134,8 +1259,10 @@ fn validate_target(st: &mut WinHookState) -> bool {
         || cur_gen != st.last_opts_gen_for_target
     {
         let fg_changed = fg != st.foreground;
+        let focus_changed = f != st.focus;
         let pid_changed = fp != st.target_pid;
-        if fg_changed || f != st.focus || hkl != st.layout || pid_changed {
+        let target_identity_changed = fg_changed || focus_changed || pid_changed;
+        if target_identity_changed || hkl != st.layout {
             st.processor.reset_word();
         }
         st.foreground = fg;
@@ -1250,6 +1377,8 @@ fn validate_target(st: &mut WinHookState) -> bool {
         } else {
             opts.encoding
         };
+        st.nfd_backspace_mode =
+            classify_windows_nfd_backspace_mode(&cls, st.target_app_id.as_deref());
         st.delivery_mode = if st.base_allowed {
             resolve_windows_delivery_mode_for_target(
                 st.target_app_id.as_deref(),
@@ -1282,14 +1411,18 @@ fn validate_target(st: &mut WinHookState) -> bool {
                         )
                     }
                 };
-            st.password_monitor.on_target_switch(
-                now_ms,
-                st.root_hwnd as usize as u64,
-                f as usize as u64,
-                pid,
-                fp,
-                in_scope,
-            );
+            let root_u64 = st.root_hwnd as usize as u64;
+            let focus_u64 = f as usize as u64;
+            // Ordinary settings edits (e.g., toggling V/E) must NOT wipe a confirmed password
+            // verdict for an unchanged target and scope.
+            if target_identity_changed
+                || !st
+                    .password_monitor
+                    .is_tracking(root_u64, focus_u64, fp, in_scope)
+            {
+                st.password_monitor
+                    .on_target_switch(now_ms, root_u64, focus_u64, pid, fp, in_scope);
+            }
         }
     }
     if !st.base_allowed {
@@ -1316,6 +1449,30 @@ fn validate_target(st: &mut WinHookState) -> bool {
         return false;
     }
     true
+}
+
+/// Classify how a Windows editor handles Backspace on decomposed Unicode NFD clusters:
+/// classic Win32 Edit/RichEdit, WinForms Edit, Scintilla, MS Word, and consoles delete 1 scalar
+/// per Backspace, whereas browsers/Electron/WebView2 delete 1 extended grapheme cluster.
+fn classify_windows_nfd_backspace_mode(
+    focus_class: &str,
+    exe_name: Option<&str>,
+) -> NfdBackspaceMode {
+    if is_classic_edit_class(focus_class)
+        || focus_class.starts_with("WindowsForms10.EDIT.")
+        || focus_class.eq_ignore_ascii_case("Scintilla")
+    {
+        return NfdBackspaceMode::UnicodeScalar;
+    }
+    if let Some(exe) = exe_name
+        && matches!(
+            exe.to_ascii_lowercase().as_str(),
+            "winword.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe" | "conhost.exe"
+        )
+    {
+        return NfdBackspaceMode::UnicodeScalar;
+    }
+    NfdBackspaceMode::GraphemeCluster
 }
 
 fn is_live_classic_password_now(st: &WinHookState) -> bool {
@@ -1368,8 +1525,11 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) -> 
             && !insert_text.is_ascii());
 
     // Stage clipboard BEFORE releasing Shift and BEFORE final focus/password verification, because
-    // clipboard staging can retry/sleep briefly while competing apps hold the clipboard.
+    // clipboard staging runs off-hook with a strict timeout. If focus or password state changed in
+    // the meantime, immediately abort the staged paste before sending any Backspace/Ctrl+V keys.
+    let mut staged_clipboard = false;
     let seq = if use_clipboard && stage_clipboard_for_paste_with_ansi(&insert_text, raw_legacy) {
+        staged_clipboard = true;
         let use_shift_insert = st.target_app_id.as_deref().is_some_and(|exe| {
             matches!(
                 exe,
@@ -1405,6 +1565,9 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) -> 
     };
 
     if !verify_focus_unchanged(st) || is_password_bypass_active_now(st) {
+        if staged_clipboard {
+            abort_staged_clipboard_now();
+        }
         return InjectOutcome::AbortedBeforeSend;
     }
 
@@ -1426,6 +1589,9 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) -> 
 
     let mut send_failed = false;
     if !seq.is_empty() && send_inputs(&seq) != seq.len() as u32 {
+        if staged_clipboard {
+            abort_staged_clipboard_now();
+        }
         st.processor.reset_word();
         (st.sink)(HookEvent::InjectionFailed);
         send_failed = true;

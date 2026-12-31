@@ -97,7 +97,7 @@ fn target_guards_distinguish_layout_from_ime_composition_and_enforce_three_value
     );
 
     let mut unverifiable = safe_target(0);
-    unverifiable.continuity_verifiable = false;
+    unverifiable.continuity = seamora_host_policy::target::ContinuityConfidence::Unverifiable;
     assert_eq!(
         evaluate_voice_target(&unverifiable),
         TargetDecision::Unknown(UnknownReason::ContinuityUnverifiable)

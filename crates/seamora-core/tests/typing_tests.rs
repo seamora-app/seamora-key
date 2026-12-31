@@ -1916,3 +1916,41 @@ fn shipped_defaults_telex_w_behavior() {
     assert_eq!(sim("nhw"), "như");
     assert_eq!(sim("tw"), "tư");
 }
+
+#[test]
+fn english_backspace_rebases_raw_and_full_raw_after_repeat_undo() {
+    let defaults = seamora_core::settings::Options::defaults();
+    let opts = defaults.as_typing_options();
+
+    // 1. pass -> Space -> BS -> BS
+    let mut e = Engine::new();
+    for ch in "pass".chars() {
+        e.push(ch, &opts);
+    }
+    assert_eq!(e.word(), "pas");
+    let boundary = e.commit_boundary(' ', &opts);
+    assert_eq!(boundary, Some(Edit::new(0, "s")));
+    e.backspace(); // back across space into "pass"
+    assert_eq!(e.word(), "pass");
+    e.backspace(); // deletes trailing 's' -> "pas" (must NOT shrink to "pa")
+    assert_eq!(e.word(), "pas");
+    assert_eq!(e.push('t', &opts), "past");
+
+    // 2. password -> BS -> "passwor" (must NOT shrink to "paswor")
+    let mut e2 = Engine::new();
+    for ch in "password".chars() {
+        e2.push(ch, &opts);
+    }
+    assert_eq!(e2.word(), "password");
+    e2.backspace();
+    assert_eq!(e2.word(), "passwor");
+
+    // 3. pasw (typed p-a-s-s-w) -> BS -> "pas" (must NOT grow to "pass")
+    let mut e3 = Engine::new();
+    for ch in "passw".chars() {
+        e3.push(ch, &opts);
+    }
+    assert_eq!(e3.word(), "pasw");
+    e3.backspace();
+    assert_eq!(e3.word(), "pas");
+}

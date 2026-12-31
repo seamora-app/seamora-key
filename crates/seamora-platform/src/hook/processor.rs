@@ -6,6 +6,44 @@ use seamora_core::model::{DateTimeSnapshot, expand_shortcut_value};
 use seamora_core::settings::Options;
 use seamora_core::viet::{Edit, InputMethod};
 use seamora_input_os::{EventMarkerKind, VoiceResetSignal};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// How the active target editor handles a single Backspace key on decomposed Unicode NFD clusters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NfdBackspaceMode {
+    /// 1 Backspace deletes 1 extended grapheme cluster (macOS default; Chromium/Firefox/Electron).
+    #[default]
+    GraphemeCluster,
+    /// 1 Backspace deletes 1 Unicode scalar / combining mark (Win32 Edit, RichEdit, Word, Scintilla).
+    UnicodeScalar,
+}
+
+/// Compute the minimal editor replacement edit for `old_text -> new_text` respecting how the
+/// active editor deletes decomposed Unicode NFD combining-mark clusters.
+pub fn edit_for_encoding(
+    old_text: &str,
+    new_text: &str,
+    encoding: Charset,
+    nfd_mode: NfdBackspaceMode,
+) -> Edit {
+    if encoding != Charset::UnicodeNfd || nfd_mode == NfdBackspaceMode::UnicodeScalar {
+        return Edit::between(old_text, new_text);
+    }
+    // Pure suffix append (e.g. `a` -> `a\u{0301}`) needs 0 Backspaces in all editors.
+    if let Some(suffix) = new_text.strip_prefix(old_text) {
+        return Edit::new(0, suffix);
+    }
+    let old_g: Vec<&str> = old_text.graphemes(true).collect();
+    let new_g: Vec<&str> = new_text.graphemes(true).collect();
+    let mut k = 0;
+    while k < old_g.len() && k < new_g.len() && old_g[k] == new_g[k] {
+        k += 1;
+    }
+    Edit {
+        delete: old_g.len() - k,
+        insert: new_g[k..].concat(),
+    }
+}
 
 /// Maximum press-to-release duration (ms) for a Caps Lock tap to toggle VN/EN mode (P1.2).
 pub const CAPS_TAP_THRESHOLD_MS: u64 = 280;
@@ -57,6 +95,8 @@ pub enum LogicalKey {
     LeftBracket,  // '[' / '{'
     RightBracket, // ']' / '}'
     Punctuation(PunctKey),
+    /// Layout-translated printable punctuation/symbol character (e.g. UK `£`/`"`/`@`, Dvorak punctuation).
+    PunctChar(char),
     Space,
     Enter,
     Tab,
@@ -162,6 +202,7 @@ fn boundary_action(
             let ch = p.to_char(shift);
             Some((ch, TrailingAction::Char(ch)))
         }
+        LogicalKey::PunctChar(ch) => Some((ch, TrailingAction::Char(ch))),
         LogicalKey::LeftBracket if method != InputMethod::Telex => {
             let ch = if shift { '{' } else { '[' };
             Some((ch, TrailingAction::Char(ch)))
@@ -485,6 +526,32 @@ impl HookProcessor {
         now_ms: u64,
         now_dt: Option<DateTimeSnapshot>,
     ) -> HookAction {
+        self.handle_key_at_with_encoding_and_nfd(
+            input,
+            options,
+            options_gen,
+            encoding,
+            NfdBackspaceMode::GraphemeCluster,
+            target_allowed,
+            now_ms,
+            now_dt,
+        )
+    }
+
+    /// Process a single normalized keyboard event with explicit effective output `encoding` and
+    /// target editor `nfd_mode` (grapheme-cluster vs scalar Backspace semantics for `UnicodeNfd`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_key_at_with_encoding_and_nfd(
+        &mut self,
+        input: KeyInput,
+        options: &Options,
+        options_gen: u64,
+        encoding: Charset,
+        nfd_mode: NfdBackspaceMode,
+        target_allowed: bool,
+        now_ms: u64,
+        now_dt: Option<DateTimeSnapshot>,
+    ) -> HookAction {
         self.consume_pending_voice_reset();
 
         if self.last_options_gen != options_gen || self.last_encoding != Some(encoding) {
@@ -650,7 +717,7 @@ impl HookProcessor {
                     {
                         let expanded_nfc = expand_shortcut_value(&trigger, template, now_dt);
                         let target_enc = converter::encode_for_typing(&expanded_nfc, encoding);
-                        let edit = Edit::between(&trigger, &target_enc);
+                        let edit = edit_for_encoding(&trigger, &target_enc, encoding, nfd_mode);
                         if edit.delete > 0 || !edit.insert.is_empty() {
                             self.consumed.insert(input.raw_code);
                             return HookAction::Inject { edit, trailing };
@@ -694,20 +761,19 @@ impl HookProcessor {
                 self.emitted_word.clear();
                 return HookAction::PassThrough;
             }
-            if encoding == Charset::UnicodeNfc {
-                self.engine.backspace();
-                self.emitted_word = self.engine.word().to_string();
-                return HookAction::PassThrough;
-            }
             let was_empty = self.engine.word().is_empty();
             let old_emitted = self.emitted_word.clone();
             self.engine.backspace();
-            let new_encoded = converter::encode_for_typing(self.engine.word(), encoding);
+            let new_encoded = if encoding == Charset::UnicodeNfc {
+                self.engine.word().to_string()
+            } else {
+                converter::encode_for_typing(self.engine.word(), encoding)
+            };
             if was_empty {
                 self.emitted_word = new_encoded;
                 return HookAction::PassThrough;
             }
-            let edit = Edit::between(&old_emitted, &new_encoded);
+            let edit = edit_for_encoding(&old_emitted, &new_encoded, encoding, nfd_mode);
             self.emitted_word = new_encoded;
             if edit.delete == 1 && edit.insert.is_empty() {
                 return HookAction::PassThrough;
@@ -735,7 +801,7 @@ impl HookProcessor {
                         nfc_restore
                     } else {
                         let target_enc = converter::encode_for_typing(self.engine.word(), encoding);
-                        let edit = Edit::between(&old_emitted, &target_enc);
+                        let edit = edit_for_encoding(&old_emitted, &target_enc, encoding, nfd_mode);
                         self.emitted_word = target_enc;
                         edit
                     };
@@ -767,7 +833,7 @@ impl HookProcessor {
                 } else {
                     let fixed_nfc = apply_edit_to_str(&old_nfc, &nfc_edit);
                     let target_enc = converter::encode_for_typing(&fixed_nfc, encoding);
-                    Edit::between(&old_emitted, &target_enc)
+                    edit_for_encoding(&old_emitted, &target_enc, encoding, nfd_mode)
                 };
                 if edit.delete == 0 && edit.insert.is_empty() {
                     return HookAction::PassThrough;
@@ -834,7 +900,7 @@ impl HookProcessor {
             return HookAction::PassThrough;
         }
 
-        let edit = Edit::between(&old_emitted, &next_encoded);
+        let edit = edit_for_encoding(&old_emitted, &next_encoded, encoding, nfd_mode);
         self.emitted_word = next_encoded;
         self.consumed.insert(input.raw_code);
         if edit.delete == 0 && edit.insert.is_empty() {

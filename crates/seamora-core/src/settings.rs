@@ -510,7 +510,60 @@ fn get_ci<'a>(map: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+fn backup_unreadable_file(path: &Path) -> io::Result<()> {
+    let Some(file_name) = path.file_name() else {
+        return Ok(());
+    };
+    let damaged_bytes = fs::read(path)?;
+    // Preserve distinct damaged versions up to 16 slots rather than silently skipping when an
+    // older `.corrupt.bak` already exists.
+    for slot in 0u32..16 {
+        let mut backup_name = file_name.to_os_string();
+        if slot == 0 {
+            backup_name.push(".corrupt.bak");
+        } else {
+            backup_name.push(format!(".corrupt.{}.bak", slot + 1));
+        }
+        let backup_path = path.with_file_name(backup_name);
+        if !backup_path.exists() {
+            return fs::write(&backup_path, &damaged_bytes);
+        }
+        if fs::read(&backup_path).is_ok_and(|existing| existing == damaged_bytes) {
+            return Ok(());
+        }
+    }
+    let mut overflow_name = file_name.to_os_string();
+    overflow_name.push(".corrupt.latest.bak");
+    fs::write(path.with_file_name(overflow_name), &damaged_bytes)
+}
+
+fn read_text_or_backup_unreadable(path: &Path) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            if err.kind() == io::ErrorKind::InvalidData && path.exists() {
+                let _ = backup_unreadable_file(path);
+            }
+            None
+        }
+    }
+}
+
+fn ensure_backup_if_unreadable(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        match fs::read_to_string(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                backup_unreadable_file(path)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    ensure_backup_if_unreadable(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -550,7 +603,7 @@ impl SettingsStore {
         let excluded_apps_file = config_dir.join("excluded_apps.ini");
         let app_profiles_file = config_dir.join("app_profiles.ini");
         let user_english_file = config_dir.join("user_english.txt");
-        let loaded_modes = fs::read_to_string(&app_modes_file)
+        let loaded_modes = read_text_or_backup_unreadable(&app_modes_file)
             .map(|t| SmartSwitchMap::parse_ini(&t))
             .unwrap_or_default();
         let store = Self {
@@ -727,6 +780,46 @@ impl SettingsStore {
         reloaded
     }
 
+    pub fn restore_shortcuts_only(&self) -> Arc<Options> {
+        let map = self.load_shortcuts_file();
+        let mut g = self.inner.write().unwrap();
+        let next = Arc::new(g.current.with_shortcuts(map.clone()));
+        g.current = Arc::clone(&next);
+        g.persisted = Arc::new(g.persisted.with_shortcuts(map));
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        next
+    }
+
+    pub fn restore_excluded_apps_only(&self) -> Arc<Options> {
+        let excluded = self.load_excluded_apps_file();
+        let mut g = self.inner.write().unwrap();
+        let next = Arc::new(g.current.with_excluded_apps(excluded.clone()));
+        g.current = Arc::clone(&next);
+        g.persisted = Arc::new(g.persisted.with_excluded_apps(excluded));
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        next
+    }
+
+    pub fn restore_app_profiles_only(&self) -> Arc<Options> {
+        let profiles = self.load_app_profiles_file();
+        let mut g = self.inner.write().unwrap();
+        let next = Arc::new(g.current.with_app_profiles(profiles.clone()));
+        g.current = Arc::clone(&next);
+        g.persisted = Arc::new(g.persisted.with_app_profiles(profiles));
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        next
+    }
+
+    pub fn restore_user_english_only(&self) -> Arc<Options> {
+        let dict = self.load_user_english_file();
+        let mut g = self.inner.write().unwrap();
+        let next = Arc::new(g.current.with_user_english(dict.clone()));
+        g.current = Arc::clone(&next);
+        g.persisted = Arc::new(g.persisted.with_user_english(dict));
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        next
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let s = self.current();
         self.startup
@@ -743,9 +836,9 @@ impl SettingsStore {
     pub fn save_shortcuts_only(&self, map: ShortcutMap) -> io::Result<Arc<Options>> {
         self.save_shortcuts_file(&map)?;
         let mut g = self.inner.write().unwrap();
-        let next = Arc::new(g.current.with_shortcuts(map));
+        let next = Arc::new(g.current.with_shortcuts(map.clone()));
         g.current = Arc::clone(&next);
-        g.persisted = Arc::clone(&next);
+        g.persisted = Arc::new(g.persisted.with_shortcuts(map));
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(next)
     }
@@ -812,9 +905,9 @@ impl SettingsStore {
             let _ = self.save_shortcuts_file(&map);
             return map;
         }
-        match fs::read_to_string(&self.shortcuts_file) {
-            Ok(text) => parse_shortcuts_text(&text),
-            Err(_) => default_shortcuts(),
+        match read_text_or_backup_unreadable(&self.shortcuts_file) {
+            Some(text) => parse_shortcuts_text(&text),
+            None => default_shortcuts(),
         }
     }
 
@@ -839,9 +932,9 @@ impl SettingsStore {
         if !self.excluded_apps_file.exists() {
             return ExcludedApps::new();
         }
-        match fs::read_to_string(&self.excluded_apps_file) {
-            Ok(text) => ExcludedApps::parse_text(&text),
-            Err(_) => ExcludedApps::new(),
+        match read_text_or_backup_unreadable(&self.excluded_apps_file) {
+            Some(text) => ExcludedApps::parse_text(&text),
+            None => ExcludedApps::new(),
         }
     }
 
@@ -853,9 +946,9 @@ impl SettingsStore {
         if !self.app_profiles_file.exists() {
             return AppProfileMap::new();
         }
-        match fs::read_to_string(&self.app_profiles_file) {
-            Ok(text) => AppProfileMap::parse_ini(&text),
-            Err(_) => AppProfileMap::new(),
+        match read_text_or_backup_unreadable(&self.app_profiles_file) {
+            Some(text) => AppProfileMap::parse_ini(&text),
+            None => AppProfileMap::new(),
         }
     }
 
@@ -867,9 +960,9 @@ impl SettingsStore {
         if !self.user_english_file.exists() {
             return UserDictionary::new();
         }
-        match fs::read_to_string(&self.user_english_file) {
-            Ok(text) => UserDictionary::parse_text(&text),
-            Err(_) => UserDictionary::new(),
+        match read_text_or_backup_unreadable(&self.user_english_file) {
+            Some(text) => UserDictionary::parse_text(&text),
+            None => UserDictionary::new(),
         }
     }
 
@@ -881,7 +974,7 @@ impl SettingsStore {
         let ini_exists = self.settings_file.exists();
         let first_run = !ini_exists && !self.shortcuts_file.exists();
         let mut d = HashMap::new();
-        if ini_exists && let Ok(text) = fs::read_to_string(&self.settings_file) {
+        if ini_exists && let Some(text) = read_text_or_backup_unreadable(&self.settings_file) {
             for line in text
                 .strip_prefix('\u{FEFF}')
                 .unwrap_or(&text)
@@ -1066,6 +1159,10 @@ impl SettingsStore {
         let existing = match fs::read_to_string(&self.settings_file) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                backup_unreadable_file(&self.settings_file)?;
+                String::new()
+            }
             Err(err) => return Err(err),
         };
         write_atomic(&self.settings_file, &merge_ini(&existing, &lines))
@@ -1087,7 +1184,14 @@ impl SettingsStore {
             }
             return self.write_ini(&persisted);
         }
-        let text = fs::read_to_string(&self.settings_file)?;
+        let text = match fs::read_to_string(&self.settings_file) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                backup_unreadable_file(&self.settings_file)?;
+                String::new()
+            }
+            Err(err) => return Err(err),
+        };
         let update = format!("{key_name}={}", format_bool(enabled));
         write_atomic(&self.settings_file, &merge_ini(&text, &[update]))
     }

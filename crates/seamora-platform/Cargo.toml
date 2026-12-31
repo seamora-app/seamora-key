@@ -11,6 +11,7 @@ seamora-core.workspace = true
 seamora-host-policy = { path = "../seamora-host-policy" }
 seamora-input-os = { path = "../seamora-input-os" }
 global-hotkey.workspace = true
+unicode-segmentation.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
@@ -18,7 +19,7 @@ objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSArray", "NSData", "NSNotification", "NSObject", "NSString", "NSUserDefaults"] }
 objc2-core-foundation = { workspace = true, features = ["CFArray", "CFBase", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString"] }
 objc2-core-graphics = { workspace = true, features = ["CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation"] }
-objc2-app-kit = { workspace = true, features = ["NSApplication", "NSMenu", "NSMenuItem", "NSPasteboard", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -30,6 +31,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",

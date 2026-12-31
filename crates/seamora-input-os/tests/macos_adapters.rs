@@ -426,13 +426,13 @@ fn target_provider_invariants_and_pending_epoch() {
         assert!(snap.process.is_none());
         assert!(snap.window.is_none());
         assert!(snap.focus.is_none());
-        assert!(!snap.continuity_verifiable);
+        assert!(!snap.continuity.is_verifiable());
     } else {
         assert!(snap.security.accessibility_granted);
         if let Some(ref w) = snap.window {
             assert!(w.tab_or_document_token.is_none());
         }
-        if snap.continuity_verifiable {
+        if snap.continuity.is_verifiable() {
             assert!(
                 snap.process
                     .as_ref()

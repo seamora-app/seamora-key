@@ -288,25 +288,6 @@ impl Engine {
                 }
             };
 
-            if restored_english {
-                raw_meta_snap = linear_meta(raw_text.chars().count());
-                full_raw_meta_snap = linear_meta(full_raw_text.chars().count());
-            } else if !expanded_shortcut
-                && options.quick_start_consonant
-                && quick_start_expanded(&old_word, &fixed_word)
-            {
-                for m in &mut raw_meta_snap {
-                    if m.owner >= 1 {
-                        m.owner += 1;
-                    }
-                }
-                for m in &mut full_raw_meta_snap {
-                    if m.owner >= 1 {
-                        m.owner += 1;
-                    }
-                }
-            }
-
             let edit = if fixed_word != self.st.word {
                 let e = Edit::between(&self.st.word, &fixed_word);
                 self.st.word = fixed_word;
@@ -315,21 +296,46 @@ impl Engine {
                 None
             };
 
+            let is_english = self.st.english_word || restored_english;
+            let (raw_snap, full_raw_snap, had_repeat_undo_snap) = if is_english {
+                let meta = linear_meta(self.st.word.chars().count());
+                raw_meta_snap = meta.clone();
+                full_raw_meta_snap = meta;
+                (self.st.word.clone(), self.st.word.clone(), false)
+            } else {
+                if !expanded_shortcut
+                    && options.quick_start_consonant
+                    && quick_start_expanded(&old_word, &self.st.word)
+                {
+                    for m in &mut raw_meta_snap {
+                        if m.owner >= 1 {
+                            m.owner += 1;
+                        }
+                    }
+                    for m in &mut full_raw_meta_snap {
+                        if m.owner >= 1 {
+                            m.owner += 1;
+                        }
+                    }
+                }
+                (raw_text, full_raw_text, self.st.had_repeat_undo)
+            };
+
             if matches!(delimiter, '\n' | '\t') {
                 self.history.clear();
             } else {
                 let snap = WordSnapshot {
                     word: self.st.word.clone(),
-                    raw: raw_text,
-                    full_raw: full_raw_text,
+                    raw: raw_snap,
+                    full_raw: full_raw_snap,
                     raw_meta: raw_meta_snap,
                     full_raw_meta: full_raw_meta_snap,
-                    literal: self.st.literal || restored_english || expanded_shortcut,
-                    english_word: self.st.english_word || restored_english,
+                    literal: self.st.literal || is_english || expanded_shortcut,
+                    english_word: is_english,
                     esc_restored: self.st.esc_restored,
                     shortcut_applied: self.st.shortcut_applied || expanded_shortcut,
                     just_undid: self.st.just_undid,
-                    had_repeat_undo: self.st.had_repeat_undo,
+                    had_repeat_undo: had_repeat_undo_snap,
                     had_space_commit: delimiter == ' ',
                     pre_transform_word: self.st.pre_transform_word.clone(),
                     last_transform_key: self.st.last_transform_key,
@@ -498,25 +504,20 @@ impl Engine {
             return;
         }
         if self.st.english_word {
-            // Once a word has reverted to English, Backspace stays in English mode until the whole word is erased.
-            self.st.raw.pop();
-            self.st.raw_meta.pop();
-            self.st.full_raw.pop();
-            self.st.full_raw_meta.pop();
-            if self.st.raw.is_empty() {
-                self.st.clear();
-                return;
-            }
+            // Once a word has reverted to English, Backspace deletes 1 visible literal character
+            // and rebases `raw` / `full_raw` 1:1 onto the displayed text so engine & screen stay
+            // synchronized even after repeat-key undo restoration (`pass`, `password`, `pasw`).
+            let meta = linear_meta(new_len);
+            self.st.raw = self.st.word.clone();
+            self.st.full_raw = self.st.word.clone();
+            self.st.raw_meta = meta.clone();
+            self.st.full_raw_meta = meta;
             self.st.literal = true;
             self.st.shortcut_applied = false;
             self.st.just_undid = false;
+            self.st.had_repeat_undo = false;
             self.st.pre_transform_word = None;
             self.st.last_transform_key = None;
-            self.st.word = if self.st.had_repeat_undo {
-                english::choose_english_restore(&self.st.raw, &self.st.full_raw).to_string()
-            } else {
-                self.st.raw.clone()
-            };
         } else if was_shortcut {
             // Editing characters inside an already-expanded shortcut (e.g. "Việt Nam" -> "Việt Na")
             // detaches it from its short trigger so Esc will not replace the edited text with the trigger.

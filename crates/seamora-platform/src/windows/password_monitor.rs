@@ -6,28 +6,26 @@
 //!   classic-only usage):
 //!   1. **WinEvent Focus Listener thread**: subscribes to `EVENT_OBJECT_FOCUS` only, filters in
 //!      O(1) by `GetAncestor(hwnd, GA_ROOT) == active_root_hwnd` (covering multi-PID WebView2 and
-//!      UWP child windows without noisy desktop-wide probing), and posts trailing-coalesced focus
-//!      timestamps into a lossless mailbox.
+//!      UWP child windows without noisy desktop-wide probing), advances `probe_epoch` under the
+//!      mailbox lock, and posts trailing-coalesced focus timestamps into [`PasswordMonitorCore`].
 //!   2. **MTA UIA Worker thread**: owns [`WindowsPasswordProbe`] + [`PasswordGuardState`],
-//!      drains the latest state from the lossless mailbox (never losing `TargetSwitch` or
-//!      `SessionResume` on burst overflow), probes with 200 ms timeouts, guards post-probe
-//!      publication against stale epochs / `shutdown`, and publishes lock-free verdicts into
-//!      [`AtomicPasswordDecision`] for `WH_KEYBOARD_LL`.
+//!      drains the latest state from [`PasswordMonitorCore`], probes with 200 ms timeouts, and
+//!      validates `probe_epoch` + mailbox emptiness BEFORE mutating guard state or publishing
+//!      decisions for `WH_KEYBOARD_LL`.
 //! - `WH_KEYBOARD_LL` NEVER calls COM/UIA synchronously and NEVER waits on UIA probes or thread
 //!   joins.
 
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use seamora_host_policy::MonotonicTime;
 use seamora_host_policy::password_guard::{
-    AtomicPasswordDecision, FieldPasswordClass, KeyboardPasswordDecision, NavigationTrigger,
-    PasswordGuardState, ProbeResultEffect, ProbeSchedule, STICKY_PASSWORD_MS,
-    TRANSITION_PASS_THROUGH_MS,
+    KeyboardPasswordDecision, NavigationTrigger, PasswordGuardState, PasswordMonitorCore,
+    ProbeResultEffect, ProbeSchedule, TargetSwitchCmd,
 };
 use seamora_input_os::windows::password_probe::WindowsPasswordProbe;
 use windows_sys::Win32::Foundation::HWND;
@@ -45,38 +43,11 @@ use crate::traits::{HookEvent, HookEventSink};
 /// Trailing debounce interval for bursts of `EVENT_OBJECT_FOCUS` inside the active window tree.
 const FOCUS_EVENT_COALESCE_MS: u64 = 15;
 
-#[derive(Debug, Default)]
-struct MonitorMailbox {
-    pending_session_resume: bool,
-    pending_target: Option<TargetSnapshotCmd>,
-    pending_nav: Option<(u64, NavigationTrigger)>,
-    pending_focus_event: Option<(u64, u64)>, // (now_ms, root_hwnd)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TargetSnapshotCmd {
-    now_ms: u64,
-    root_hwnd: u64,
-    focus_hwnd: u64,
-    fg_pid: u32,
-    focus_pid: u32,
-    in_scope: bool,
-}
-
 struct MonitorShared {
-    decision: AtomicPasswordDecision,
-    target_epoch: AtomicU64,
-    shutdown: AtomicBool,
-    active_root_hwnd: AtomicUsize,
-    active_in_scope: AtomicBool,
-    backed_off_pid: AtomicU32,
-    backed_off_until_ms: AtomicU64,
-    uia_confirmed: AtomicBool,
+    core: PasswordMonitorCore,
     live_classic_pw: AtomicBool,
     reported_password: AtomicBool,
     listener_tid: AtomicU32,
-    /// Strictly a tiny POD mailbox — NEVER held across UIA/COM calls or sleeps.
-    mailbox: Mutex<MonitorMailbox>,
     wake_tx: mpsc::SyncSender<()>,
     sink: HookEventSink,
 }
@@ -84,23 +55,6 @@ struct MonitorShared {
 impl MonitorShared {
     fn wake(&self) {
         let _ = self.wake_tx.try_send(());
-    }
-
-    fn is_pid_backed_off_now(&self, pid: u32, now_ms: u64) -> bool {
-        pid != 0
-            && self.backed_off_pid.load(Ordering::Acquire) == pid
-            && now_ms < self.backed_off_until_ms.load(Ordering::Acquire)
-    }
-
-    fn publish_backoff(&self, pid: u32, until: Option<MonotonicTime>) {
-        if let Some(deadline) = until {
-            self.backed_off_until_ms
-                .store(deadline.as_millis(), Ordering::Release);
-            self.backed_off_pid.store(pid, Ordering::Release);
-        } else if self.backed_off_pid.load(Ordering::Acquire) == pid {
-            self.backed_off_pid.store(0, Ordering::Release);
-            self.backed_off_until_ms.store(0, Ordering::Release);
-        }
     }
 
     fn publish_reported_password(&self, active: bool) {
@@ -152,7 +106,7 @@ impl PasswordMonitor {
             return KeyboardPasswordDecision::Allow;
         };
         shared
-            .decision
+            .core
             .load_decision(MonotonicTime::from_millis(now_ms), root_hwnd, focus_hwnd)
     }
 
@@ -163,14 +117,29 @@ impl PasswordMonitor {
             shared
                 .live_classic_pw
                 .store(live_classic_password, Ordering::Release);
-            let active = live_classic_password
-                || (self.cur_in_scope && shared.uia_confirmed.load(Ordering::Acquire));
+            let active =
+                live_classic_password || (self.cur_in_scope && shared.core.is_uia_confirmed());
             shared.publish_reported_password(active);
             self.last_local_reported = active;
         } else if live_classic_password != self.last_local_reported {
             self.last_local_reported = live_classic_password;
             (self.sink)(HookEvent::PasswordFieldChanged(live_classic_password));
         }
+    }
+
+    /// Return whether the monitor is already actively tracking this exact target and scope.
+    pub fn is_tracking(
+        &self,
+        root_hwnd: u64,
+        focus_hwnd: u64,
+        focus_pid: u32,
+        in_scope: bool,
+    ) -> bool {
+        self.cur_root_hwnd == root_hwnd
+            && self.cur_focus_hwnd == focus_hwnd
+            && self.cur_pid == focus_pid
+            && self.cur_in_scope == in_scope
+            && (!in_scope || self.shared.is_some())
     }
 
     /// Notify monitor of a foreground/focus HWND, PID, or detection-scope transition.
@@ -190,23 +159,14 @@ impl PasswordMonitor {
 
         if !in_scope || root_hwnd == 0 {
             if let Some(shared) = &self.shared {
-                shared.target_epoch.fetch_add(1, Ordering::AcqRel);
-                shared.decision.store_allow();
-                shared.uia_confirmed.store(false, Ordering::Release);
-                shared.active_root_hwnd.store(0, Ordering::Release);
-                shared.active_in_scope.store(false, Ordering::Release);
-                if let Ok(mut mb) = shared.mailbox.lock() {
-                    mb.pending_target = Some(TargetSnapshotCmd {
-                        now_ms,
-                        root_hwnd,
-                        focus_hwnd,
-                        fg_pid,
-                        focus_pid,
-                        in_scope: false,
-                    });
-                    mb.pending_nav = None;
-                    mb.pending_focus_event = None;
-                }
+                shared.core.post_target_switch(TargetSwitchCmd {
+                    now_ms,
+                    root_hwnd,
+                    focus_hwnd,
+                    fg_pid,
+                    focus_pid,
+                    in_scope: false,
+                });
                 shared.wake();
             }
             return;
@@ -220,34 +180,14 @@ impl PasswordMonitor {
             return;
         };
 
-        shared.target_epoch.fetch_add(1, Ordering::AcqRel);
-        shared.uia_confirmed.store(false, Ordering::Release);
-        if !shared.is_pid_backed_off_now(focus_pid, now_ms) {
-            shared.decision.store_transition(
-                root_hwnd,
-                focus_hwnd,
-                MonotonicTime::from_millis(now_ms.saturating_add(TRANSITION_PASS_THROUGH_MS)),
-            );
-        } else {
-            shared.decision.store_allow();
-        }
-        shared
-            .active_root_hwnd
-            .store(root_hwnd as usize, Ordering::Release);
-        shared.active_in_scope.store(true, Ordering::Release);
-
-        if let Ok(mut mb) = shared.mailbox.lock() {
-            mb.pending_target = Some(TargetSnapshotCmd {
-                now_ms,
-                root_hwnd,
-                focus_hwnd,
-                fg_pid,
-                focus_pid,
-                in_scope: true,
-            });
-            mb.pending_nav = None;
-            mb.pending_focus_event = None;
-        }
+        shared.core.post_target_switch(TargetSwitchCmd {
+            now_ms,
+            root_hwnd,
+            focus_hwnd,
+            fg_pid,
+            focus_pid,
+            in_scope: true,
+        });
         shared.wake();
     }
 
@@ -259,39 +199,13 @@ impl PasswordMonitor {
         let Some(shared) = &self.shared else {
             return;
         };
-        if shared.is_pid_backed_off_now(self.cur_pid, now_ms) {
+        if shared.core.is_pid_backed_off_now(self.cur_pid, now_ms) {
             return;
         }
 
-        // Immediately reflect sticky Password or bounded <= 35ms pass-through lock-free before
-        // the worker wakes up (never arm transition bypass on Enter).
-        if matches!(trigger, NavigationTrigger::Tab | NavigationTrigger::Click) {
-            let cur = shared.decision.load_decision(
-                MonotonicTime::from_millis(now_ms),
-                self.cur_root_hwnd,
-                self.cur_focus_hwnd,
-            );
-            if cur.is_confirmed_password() {
-                shared.decision.store_sticky(
-                    self.cur_root_hwnd,
-                    self.cur_focus_hwnd,
-                    MonotonicTime::from_millis(now_ms.saturating_add(STICKY_PASSWORD_MS)),
-                );
-            } else if matches!(
-                cur,
-                KeyboardPasswordDecision::Allow | KeyboardPasswordDecision::TransitionBypass
-            ) {
-                shared.decision.store_transition(
-                    self.cur_root_hwnd,
-                    self.cur_focus_hwnd,
-                    MonotonicTime::from_millis(now_ms.saturating_add(TRANSITION_PASS_THROUGH_MS)),
-                );
-            }
-        }
-
-        if let Ok(mut mb) = shared.mailbox.lock() {
-            mb.pending_nav = Some((now_ms, trigger));
-        }
+        shared
+            .core
+            .post_navigation(now_ms, self.cur_root_hwnd, self.cur_focus_hwnd, trigger);
         shared.wake();
     }
 
@@ -300,20 +214,9 @@ impl PasswordMonitor {
         self.cur_in_scope = false;
         self.cur_root_hwnd = 0;
         self.cur_focus_hwnd = 0;
+        self.cur_pid = 0;
         if let Some(shared) = &self.shared {
-            shared.target_epoch.fetch_add(1, Ordering::AcqRel);
-            shared.decision.store_allow();
-            shared.backed_off_pid.store(0, Ordering::Release);
-            shared.backed_off_until_ms.store(0, Ordering::Release);
-            shared.uia_confirmed.store(false, Ordering::Release);
-            shared.active_root_hwnd.store(0, Ordering::Release);
-            shared.active_in_scope.store(false, Ordering::Release);
-            if let Ok(mut mb) = shared.mailbox.lock() {
-                mb.pending_session_resume = true;
-                mb.pending_target = None;
-                mb.pending_nav = None;
-                mb.pending_focus_event = None;
-            }
+            shared.core.post_session_resume();
             shared.wake();
         }
         self.sync_password_ui_state(false);
@@ -324,15 +227,9 @@ impl PasswordMonitor {
         self.cur_in_scope = false;
         self.cur_root_hwnd = 0;
         self.cur_focus_hwnd = 0;
+        self.cur_pid = 0;
         if let Some(shared) = self.shared.take() {
-            shared.shutdown.store(true, Ordering::SeqCst);
-            shared.target_epoch.fetch_add(1, Ordering::SeqCst);
-            shared.decision.store_allow();
-            shared.backed_off_pid.store(0, Ordering::Release);
-            shared.backed_off_until_ms.store(0, Ordering::Release);
-            shared.uia_confirmed.store(false, Ordering::Release);
-            shared.active_in_scope.store(false, Ordering::Release);
-            shared.active_root_hwnd.store(0, Ordering::Release);
+            shared.core.post_shutdown();
             let tid = shared.listener_tid.load(Ordering::SeqCst);
             if tid != 0 {
                 unsafe {
@@ -349,18 +246,10 @@ impl PasswordMonitor {
     fn start_threads(&mut self) {
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         let shared = Arc::new(MonitorShared {
-            decision: AtomicPasswordDecision::new(),
-            target_epoch: AtomicU64::new(1),
-            shutdown: AtomicBool::new(false),
-            active_root_hwnd: AtomicUsize::new(0),
-            active_in_scope: AtomicBool::new(false),
-            backed_off_pid: AtomicU32::new(0),
-            backed_off_until_ms: AtomicU64::new(0),
-            uia_confirmed: AtomicBool::new(false),
+            core: PasswordMonitorCore::new(),
             live_classic_pw: AtomicBool::new(self.last_local_reported),
             reported_password: AtomicBool::new(self.last_local_reported),
             listener_tid: AtomicU32::new(0),
-            mailbox: Mutex::new(MonitorMailbox::default()),
             wake_tx,
             sink: Arc::clone(&self.sink),
         });
@@ -395,7 +284,7 @@ fn run_focus_listener(shared: Arc<MonitorShared>) {
     let tid = unsafe { GetCurrentThreadId() };
     shared.listener_tid.store(tid, Ordering::SeqCst);
 
-    if shared.shutdown.load(Ordering::SeqCst) {
+    if shared.core.is_shutdown() {
         return;
     }
 
@@ -416,7 +305,7 @@ fn run_focus_listener(shared: Arc<MonitorShared>) {
     };
 
     if !hook.is_null() {
-        while !shared.shutdown.load(Ordering::Acquire)
+        while !shared.core.is_shutdown()
             && unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0
         {
             unsafe {
@@ -453,27 +342,12 @@ unsafe extern "system" fn on_object_focus(
             let Some(shared) = guard.as_ref() else {
                 return;
             };
-            if shared.shutdown.load(Ordering::Acquire)
-                || !shared.active_in_scope.load(Ordering::Acquire)
-            {
-                return;
-            }
-            let active_root = shared.active_root_hwnd.load(Ordering::Acquire);
-            if active_root == 0 {
-                return;
-            }
             let anc = unsafe { GetAncestor(hwnd, GA_ROOT) };
             let root = if anc.is_null() { hwnd } else { anc };
-            if root as usize != active_root {
-                return;
-            }
-            // Trailing coalescing: always retain the newest focus timestamp in the lossless
-            // mailbox rather than dropping trailing events within 15 ms.
             let now_ms = unsafe { GetTickCount64() };
-            if let Ok(mut mb) = shared.mailbox.lock() {
-                mb.pending_focus_event = Some((now_ms, root as usize as u64));
+            if shared.core.post_focus_event(now_ms, root as usize as u64) {
+                shared.wake();
             }
-            shared.wake();
         });
     }));
 }
@@ -531,7 +405,7 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
     };
 
     loop {
-        if shared.shutdown.load(Ordering::Acquire) {
+        if shared.core.is_shutdown() {
             break;
         }
 
@@ -555,30 +429,26 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
             }
         }
 
-        if shared.shutdown.load(Ordering::Acquire) {
+        if shared.core.is_shutdown() {
             break;
         }
 
-        // Drain the lossless mailbox in one tiny lock scope (never held across UIA).
-        let drained = {
-            let Ok(mut mb) = shared.mailbox.lock() else {
-                break;
-            };
-            std::mem::take(&mut *mb)
+        // Drain the lossless mailbox along with its exact epoch in one tiny lock scope.
+        let Some((drained_epoch, drained)) = shared.core.drain_mailbox() else {
+            break;
         };
 
+        let mut drained_now_ms: Option<u64> = None;
         if drained.pending_session_resume {
             let now_ms = unsafe { GetTickCount64() };
             guard.on_session_resume();
             target.in_scope = false;
             target.root_hwnd = 0;
             target.focus_hwnd = 0;
+            target.focus_pid = 0;
             next_probe_at = None;
             retry_probe_at = None;
-            guard.publish_into(MonotonicTime::from_millis(now_ms), &shared.decision);
-            shared.uia_confirmed.store(false, Ordering::Release);
-            let active = shared.live_classic_pw.load(Ordering::Acquire);
-            shared.publish_reported_password(active);
+            drained_now_ms = Some(now_ms);
         }
 
         if let Some(tcmd) = drained.pending_target {
@@ -604,11 +474,7 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
                 &mut next_probe_at,
                 &mut retry_probe_at,
             );
-            guard.publish_into(now, &shared.decision);
-            shared.publish_backoff(tcmd.focus_pid, guard.pid_backoff_until(tcmd.focus_pid, now));
-            shared.uia_confirmed.store(false, Ordering::Release);
-            let active = shared.live_classic_pw.load(Ordering::Acquire);
-            shared.publish_reported_password(active);
+            drained_now_ms = Some(tcmd.now_ms);
         }
 
         if let Some((nav_ms, trigger)) = drained.pending_nav
@@ -623,7 +489,7 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
                 &mut next_probe_at,
                 &mut retry_probe_at,
             );
-            guard.publish_into(now, &shared.decision);
+            drained_now_ms = Some(nav_ms);
         }
 
         if let Some((ev_ms, ev_root)) = drained.pending_focus_event
@@ -639,7 +505,23 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
             } else {
                 apply_schedule(sched, ev_ms, true, &mut next_probe_at, &mut retry_probe_at);
             }
-            guard.publish_into(now, &shared.decision);
+            drained_now_ms = Some(ev_ms);
+        }
+
+        // Single generation-validated commit for all drained commands: if a newer hook or focus
+        // event arrived after `drain_mailbox()`, skip publication and loop immediately.
+        if let Some(pub_ms) = drained_now_ms {
+            if let Some(now_pw) = shared.core.commit_drained_if_current(
+                drained_epoch,
+                &guard,
+                MonotonicTime::from_millis(pub_ms),
+                target.focus_pid,
+            ) {
+                let active = now_pw || shared.live_classic_pw.load(Ordering::Acquire);
+                shared.publish_reported_password(active);
+            } else {
+                continue;
+            }
         }
 
         let Some(deadline) = next_probe_at else {
@@ -650,8 +532,8 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
             continue;
         }
 
-        // Snapshot target epoch BEFORE entering cross-process UIA RPC.
-        let probe_epoch = shared.target_epoch.load(Ordering::Acquire);
+        // Snapshot epoch BEFORE entering cross-process UIA RPC.
+        let probe_epoch = shared.core.probe_epoch();
         let probe_gen = guard.generation();
         next_probe_at = None;
 
@@ -662,16 +544,18 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
             target.focus_pid,
         );
 
-        // Discard stale results if shutdown or a target switch occurred mid-RPC.
-        if shared.shutdown.load(Ordering::Acquire)
-            || shared.target_epoch.load(Ordering::Acquire) != probe_epoch
-        {
+        // Quick unsynchronized bail-out if already superseded mid-RPC.
+        if shared.core.is_shutdown() || shared.core.probe_epoch() != probe_epoch {
             continue;
         }
 
+        // Synchronized generation-validated commit: verifies epoch & mailbox emptiness BEFORE
+        // mutating `guard` (verdict, latches, sticky state, PID backoff) or shared decisions.
         let done_ms = unsafe { GetTickCount64() };
         let done_now = MonotonicTime::from_millis(done_ms);
-        let effect = guard.on_probe_result(
+        let Some((effect, now_pw)) = shared.core.commit_probe_result_if_current(
+            probe_epoch,
+            &mut guard,
             done_now,
             probe_gen,
             target.root_hwnd,
@@ -679,7 +563,10 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
             target.focus_pid,
             outcome,
             elapsed_ms,
-        );
+        ) else {
+            continue;
+        };
+
         match effect {
             ProbeResultEffect::Settled => {
                 retry_probe_at = None;
@@ -693,20 +580,6 @@ fn run_uia_worker(shared: Arc<MonitorShared>, wake_rx: mpsc::Receiver<()>) {
             }
         }
 
-        // Re-check epoch/shutdown immediately before publishing shared state and UI events.
-        if shared.shutdown.load(Ordering::Acquire)
-            || shared.target_epoch.load(Ordering::Acquire) != probe_epoch
-        {
-            continue;
-        }
-
-        guard.publish_into(done_now, &shared.decision);
-        shared.publish_backoff(
-            target.focus_pid,
-            guard.pid_backoff_until(target.focus_pid, done_now),
-        );
-        let now_pw = guard.verdict() == FieldPasswordClass::Password;
-        shared.uia_confirmed.store(now_pw, Ordering::Release);
         let active = now_pw || shared.live_classic_pw.load(Ordering::Acquire);
         shared.publish_reported_password(active);
     }

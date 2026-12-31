@@ -49,8 +49,9 @@ pub fn safe_target(epoch: u64) -> TargetSnapshot {
             macos_latin_input_source: Some(true),
             keyboard_layout: KeyboardLayoutKind::Latin,
             ime_composition: ImeCompositionState::Inactive,
+            input_source_token: None,
         },
-        continuity_verifiable: true,
+        continuity: seamora_host_policy::target::ContinuityConfidence::VerifiedEditor,
         user_activity_epoch: epoch,
     }
 }

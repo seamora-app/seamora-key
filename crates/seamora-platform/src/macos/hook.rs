@@ -1,34 +1,42 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypeString, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceSessionDidBecomeActiveNotification,
+    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeString,
+    NSPasteboardWriting, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
 };
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use objc2_foundation::{NSNotification, NSObject, NSString};
+use objc2_foundation::{NSArray, NSData, NSNotification, NSObject, NSString};
 use seamora_core::settings::SettingsStore;
 use seamora_core::viet::Edit;
 use seamora_input_os::hook_port::VoiceHookPort;
 use seamora_input_os::macos::capture::native_key_event;
 use seamora_input_os::{MarkedEventDisposition, VoiceResetSignal, classify_macos_hook_event};
 
+use crate::clipboard_chain::{
+    ClipboardChainWorker, ClipboardOpError, DEFAULT_HOOK_STAGE_TIMEOUT, OwnershipProof,
+    RecoveryOwnership, StagePayload, TypingClipboardOps,
+};
 use crate::hook::processor::{HookAction, HookProcessor, KeyInput, LogicalKey, TrailingAction};
 use crate::logger::log_hook;
-use crate::macos::context::MacOsContextCache;
+use crate::macos::context::{MacOsContextCache, note_workspace_app_activated};
 use crate::macos::keymap::{
     self, FLAG_ALPHA_SHIFT, FLAG_ALTERNATE, FLAG_COMMAND, FLAG_CONTROL, FLAG_SHIFT, KVK_ANSI_V,
-    KVK_DELETE, KVK_RETURN, KVK_TAB,
+    KVK_DELETE, KVK_RETURN, KVK_TAB, NX_DEVICELALTKEYMASK, NX_DEVICELCMDKEYMASK,
+    NX_DEVICELCTLKEYMASK, NX_DEVICELSHIFTKEYMASK, NX_DEVICERALTKEYMASK, NX_DEVICERCMDKEYMASK,
+    NX_DEVICERCTLKEYMASK, NX_DEVICERSHIFTKEYMASK,
 };
 use crate::macos::permissions;
 use crate::time::current_local_datetime;
@@ -76,54 +84,410 @@ unsafe impl Send for SendableTapPort {}
 /// process the deletion before receiving Unicode characters.
 const GUARD_DELETE_PACE_US: u64 = 1_500;
 const CLIPBOARD_RESTORE_DELAY_MS: u64 = 85;
-const MAX_CLIPBOARD_BACKUP_BYTES: usize = 128 * 1024;
+const MAX_CLIPBOARD_BACKUP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLIPBOARD_ITEMS: usize = 64;
+const MAC_TX_MARKER_UTI: &str = "org.seamora.cakcak.typing-tx";
 
-struct ClipboardRestoreReq {
-    expected_change_count: isize,
-    previous_text: Option<String>,
+struct MacPasteboardItemSnap {
+    representations: Vec<(String, Vec<u8>)>,
 }
 
-fn schedule_clipboard_restore(expected_change_count: isize, previous_text: Option<String>) {
-    static TX: OnceLock<mpsc::Sender<ClipboardRestoreReq>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<ClipboardRestoreReq>();
-        let _ = thread::Builder::new()
-            .name("seamora-key macOS clipboard restore".to_string())
-            .spawn(move || {
-                while let Ok(mut pending) = rx.recv() {
-                    loop {
-                        match rx.recv_timeout(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS)) {
-                            Ok(newer) => {
-                                // Keep original user clipboard text across rapid consecutive pastes.
-                                pending = ClipboardRestoreReq {
-                                    expected_change_count: newer.expected_change_count,
-                                    previous_text: pending.previous_text.or(newer.previous_text),
-                                };
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                if let Some(prev) = pending.previous_text.take() {
-                                    let pb = NSPasteboard::generalPasteboard();
-                                    if pb.changeCount() == pending.expected_change_count {
-                                        pb.clearContents();
-                                        let ns = NSString::from_str(&prev);
-                                        let _ = pb.setString_forType(&ns, unsafe {
-                                            NSPasteboardTypeString
-                                        });
-                                    }
-                                }
-                                break;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        }
-                    }
-                }
+struct MacPasteboardSnapshot {
+    items: Vec<MacPasteboardItemSnap>,
+}
+
+fn is_unpreservable_macos_uti(uti: &str) -> bool {
+    uti == "com.apple.NSFilePromiseItemMetaData"
+        || uti == "NSFilesPromisePboardType"
+        || uti.starts_with("com.apple.pasteboard.promised-")
+        || uti == "dyn.ah62d4rv4gu8yc6durvwwa3xmrvw1gkdusm1044pxqyuha2pxsvw0e55bsmwca7d3sbwu"
+}
+
+fn is_internal_macos_marker_uti(uti: &str) -> bool {
+    uti == MAC_TX_MARKER_UTI
+}
+
+/// Sensitive, concealed, or transient pasteboard UTIs placed by password managers and privacy-aware
+/// apps. Clipboard staging must decline completely whenever any of these are present so secrets
+/// are never read, stripped, or re-published without their original privacy flags.
+fn is_sensitive_or_transient_macos_uti(uti: &str) -> bool {
+    matches!(
+        uti,
+        "org.nspasteboard.ConcealedType"
+            | "org.nspasteboard.TransientType"
+            | "org.nspasteboard.AutoGeneratedType"
+            | "com.agilebits.onepassword"
+    )
+}
+
+fn read_mac_tx_token(pb: &NSPasteboard) -> Option<u64> {
+    let ty = NSString::from_str(MAC_TX_MARKER_UTI);
+    let data = pb.dataForType(&ty)?;
+    let bytes = data.to_vec();
+    let arr: [u8; 8] = bytes.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn backup_mac_pasteboard(pb: &NSPasteboard) -> Result<MacPasteboardSnapshot, ClipboardOpError> {
+    let Some(items) = pb.pasteboardItems() else {
+        return Ok(MacPasteboardSnapshot { items: Vec::new() });
+    };
+    let count = items.len();
+    if count == 0 {
+        return Ok(MacPasteboardSnapshot { items: Vec::new() });
+    }
+    if count > MAX_CLIPBOARD_ITEMS {
+        return Err(ClipboardOpError::Unpreservable);
+    }
+
+    // Preflight EVERY item and UTI across the entire pasteboard BEFORE calling `dataForType`
+    // so concealed/transient password-manager secrets are never copied into process memory.
+    for item in &items {
+        let types = item.types();
+        for ty in types {
+            let uti = ty.to_string();
+            if is_internal_macos_marker_uti(&uti) {
+                continue;
+            }
+            if is_sensitive_or_transient_macos_uti(&uti) || is_unpreservable_macos_uti(&uti) {
+                return Err(ClipboardOpError::Unpreservable);
+            }
+        }
+    }
+
+    let mut snapped_items = Vec::with_capacity(count);
+    let mut total_bytes = 0usize;
+    for item in items {
+        let types = item.types();
+        let mut reps = Vec::with_capacity(types.len());
+        for ty in types {
+            let uti = ty.to_string();
+            if is_internal_macos_marker_uti(&uti) {
+                continue;
+            }
+            let Some(data) = item.dataForType(&ty) else {
+                return Err(ClipboardOpError::Unpreservable);
+            };
+            total_bytes = total_bytes.saturating_add(data.len());
+            if total_bytes > MAX_CLIPBOARD_BACKUP_BYTES {
+                return Err(ClipboardOpError::Unpreservable);
+            }
+            reps.push((uti, data.to_vec()));
+        }
+        if !reps.is_empty() {
+            snapped_items.push(MacPasteboardItemSnap {
+                representations: reps,
             });
-        tx
-    });
-    let _ = tx.send(ClipboardRestoreReq {
-        expected_change_count,
-        previous_text,
-    });
+        }
+    }
+    Ok(MacPasteboardSnapshot {
+        items: snapped_items,
+    })
+}
+
+fn build_mac_recovery_marker_array(
+    recovery_tx_token: u64,
+) -> Option<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>> {
+    let item = NSPasteboardItem::new();
+    let tx_bytes = recovery_tx_token.to_le_bytes();
+    let tx_data = NSData::with_bytes(&tx_bytes);
+    if !item.setData_forType(&tx_data, &NSString::from_str(MAC_TX_MARKER_UTI)) {
+        return None;
+    }
+    let empty = NSData::new();
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.TransientType"),
+    );
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.ConcealedType"),
+    );
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.AutoGeneratedType"),
+    );
+    let proto: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+        ProtocolObject::from_retained(item);
+    Some(NSArray::from_retained_slice(&[proto]))
+}
+
+struct PreparedMacWrite {
+    objects: Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>,
+    recovery_marker: Option<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>>,
+}
+
+struct PreparedMacRestore {
+    objects: Option<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>>,
+    recovery_marker: Option<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>>,
+}
+
+fn prepare_mac_transient_objects(
+    text: &str,
+    tx_token: u64,
+    recovery_tx_token: u64,
+) -> Result<PreparedMacWrite, ClipboardOpError> {
+    let item = NSPasteboardItem::new();
+    let ns_text = NSString::from_str(text);
+    if !item.setString_forType(&ns_text, unsafe { NSPasteboardTypeString }) {
+        return Err(ClipboardOpError::WriteFailedUnchanged);
+    }
+    let tx_bytes = tx_token.to_le_bytes();
+    let tx_data = NSData::with_bytes(&tx_bytes);
+    if !item.setData_forType(&tx_data, &NSString::from_str(MAC_TX_MARKER_UTI)) {
+        return Err(ClipboardOpError::WriteFailedUnchanged);
+    }
+    let empty = NSData::new();
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.TransientType"),
+    );
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.ConcealedType"),
+    );
+    let _ = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.AutoGeneratedType"),
+    );
+    let proto: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+        ProtocolObject::from_retained(item);
+    Ok(PreparedMacWrite {
+        objects: NSArray::from_retained_slice(&[proto]),
+        recovery_marker: build_mac_recovery_marker_array(recovery_tx_token),
+    })
+}
+
+fn prepare_mac_restore_objects(
+    snap: &MacPasteboardSnapshot,
+    recovery_tx_token: u64,
+) -> Result<PreparedMacRestore, ClipboardOpError> {
+    let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+        Vec::with_capacity(snap.items.len());
+    for snapped in &snap.items {
+        let item = NSPasteboardItem::new();
+        for (uti, bytes) in &snapped.representations {
+            let data = NSData::with_bytes(bytes);
+            if !item.setData_forType(&data, &NSString::from_str(uti)) {
+                return Err(ClipboardOpError::WriteFailedUnchanged);
+            }
+        }
+        if !snapped.representations.is_empty() {
+            objects.push(ProtocolObject::from_retained(item));
+        }
+    }
+    let arr = if objects.is_empty() {
+        None
+    } else {
+        Some(NSArray::from_retained_slice(&objects))
+    };
+    Ok(PreparedMacRestore {
+        objects: arr,
+        recovery_marker: build_mac_recovery_marker_array(recovery_tx_token),
+    })
+}
+
+fn stamp_mac_recovery_ownership(
+    pb: &NSPasteboard,
+    expected_cleared_version: u64,
+    prebuilt: Option<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>>,
+    recovery_tx_token: u64,
+) -> Option<RecoveryOwnership> {
+    // Only stamp recovery ownership if `changeCount` still matches the exact generation returned
+    // by our own `prepareForNewContentsWithOptions` / `clearContents` call; if an independent
+    // external copy arrived in between, abandon recovery immediately to preserve it.
+    if pb.changeCount() as u64 != expected_cleared_version {
+        return None;
+    }
+    let arr = prebuilt?;
+    let _ = pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions(1));
+    if !pb.writeObjects(&arr) {
+        return None;
+    }
+    let ver = pb.changeCount() as u64;
+    if read_mac_tx_token(pb) != Some(recovery_tx_token) {
+        return None;
+    }
+    Some(RecoveryOwnership {
+        version: ver,
+        proof: OwnershipProof::TxToken(recovery_tx_token),
+    })
+}
+
+struct MacClipboardOps;
+
+impl TypingClipboardOps for MacClipboardOps {
+    type Snapshot = MacPasteboardSnapshot;
+    type PreparedWrite = PreparedMacWrite;
+    type PreparedRestore = PreparedMacRestore;
+
+    fn current_version_unlocked(&mut self) -> Option<u64> {
+        Some(autoreleasepool(|_| {
+            NSPasteboard::generalPasteboard().changeCount() as u64
+        }))
+    }
+
+    fn begin_session(&mut self) -> Result<(), ClipboardOpError> {
+        Ok(())
+    }
+
+    fn end_session(&mut self) {}
+
+    fn current_version(&mut self) -> u64 {
+        autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount() as u64)
+    }
+
+    fn read_tx_token(&mut self) -> Option<u64> {
+        autoreleasepool(|_| read_mac_tx_token(&NSPasteboard::generalPasteboard()))
+    }
+
+    fn backup_all_formats(&mut self) -> Result<Self::Snapshot, ClipboardOpError> {
+        autoreleasepool(|_| backup_mac_pasteboard(&NSPasteboard::generalPasteboard()))
+    }
+
+    fn prepare_transient(
+        &mut self,
+        payload: &StagePayload,
+        tx_token: u64,
+        recovery_tx_token: u64,
+    ) -> Result<Self::PreparedWrite, ClipboardOpError> {
+        autoreleasepool(|_| {
+            prepare_mac_transient_objects(&payload.text, tx_token, recovery_tx_token)
+        })
+    }
+
+    /// Revalidate cancellation, changeCount, and transaction ownership immediately before clearing
+    /// `NSPasteboard`.
+    ///
+    /// Residual macOS platform limitation: AppKit `NSPasteboard` does not offer an atomic
+    /// compare-and-swap replace primitive across processes. Separating object preparation from
+    /// commit shrinks the non-atomic window to back-to-back `prepareForNewContentsWithOptions`
+    /// and `writeObjects` calls.
+    fn commit_transient(
+        &mut self,
+        prepared: Self::PreparedWrite,
+        expected_version: u64,
+        expected_proof: Option<OwnershipProof>,
+        recovery_tx_token: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<(), ClipboardOpError> {
+        autoreleasepool(|_| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ClipboardOpError::Aborted);
+            }
+            let pb = NSPasteboard::generalPasteboard();
+            if pb.changeCount() as u64 != expected_version {
+                return Err(ClipboardOpError::OwnershipChanged);
+            }
+            if let Some(proof) = expected_proof {
+                let ok = match proof {
+                    OwnershipProof::TxToken(tok) => read_mac_tx_token(&pb) == Some(tok),
+                    OwnershipProof::NativeOwnerOnly => false,
+                };
+                if !ok {
+                    return Err(ClipboardOpError::OwnershipChanged);
+                }
+            }
+            // CurrentHostOnly prevents Universal Clipboard (Handoff) from syncing transient
+            // syllables; nspasteboard.org markers tell third-party clipboard managers to ignore.
+            let cleared_version =
+                pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions(1)) as u64;
+            if pb.writeObjects(&prepared.objects) {
+                Ok(())
+            } else {
+                let recovery = stamp_mac_recovery_ownership(
+                    &pb,
+                    cleared_version,
+                    prepared.recovery_marker,
+                    recovery_tx_token,
+                );
+                Err(ClipboardOpError::WriteFailedCleared { recovery })
+            }
+        })
+    }
+
+    fn prepare_restore(
+        &mut self,
+        snapshot: &Self::Snapshot,
+        recovery_tx_token: u64,
+    ) -> Result<Self::PreparedRestore, ClipboardOpError> {
+        autoreleasepool(|_| prepare_mac_restore_objects(snapshot, recovery_tx_token))
+    }
+
+    fn commit_restore(
+        &mut self,
+        prepared: Self::PreparedRestore,
+        expected_version: u64,
+        expected_proof: OwnershipProof,
+        recovery_tx_token: u64,
+    ) -> Result<(), ClipboardOpError> {
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            if pb.changeCount() as u64 != expected_version {
+                return Err(ClipboardOpError::OwnershipChanged);
+            }
+            let ok = match expected_proof {
+                OwnershipProof::TxToken(tok) => read_mac_tx_token(&pb) == Some(tok),
+                OwnershipProof::NativeOwnerOnly => false,
+            };
+            if !ok {
+                return Err(ClipboardOpError::OwnershipChanged);
+            }
+            let cleared_version = pb.clearContents() as u64;
+            let Some(arr) = prepared.objects else {
+                return Ok(());
+            };
+            if pb.writeObjects(&arr) {
+                Ok(())
+            } else {
+                let recovery = stamp_mac_recovery_ownership(
+                    &pb,
+                    cleared_version,
+                    prepared.recovery_marker,
+                    recovery_tx_token,
+                );
+                Err(ClipboardOpError::WriteFailedCleared { recovery })
+            }
+        })
+    }
+}
+
+fn mac_clipboard_worker() -> Option<&'static ClipboardChainWorker> {
+    static WORKER: OnceLock<Option<ClipboardChainWorker>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            ClipboardChainWorker::spawn(
+                "seamora-key macOS clipboard",
+                MacClipboardOps,
+                Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS),
+                DEFAULT_HOOK_STAGE_TIMEOUT,
+            )
+        })
+        .as_ref()
+}
+
+fn warm_mac_clipboard_worker() {
+    let _ = mac_clipboard_worker();
+}
+
+/// Snapshot all preservable pasteboard formats and write transient typing text on a dedicated
+/// off-hook worker under a strict timeout bound (`<= 35 ms`) BEFORE any Backspace events are
+/// emitted. Returns `false` without mutating user clipboard content if the provider stalls, if
+/// an external copy races with snapshot capture, or if existing content cannot be preserved.
+fn stage_mac_pasteboard_for_typing(text: &str) -> bool {
+    let Some(worker) = mac_clipboard_worker() else {
+        return false;
+    };
+    worker.stage(StagePayload {
+        text: text.to_string(),
+        raw_ansi: false,
+    })
+}
+
+fn abort_staged_mac_pasteboard_now() {
+    if let Some(worker) = mac_clipboard_worker() {
+        worker.abort_staged_now();
+    }
 }
 
 fn post_cmd_v(proxy: CGEventTapProxy, source: Option<&CGEventSource>) -> bool {
@@ -146,6 +510,12 @@ fn post_cmd_v(proxy: CGEventTapProxy, source: Option<&CGEventSource>) -> bool {
 
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static WAKE_OBSERVERS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static APP_ACTIVATE_CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Register a callback invoked immediately when macOS activates another application.
+pub fn register_app_activate_callback(cb: Arc<dyn Fn() + Send + Sync>) {
+    let _ = APP_ACTIVATE_CALLBACK.set(cb);
+}
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -159,12 +529,21 @@ define_class!(
             WAKE_PENDING.store(true, Ordering::Release);
             log_hook("macOS NSWorkspace wake/session-active notification received.");
         }
+
+        #[unsafe(method(onAppActivate:))]
+        fn on_app_activate(&self, _notification: &NSNotification) {
+            note_workspace_app_activated();
+            if let Some(cb) = APP_ACTIVATE_CALLBACK.get() {
+                cb();
+            }
+        }
     }
 );
 
-/// Register macOS `NSWorkspaceDidWakeNotification` & `NSWorkspaceSessionDidBecomeActiveNotification`
-/// observers on the main thread so the event tap immediately resyncs modifiers and recovers after
-/// Sleep/Wake or screen unlock (P1.3).
+/// Register macOS `NSWorkspaceDidWakeNotification`, `NSWorkspaceSessionDidBecomeActiveNotification`,
+/// and `NSWorkspaceDidActivateApplicationNotification` observers on the main thread so the event
+/// tap immediately resyncs modifiers after Sleep/Wake and refreshes per-app context immediately on
+/// application switches.
 pub fn register_wake_observers_on_main_thread() {
     if WAKE_OBSERVERS_REGISTERED.swap(true, Ordering::AcqRel) {
         return;
@@ -182,6 +561,12 @@ pub fn register_wake_observers_on_main_thread() {
             &observer,
             sel!(onSystemWake:),
             Some(NSWorkspaceSessionDidBecomeActiveNotification),
+            None,
+        );
+        nc.addObserver_selector_name_object(
+            &observer,
+            sel!(onAppActivate:),
+            Some(NSWorkspaceDidActivateApplicationNotification),
             None,
         );
     }
@@ -238,6 +623,9 @@ impl MacOsInputHook {
         let health = Arc::new(HookHealthState::new());
         let run_loop: Arc<Mutex<Option<SendableRunLoop>>> = Arc::new(Mutex::new(None));
         let tap_port: Arc<Mutex<Option<SendableTapPort>>> = Arc::new(Mutex::new(None));
+
+        // Pre-warm the off-hook clipboard worker asynchronously outside `tap_callback`.
+        warm_mac_clipboard_worker();
 
         let stop_bg = Arc::clone(&stop);
         let resync_bg = Arc::clone(&resync_requested);
@@ -450,7 +838,19 @@ fn run_tap_thread(
         return;
     };
 
+    let mut reported_tap_error = false;
     while !stop.load(Ordering::SeqCst) {
+        if !permissions::is_accessibility_trusted() {
+            if !reported_tap_error {
+                sink(HookEvent::PermissionChanged(
+                    PermissionStatus::NeedsAccessibility,
+                ));
+                reported_tap_error = true;
+            }
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+
         recreate_requested.store(false, Ordering::Release);
         ctx.held_keys = 0;
         ctx.processor.resync_modifiers(&[]);
@@ -465,19 +865,33 @@ fn run_tap_thread(
                 ctx_ptr,
             )
         }) else {
-            let msg = "Failed to create macOS CGEventTap (verify Accessibility / Input Monitoring permissions).";
-            log_hook(msg);
-            sink(HookEvent::HookError(msg.to_string()));
-            return;
+            if !reported_tap_error {
+                let msg = "Failed to create macOS CGEventTap (verify Accessibility / Input Monitoring permissions).";
+                log_hook(msg);
+                sink(HookEvent::HookError(msg.to_string()));
+                if !permissions::is_accessibility_trusted() {
+                    sink(HookEvent::PermissionChanged(
+                        PermissionStatus::NeedsAccessibility,
+                    ));
+                }
+                reported_tap_error = true;
+            }
+            thread::sleep(Duration::from_millis(500));
+            continue;
         };
 
         let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
-            let msg = "Failed to create CFRunLoopSource for CGEventTap.";
-            log_hook(msg);
-            sink(HookEvent::HookError(msg.to_string()));
-            return;
+            if !reported_tap_error {
+                let msg = "Failed to create CFRunLoopSource for CGEventTap.";
+                log_hook(msg);
+                sink(HookEvent::HookError(msg.to_string()));
+                reported_tap_error = true;
+            }
+            thread::sleep(Duration::from_millis(500));
+            continue;
         };
 
+        reported_tap_error = false;
         ctx.tap_port = Some(port.clone());
         *tap_port_slot.lock().unwrap() = Some(SendableTapPort(port.clone()));
         unsafe {
@@ -625,6 +1039,14 @@ unsafe extern "C-unwind" fn tap_callback(
             }
         }
 
+        let base_logical = keymap::map_keycode(keycode);
+        let pressed = match event_type {
+            CGEventType::KeyDown => true,
+            CGEventType::KeyUp => false,
+            CGEventType::FlagsChanged => keymap::modifier_is_pressed(base_logical, raw_flags),
+            _ => return event_ptr.as_ptr(),
+        };
+
         // Resync modifiers & held keys after Sleep/Wake or session unlock (P1.3).
         if ctx.resync_requested.swap(false, Ordering::AcqRel) {
             ctx.held_keys = 0;
@@ -633,13 +1055,20 @@ unsafe extern "C-unwind" fn tap_callback(
         // Reset active word & resync modifiers if frontmost application changed or Secure Event
         // Input ran since the previous event (macOS blocks tap callbacks during Secure Event Input,
         // so modifier releases during Shift+Tab/Cmd+\ into a password field are never delivered).
+        // Reconstruct the PRE-EVENT modifier state so a fresh Ctrl+Shift / LShift+RShift chord
+        // started right after switching apps is not mistakenly disqualified.
         let pid = ctx.app_ctx.frontmost_pid();
         let sec_epoch = ctx.app_ctx.secure_input_epoch();
         if pid != ctx.last_frontmost_pid || sec_epoch != ctx.last_secure_input_epoch {
             ctx.last_frontmost_pid = pid;
             ctx.last_secure_input_epoch = sec_epoch;
             ctx.held_keys = 0;
-            let active_mods = active_mods_from_flags(raw_flags);
+            let active_mods = pre_event_active_mods(
+                raw_flags,
+                event_type == CGEventType::FlagsChanged,
+                base_logical,
+                pressed,
+            );
             ctx.processor.resync_modifiers(&active_mods);
         }
         // Reconcile stale modifiers on every non-FlagsChanged key event against live CGEventFlags.
@@ -656,23 +1085,39 @@ unsafe extern "C-unwind" fn tap_callback(
                 _ => {}
             }
         }
-        let logical = keymap::map_keycode(keycode);
-        let pressed = match event_type {
-            CGEventType::KeyDown => true,
-            CGEventType::KeyUp => false,
-            CGEventType::FlagsChanged => keymap::modifier_is_pressed(logical, raw_flags),
-            _ => return event_ptr.as_ptr(),
+        let ctrl_down = (raw_flags & FLAG_CONTROL) != 0;
+        let alt_down = (raw_flags & FLAG_ALTERNATE) != 0;
+        let meta_down = (raw_flags & FLAG_COMMAND) != 0;
+        let shift_down = (raw_flags & FLAG_SHIFT) != 0;
+
+        // Translate printable keys using the active macOS keyboard layout so Dvorak, Colemak,
+        // British, etc. emit their real layout letters and punctuation instead of QWERTY positions.
+        let logical = if event_type != CGEventType::FlagsChanged
+            && !ctrl_down
+            && !alt_down
+            && !meta_down
+            && matches!(
+                base_logical,
+                LogicalKey::Letter(_)
+                    | LogicalKey::Digit(_)
+                    | LogicalKey::LeftBracket
+                    | LogicalKey::RightBracket
+                    | LogicalKey::Punctuation(_)
+            ) {
+            resolve_macos_layout_key(event, shift_down).unwrap_or(base_logical)
+        } else {
+            base_logical
         };
 
         let key_input = KeyInput {
             key: logical,
             raw_code: keycode as u32,
             pressed,
-            shift_down: (raw_flags & FLAG_SHIFT) != 0,
+            shift_down,
             caps_lock_on: (raw_flags & FLAG_ALPHA_SHIFT) != 0,
-            ctrl_down: (raw_flags & FLAG_CONTROL) != 0,
-            alt_down: (raw_flags & FLAG_ALTERNATE) != 0,
-            meta_down: (raw_flags & FLAG_COMMAND) != 0,
+            ctrl_down,
+            alt_down,
+            meta_down,
         };
 
         let opts = ctx.settings.current();
@@ -748,7 +1193,8 @@ unsafe extern "C-unwind" fn tap_callback(
                 event_ptr.as_ptr()
             }
             HookAction::Inject { edit, trailing } => {
-                if !ctx.app_ctx.is_target_allowed() {
+                let initial_target = ctx.app_ctx.target_identity();
+                if !ctx.app_ctx.is_same_allowed_target(initial_target) {
                     ctx.processor.cancel_consumed_key(keycode as u32);
                     return event_ptr.as_ptr();
                 }
@@ -758,7 +1204,7 @@ unsafe extern "C-unwind" fn tap_callback(
                     (k < 128 && (held_mask & (1u128 << k)) != 0)
                         || CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, k)
                 });
-                if !inject_edit(
+                match inject_edit(
                     proxy,
                     ctx.event_source.as_deref(),
                     &edit,
@@ -766,13 +1212,24 @@ unsafe extern "C-unwind" fn tap_callback(
                     mode,
                     carrier_keycode,
                     opts.multiline_shift_enter,
+                    || ctx.app_ctx.is_same_allowed_target(initial_target),
                 ) {
-                    ctx.processor.reset_word();
-                    (ctx.sink)(HookEvent::InjectionFailed);
-                } else if let Some(restored) = pending_esc_restored {
-                    (ctx.sink)(HookEvent::EscRestoredWord(restored));
+                    MacInjectOutcome::Sent => {
+                        if let Some(restored) = pending_esc_restored {
+                            (ctx.sink)(HookEvent::EscRestoredWord(restored));
+                        }
+                        std::ptr::null_mut()
+                    }
+                    MacInjectOutcome::AbortedBeforeDelete => {
+                        ctx.processor.cancel_consumed_key(keycode as u32);
+                        event_ptr.as_ptr()
+                    }
+                    MacInjectOutcome::Failed => {
+                        ctx.processor.reset_word();
+                        (ctx.sink)(HookEvent::InjectionFailed);
+                        std::ptr::null_mut()
+                    }
                 }
-                std::ptr::null_mut()
             }
         }
     }));
@@ -832,6 +1289,43 @@ fn post_shift_return(proxy: CGEventTapProxy, source: Option<&CGEventSource>) -> 
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacInjectOutcome {
+    Sent,
+    AbortedBeforeDelete,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreInjectPath {
+    ClipboardStaged,
+    DirectFallback,
+    AbortedTargetChanged,
+}
+
+/// Prepare clipboard (if requested) and enforce exact destination-identity continuity BEFORE any
+/// `KVK_DELETE`, Cmd+V, or direct Unicode events are posted.
+fn prepare_and_verify_mac_inject_target(
+    use_clipboard: bool,
+    insert_text: &str,
+    stage_clipboard: impl FnOnce(&str) -> bool,
+    abort_staged_clipboard: impl FnOnce(),
+    is_same_allowed_target: impl Fn() -> bool,
+) -> PreInjectPath {
+    if use_clipboard && stage_clipboard(insert_text) {
+        if !is_same_allowed_target() {
+            abort_staged_clipboard();
+            return PreInjectPath::AbortedTargetChanged;
+        }
+        return PreInjectPath::ClipboardStaged;
+    }
+    if !is_same_allowed_target() {
+        return PreInjectPath::AbortedTargetChanged;
+    }
+    PreInjectPath::DirectFallback
+}
+
+#[allow(clippy::too_many_arguments)]
 fn inject_edit(
     proxy: CGEventTapProxy,
     source: Option<&CGEventSource>,
@@ -840,7 +1334,8 @@ fn inject_edit(
     mode: DeliveryMode,
     carrier_keycode: u16,
     multiline_shift_enter: bool,
-) -> bool {
+    is_same_allowed_target: impl Fn() -> bool,
+) -> MacInjectOutcome {
     let mut insert_text = edit.insert.clone();
     if let TrailingAction::Char(ch) = trailing {
         insert_text.push(ch);
@@ -851,28 +1346,26 @@ fn inject_edit(
     let use_clipboard = long_multiline_paste
         || (mode == DeliveryMode::Clipboard && !insert_text.is_empty() && !insert_text.is_ascii());
 
-    if use_clipboard {
-        for _ in 0..edit.delete {
-            if !post_key_event(proxy, source, KVK_DELETE, None, true)
-                || !post_key_event(proxy, source, KVK_DELETE, None, false)
-            {
-                return false;
+    match prepare_and_verify_mac_inject_target(
+        use_clipboard,
+        &insert_text,
+        stage_mac_pasteboard_for_typing,
+        abort_staged_mac_pasteboard_now,
+        is_same_allowed_target,
+    ) {
+        PreInjectPath::AbortedTargetChanged => return MacInjectOutcome::AbortedBeforeDelete,
+        PreInjectPath::ClipboardStaged => {
+            for _ in 0..edit.delete {
+                if !post_key_event(proxy, source, KVK_DELETE, None, true)
+                    || !post_key_event(proxy, source, KVK_DELETE, None, false)
+                {
+                    abort_staged_mac_pasteboard_now();
+                    return MacInjectOutcome::Failed;
+                }
             }
-        }
-        let pb = NSPasteboard::generalPasteboard();
-        let prev = pb
-            .stringForType(unsafe { NSPasteboardTypeString })
-            .map(|s| s.to_string())
-            .filter(|s| s.len() <= MAX_CLIPBOARD_BACKUP_BYTES);
-        pb.clearContents();
-        let ns_insert = NSString::from_str(&insert_text);
-        let wrote = pb.setString_forType(&ns_insert, unsafe { NSPasteboardTypeString });
-        if wrote {
-            let expected_count = pb.changeCount();
-            let pasted = post_cmd_v(proxy, source);
-            schedule_clipboard_restore(expected_count, prev);
-            if !pasted {
-                return false;
+            if !post_cmd_v(proxy, source) {
+                abort_staged_mac_pasteboard_now();
+                return MacInjectOutcome::Failed;
             }
             if let TrailingAction::HardwareKey(key) = trailing {
                 let hw_code = match key {
@@ -884,12 +1377,12 @@ fn inject_edit(
                     && (!post_key_event(proxy, source, code, None, true)
                         || !post_key_event(proxy, source, code, None, false))
                 {
-                    return false;
+                    return MacInjectOutcome::Failed;
                 }
             }
-            return true;
+            return MacInjectOutcome::Sent;
         }
-        // Fall through to Direct injection if pasteboard write failed.
+        PreInjectPath::DirectFallback => {}
     }
 
     if mode == DeliveryMode::GuardChar && edit.delete > 0 {
@@ -897,13 +1390,13 @@ fn inject_edit(
         if !post_key_event(proxy, source, carrier_keycode, Some(&guard_units), true)
             || !post_key_event(proxy, source, carrier_keycode, Some(&guard_units), false)
         {
-            return false;
+            return MacInjectOutcome::Failed;
         }
         for _ in 0..(edit.delete + 1) {
             if !post_key_event(proxy, source, KVK_DELETE, None, true)
                 || !post_key_event(proxy, source, KVK_DELETE, None, false)
             {
-                return false;
+                return MacInjectOutcome::Failed;
             }
         }
         if !insert_text.is_empty() || matches!(trailing, TrailingAction::HardwareKey(_)) {
@@ -914,7 +1407,7 @@ fn inject_edit(
             if !post_key_event(proxy, source, KVK_DELETE, None, true)
                 || !post_key_event(proxy, source, KVK_DELETE, None, false)
             {
-                return false;
+                return MacInjectOutcome::Failed;
             }
         }
     }
@@ -931,7 +1424,7 @@ fn inject_edit(
                     && post_key_event(proxy, source, KVK_RETURN, None, false)
             };
             if !ok {
-                return false;
+                return MacInjectOutcome::Failed;
             }
             continue;
         }
@@ -939,7 +1432,7 @@ fn inject_edit(
             if !post_key_event(proxy, source, KVK_TAB, None, true)
                 || !post_key_event(proxy, source, KVK_TAB, None, false)
             {
-                return false;
+                return MacInjectOutcome::Failed;
             }
             continue;
         }
@@ -947,7 +1440,7 @@ fn inject_edit(
         if !post_key_event(proxy, source, carrier_keycode, Some(units), true)
             || !post_key_event(proxy, source, carrier_keycode, Some(units), false)
         {
-            return false;
+            return MacInjectOutcome::Failed;
         }
     }
 
@@ -961,10 +1454,10 @@ fn inject_edit(
             && (!post_key_event(proxy, source, code, None, true)
                 || !post_key_event(proxy, source, code, None, false))
         {
-            return false;
+            return MacInjectOutcome::Failed;
         }
     }
-    true
+    MacInjectOutcome::Sent
 }
 
 fn active_mods_from_flags(raw_flags: u64) -> Vec<LogicalKey> {
@@ -986,6 +1479,95 @@ fn active_mods_from_flags(raw_flags: u64) -> Vec<LogicalKey> {
     mods
 }
 
+fn has_side_specific_flag(logical: LogicalKey, raw_flags: u64) -> bool {
+    match logical {
+        LogicalKey::LShift | LogicalKey::RShift => {
+            (raw_flags & (NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)) != 0
+        }
+        LogicalKey::LCtrl | LogicalKey::RCtrl => {
+            (raw_flags & (NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK)) != 0
+        }
+        LogicalKey::LAlt | LogicalKey::RAlt => {
+            (raw_flags & (NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)) != 0
+        }
+        LogicalKey::LMeta | LogicalKey::RMeta => {
+            (raw_flags & (NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)) != 0
+        }
+        _ => true,
+    }
+}
+
+fn modifier_pair(logical: LogicalKey) -> Option<(LogicalKey, LogicalKey)> {
+    match logical {
+        LogicalKey::LShift | LogicalKey::RShift => Some((LogicalKey::LShift, LogicalKey::RShift)),
+        LogicalKey::LCtrl | LogicalKey::RCtrl => Some((LogicalKey::LCtrl, LogicalKey::RCtrl)),
+        LogicalKey::LAlt | LogicalKey::RAlt => Some((LogicalKey::LAlt, LogicalKey::RAlt)),
+        LogicalKey::LMeta | LogicalKey::RMeta => Some((LogicalKey::LMeta, LogicalKey::RMeta)),
+        _ => None,
+    }
+}
+
+fn pre_event_active_mods(
+    raw_flags: u64,
+    is_flags_changed: bool,
+    logical: LogicalKey,
+    pressed: bool,
+) -> Vec<LogicalKey> {
+    let mut mods = active_mods_from_flags(raw_flags);
+    if is_flags_changed && logical.is_modifier() {
+        if pressed {
+            if !has_side_specific_flag(logical, raw_flags)
+                && let Some((left, right)) = modifier_pair(logical)
+            {
+                // Aggregate-only flags (no NX_DEVICE* side bit) cause `active_mods_from_flags` to
+                // report both sides as pressed; clear the entire ambiguous family so no phantom
+                // opposite modifier survives into the first post-switch chord.
+                mods.retain(|&m| m != left && m != right);
+            } else {
+                mods.retain(|&m| m != logical);
+            }
+        } else if !mods.contains(&logical) {
+            mods.push(logical);
+        }
+    }
+    mods
+}
+
+fn resolve_macos_layout_key(event: &CGEvent, shift_down: bool) -> Option<LogicalKey> {
+    let mut buf = [0u16; 4];
+    let mut actual = 0u64;
+    unsafe {
+        CGEvent::keyboard_get_unicode_string(
+            Some(event),
+            buf.len() as u64,
+            &mut actual,
+            buf.as_mut_ptr(),
+        );
+    }
+    if actual != 1 {
+        return None;
+    }
+    let ch = char::from_u32(u32::from(buf[0]))?;
+    map_macos_layout_char(ch, shift_down)
+}
+
+fn map_macos_layout_char(ch: char, shift_down: bool) -> Option<LogicalKey> {
+    if ch.is_control() || ch.is_whitespace() {
+        return None;
+    }
+    if ch.is_ascii_alphabetic() {
+        return Some(LogicalKey::Letter(ch.to_ascii_uppercase() as u8));
+    }
+    if ch.is_ascii_digit() && !shift_down {
+        return Some(LogicalKey::Digit(ch as u8));
+    }
+    match ch {
+        '[' | '{' => Some(LogicalKey::LeftBracket),
+        ']' | '}' => Some(LogicalKey::RightBracket),
+        _ => Some(LogicalKey::PunctChar(ch)),
+    }
+}
+
 fn reconcile_stale_macos_modifiers(processor: &mut HookProcessor, raw_flags: u64) {
     if (raw_flags & FLAG_SHIFT) == 0 {
         processor.drop_stale_modifier(LogicalKey::LShift);
@@ -1002,5 +1584,149 @@ fn reconcile_stale_macos_modifiers(processor: &mut HookProcessor, raw_flags: u64
     if (raw_flags & FLAG_COMMAND) == 0 {
         processor.drop_stale_modifier(LogicalKey::LMeta);
         processor.drop_stale_modifier(LogicalKey::RMeta);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::keymap::{NX_DEVICELCMDKEYMASK, NX_DEVICELCTLKEYMASK};
+
+    #[test]
+    fn pre_event_active_mods_excludes_freshly_pressed_modifier_so_chord_works() {
+        // User switched apps and now presses LCtrl (first key of Ctrl+Shift).
+        let flags = FLAG_CONTROL | NX_DEVICELCTLKEYMASK;
+        let mods = pre_event_active_mods(flags, true, LogicalKey::LCtrl, true);
+        assert!(mods.is_empty());
+    }
+
+    #[test]
+    fn pre_event_active_mods_clears_phantom_opposite_side_on_aggregate_only_flags() {
+        // Synthetic/virtual keyboards may set only aggregate `FLAG_SHIFT` without NX_DEVICE bits.
+        // Pressing LShift must not leave a phantom RShift that breaks the first chord.
+        let shift_mods = pre_event_active_mods(FLAG_SHIFT, true, LogicalKey::LShift, true);
+        assert!(shift_mods.is_empty());
+
+        let ctrl_mods = pre_event_active_mods(FLAG_CONTROL, true, LogicalKey::LCtrl, true);
+        assert!(ctrl_mods.is_empty());
+
+        let alt_mods = pre_event_active_mods(FLAG_ALTERNATE, true, LogicalKey::RAlt, true);
+        assert!(alt_mods.is_empty());
+
+        let cmd_mods = pre_event_active_mods(FLAG_COMMAND, true, LogicalKey::LMeta, true);
+        assert!(cmd_mods.is_empty());
+
+        // Aggregate Ctrl already held while LShift is pressed with aggregate-only Shift:
+        // keep the held Ctrl family, clear only the freshly pressed Shift family.
+        let combo = pre_event_active_mods(
+            FLAG_CONTROL | NX_DEVICELCTLKEYMASK | FLAG_SHIFT,
+            true,
+            LogicalKey::LShift,
+            true,
+        );
+        assert_eq!(combo, vec![LogicalKey::LCtrl]);
+    }
+
+    #[test]
+    fn pre_event_active_mods_includes_just_released_modifier_from_prior_chord() {
+        // User switched apps via Cmd+Tab and releases LMeta in the new app.
+        let mods = pre_event_active_mods(0, true, LogicalKey::LMeta, false);
+        assert_eq!(mods, vec![LogicalKey::LMeta]);
+
+        // If another modifier was already held while LCtrl is pressed, keep the prior modifier.
+        let flags = FLAG_COMMAND | NX_DEVICELCMDKEYMASK | FLAG_CONTROL | NX_DEVICELCTLKEYMASK;
+        let mods2 = pre_event_active_mods(flags, true, LogicalKey::LCtrl, true);
+        assert_eq!(mods2, vec![LogicalKey::LMeta]);
+    }
+
+    #[test]
+    fn macos_layout_char_maps_dvorak_colemak_and_uk_punctuation() {
+        assert_eq!(
+            map_macos_layout_char('o', false),
+            Some(LogicalKey::Letter(b'O'))
+        );
+        assert_eq!(
+            map_macos_layout_char('R', true),
+            Some(LogicalKey::Letter(b'R'))
+        );
+        assert_eq!(
+            map_macos_layout_char('[', false),
+            Some(LogicalKey::LeftBracket)
+        );
+        assert_eq!(
+            map_macos_layout_char('£', true),
+            Some(LogicalKey::PunctChar('£'))
+        );
+        assert_eq!(
+            map_macos_layout_char('"', true),
+            Some(LogicalKey::PunctChar('"'))
+        );
+    }
+
+    #[test]
+    fn sensitive_and_transient_pasteboard_utis_decline_staging_and_only_tx_marker_is_internal() {
+        // Password manager / privacy UTIs must NEVER be stripped as internal markers and must
+        // decline clipboard staging completely.
+        for uti in [
+            "org.nspasteboard.ConcealedType",
+            "org.nspasteboard.TransientType",
+            "org.nspasteboard.AutoGeneratedType",
+            "com.agilebits.onepassword",
+        ] {
+            assert!(
+                !is_internal_macos_marker_uti(uti),
+                "{uti} must not be stripped during backup"
+            );
+            assert!(
+                is_sensitive_or_transient_macos_uti(uti),
+                "{uti} must decline clipboard staging"
+            );
+        }
+        assert!(is_internal_macos_marker_uti(MAC_TX_MARKER_UTI));
+        assert!(!is_sensitive_or_transient_macos_uti(MAC_TX_MARKER_UTI));
+        assert!(!is_sensitive_or_transient_macos_uti(
+            "public.utf8-plain-text"
+        ));
+    }
+
+    #[test]
+    fn frontmost_app_change_during_staging_aborts_with_zero_deletes_and_zero_paste() {
+        let cache = MacOsContextCache::new();
+        let initial_target = cache.target_identity();
+        assert!(cache.is_same_allowed_target(initial_target));
+
+        // Case 1: Clipboard staged, then frontmost app switches from allowed App A to allowed
+        // App B during staging -> must abort staged clipboard and return AbortedTargetChanged.
+        let aborted = std::cell::Cell::new(false);
+        let path = prepare_and_verify_mac_inject_target(
+            true,
+            "việt",
+            |_| {
+                note_workspace_app_activated();
+                true
+            },
+            || aborted.set(true),
+            || cache.is_same_allowed_target(initial_target),
+        );
+        assert_eq!(path, PreInjectPath::AbortedTargetChanged);
+        assert!(
+            aborted.get(),
+            "staged clipboard must be aborted immediately on app switch"
+        );
+
+        // Case 2: Clipboard staging declined/timed out (falling back to Direct), and frontmost
+        // app switched during staging -> Direct fallback must ALSO abort with zero deletes!
+        let initial_target2 = cache.target_identity();
+        let path2 = prepare_and_verify_mac_inject_target(
+            true,
+            "việt",
+            |_| {
+                note_workspace_app_activated();
+                false
+            },
+            || panic!("abort should not run when staging failed"),
+            || cache.is_same_allowed_target(initial_target2),
+        );
+        assert_eq!(path2, PreInjectPath::AbortedTargetChanged);
     }
 }

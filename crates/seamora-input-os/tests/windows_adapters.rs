@@ -447,7 +447,7 @@ fn target_provider_constructs_and_fails_closed_without_foreground_window() {
     assert_eq!(snap.security.macos_latin_input_source, None);
 
     if snap.window.is_none() {
-        assert!(!snap.continuity_verifiable);
+        assert!(!snap.continuity.is_verifiable());
         assert!(snap.process.is_none());
         assert!(snap.focus.is_none());
         assert_ne!(evaluate_voice_target(&snap), TargetDecision::Allowed);

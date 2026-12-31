@@ -9,14 +9,16 @@ use crate::inject::{
 };
 use crate::target::{
     ActivityEvent, ActivityTracker, BlockReason, ContinuityCheck, ContinuityMismatch,
-    StartGuardDecision, TargetProvider, TargetSnapshot, UnknownReason, evaluate_start_guard,
+    StartGuardDecision, TargetDecision, TargetProvider, TargetSnapshot, UnknownReason,
+    evaluate_start_guard, evaluate_voice_target,
 };
 use crate::{
     BoundedSignalQueue, Clock, IdGenerationError, MonotonicTime, SessionId, SessionIdGenerator,
 };
 
-/// Default maximum continuous voice recording duration (5 minutes, 03-C).
-pub const DEFAULT_MAX_RECORDING_SECS: u64 = 5 * 60;
+/// Default maximum continuous voice recording duration before graceful auto-stop & transcription
+/// (295 s: leaves a 5-second margin before the Voice Agent's 300 s hard capture & PCM cap).
+pub const DEFAULT_MAX_RECORDING_SECS: u64 = 295;
 
 /// Default maximum time waiting for an `insert` result after `session.stop` (60 seconds, 03-C).
 pub const DEFAULT_MAX_WAIT_SECS: u64 = 60;
@@ -95,6 +97,7 @@ pub enum HostPhaseKind {
 pub enum StopReason {
     PttUp,
     ToggleSecondPress,
+    MaxDuration,
 }
 
 /// Why auto-insert permission was revoked while `Waiting` (result may still be held for manual
@@ -518,12 +521,12 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
         self.cancel_active(CancelReason::QueueOverflow)
     }
 
-    /// Advance monotonic deadlines (5 min recording cap, 60 s wait cap).
+    /// Advance monotonic deadlines (graceful auto-stop at recording cap, 60 s wait cap).
     pub fn tick<C: Clock>(&mut self, clock: &C) -> Vec<HostCommand> {
         let now = clock.now();
         match &self.phase {
             Phase::Recording(r) if now >= r.recording_deadline => {
-                self.expire_active(CancelReason::RecordingTimeout)
+                self.stop_recording(StopReason::MaxDuration, clock)
             }
             Phase::Waiting(w) if now >= w.wait_deadline => {
                 self.expire_active(CancelReason::WaitTimeout)
@@ -586,19 +589,18 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
 
         let real_mismatch = matches!(
             continuity,
-            ContinuityCheck::Changed(
-                ContinuityMismatch::ProcessChanged
-                    | ContinuityMismatch::AppChanged
-                    | ContinuityMismatch::WindowChanged
-                    | ContinuityMismatch::TabChanged
-                    | ContinuityMismatch::FocusElementChanged
-            )
+            ContinuityCheck::Changed(m) if m != ContinuityMismatch::ActivityEpochAdvanced
         );
-        if real_mismatch {
-            // Advance activity epoch so leaving and later returning to the initial target is tracked.
-            let _ = self
-                .activity
-                .record(ActivityEvent::TargetObserved(snap.fingerprint()));
+        let recording_lost_verifiability = matches!(
+            (&self.phase, continuity),
+            (Phase::Recording(r), ContinuityCheck::Unverifiable)
+                if evaluate_voice_target(&r.initial_target) == TargetDecision::Allowed
+        );
+        if real_mismatch || recording_lost_verifiability {
+            // Advance activity epoch on real target/security/layout mismatches AND when an
+            // initially verified Recording target temporarily becomes Unverifiable, so a transient
+            // accessibility blind spot can never silently vanish before auto-insertion.
+            let _ = self.activity.bump_epoch(snap.fingerprint());
         }
 
         match &mut self.phase {

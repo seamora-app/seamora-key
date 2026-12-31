@@ -620,3 +620,94 @@ fn password_detection_mode_defaults_and_ini_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn save_shortcuts_and_section_restore_preserve_other_unsaved_options() {
+    use seamora_core::model::ShortcutMap;
+
+    let dir = temp_dir("shortcuts-section-dirty-state");
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup);
+
+    // Modify an unrelated main-window option without saving.
+    let mut edited = (*store.current()).clone();
+    edited.auto_capitalize = !edited.auto_capitalize;
+    let target_cap = edited.auto_capitalize;
+    store.set(edited);
+    assert_ne!(
+        store.current().auto_capitalize,
+        store.persisted().auto_capitalize
+    );
+
+    // Saving shortcuts alone must NOT hide the unsaved `auto_capitalize` change.
+    let mut sc = ShortcutMap::new();
+    sc.insert("vn", "Việt Nam");
+    store.save_shortcuts_only(sc).unwrap();
+    assert_ne!(
+        store.current().auto_capitalize,
+        store.persisted().auto_capitalize,
+        "save_shortcuts_only must not overwrite unrelated persisted fields"
+    );
+    assert_eq!(store.current().auto_capitalize, target_cap);
+
+    // Restoring shortcuts alone must NOT revert the unsaved `auto_capitalize` change.
+    let restored = store.restore_shortcuts_only();
+    assert_eq!(restored.auto_capitalize, target_cap);
+    assert_ne!(
+        store.current().auto_capitalize,
+        store.persisted().auto_capitalize
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_utf8_settings_file_is_backed_up_before_falling_back_and_saving() {
+    let dir = temp_dir("non-utf8-backup");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ini = dir.join("settings.ini");
+    let corrupt_bytes = [0xFFu8, 0xFE, 0x00, 0x41, 0x80];
+    std::fs::write(&ini, corrupt_bytes).unwrap();
+
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup);
+    let backup = dir.join("settings.ini.corrupt.bak");
+    assert!(backup.exists(), "corrupt non-UTF-8 file must be backed up");
+    assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes);
+
+    // Subsequent Save must succeed while keeping the backup intact.
+    store.save().unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes);
+
+    // Auxiliary config files (shortcuts, excluded apps, profiles, user English dictionary)
+    // must also back up non-UTF-8 damaged files before overwriting on save.
+    for aux_name in [
+        "shortcuts.ini",
+        "excluded_apps.ini",
+        "app_profiles.ini",
+        "user_english.txt",
+    ] {
+        let aux_path = dir.join(aux_name);
+        let aux_corrupt = [0xFEu8, 0xFF, 0x99, 0x80];
+        std::fs::write(&aux_path, aux_corrupt).unwrap();
+    }
+    store.save().unwrap();
+    for aux_name in [
+        "shortcuts.ini",
+        "excluded_apps.ini",
+        "app_profiles.ini",
+        "user_english.txt",
+    ] {
+        let aux_backup = dir.join(format!("{aux_name}.corrupt.bak"));
+        assert!(
+            aux_backup.exists(),
+            "{aux_name} non-UTF-8 file must be backed up before overwrite"
+        );
+        assert_eq!(
+            std::fs::read(&aux_backup).unwrap(),
+            [0xFEu8, 0xFF, 0x99, 0x80]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -160,7 +160,7 @@ fn recording_and_waiting_monotonic_timeouts_expire_late_results() {
     let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
     let mut clipboard = FakeClipboard::with_items(Vec::new());
 
-    // 5-minute recording timeout.
+    // Max recording duration gracefully auto-stops and transcribes instead of discarding speech.
     let cmds1 = ctrl.handle_hotkey_signal(HotkeySignal::TogglePressed, &clock, &targets);
     let sid1 = extract_started_session(&cmds1);
     clock.advance(Duration::from_secs(DEFAULT_MAX_RECORDING_SECS - 1));
@@ -168,9 +168,19 @@ fn recording_and_waiting_monotonic_timeouts_expire_late_results() {
     clock.advance(Duration::from_secs(1));
     assert_eq!(
         ctrl.tick(&clock),
+        vec![HostCommand::SessionStop {
+            session_id: sid1,
+            reason: StopReason::MaxDuration,
+        }]
+    );
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Waiting);
+    // If no result arrives before the wait cap, WaitTimeout cancels cleanly.
+    clock.advance(Duration::from_secs(DEFAULT_MAX_WAIT_SECS));
+    assert_eq!(
+        ctrl.tick(&clock),
         vec![HostCommand::SessionCancel {
             session_id: sid1,
-            reason: CancelReason::RecordingTimeout,
+            reason: CancelReason::WaitTimeout,
         }]
     );
     assert_eq!(ctrl.phase_kind(), HostPhaseKind::Ready);
@@ -513,7 +523,7 @@ fn poll_target_recording_allows_unverifiable_and_activity_epoch_but_cancels_real
 
     // 1) Unknown/unverifiable target allows hold-only recording without poll_target cancelling.
     let mut unknown = safe_target(0);
-    unknown.continuity_verifiable = false;
+    unknown.continuity = seamora_host_policy::target::ContinuityConfidence::Unverifiable;
     let unknown_targets = FakeTargetProvider::new(unknown);
     let cmds = ctrl.handle_hotkey_signal(HotkeySignal::PttDown, &clock, &unknown_targets);
     let sid_unknown = extract_started_session(&cmds);
@@ -564,13 +574,15 @@ fn poll_target_recording_allows_unverifiable_and_activity_epoch_but_cancels_real
     assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
 
     // A transient unverifiable snapshot while Recording also must NOT cancel recording.
-    targets.update_snapshot(|s| s.continuity_verifiable = false);
+    targets.update_snapshot(|s| {
+        s.continuity = seamora_host_policy::target::ContinuityConfidence::Unverifiable;
+    });
     assert!(ctrl.poll_target(&targets).is_empty());
     assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
 
     // Restoring verifiability with a real target mismatch (window change) DOES cancel recording.
     targets.update_snapshot(|s| {
-        s.continuity_verifiable = true;
+        s.continuity = seamora_host_policy::target::ContinuityConfidence::VerifiedEditor;
         s.window.as_mut().unwrap().window_id = 777;
     });
     assert_eq!(
@@ -613,6 +625,109 @@ fn poll_target_recording_allows_unverifiable_and_activity_epoch_but_cancels_real
         res3.as_slice(),
         [HostCommand::InsertResult(r)]
             if r.session_id == sid3 && r.status == InsertStatus::HeldUnknownSafety
+    ));
+    assert!(sink.calls.is_empty());
+}
+
+#[test]
+fn coarse_container_forbids_clipboard_paste_and_detects_input_source_token_change() {
+    use seamora_host_policy::clipboard::ClipboardItem;
+    use seamora_host_policy::target::{ContinuityCheck, ContinuityConfidence, ContinuityMismatch};
+
+    // 1) Coarse container with clipboard_paste_allowed=true and unicode_direct_allowed=false
+    // must HOLD instead of escalating to clipboard paste.
+    let clock = FakeClock::new(1_000);
+    let mut snap = safe_target(0);
+    snap.continuity = ContinuityConfidence::CoarseContainer;
+    snap.app.clipboard_paste_allowed = true;
+    snap.app.unicode_direct_allowed = false;
+    snap.security.input_source_token = Some(1001);
+
+    let targets = FakeTargetProvider::new(snap.clone());
+    let mut ctrl = make_ready_controller();
+    let cmds = ctrl.handle_hotkey_signal(HotkeySignal::PttDown, &clock, &targets);
+    let sid = extract_started_session(&cmds);
+    ctrl.handle_hotkey_signal(HotkeySignal::PttUp, &clock, &targets);
+
+    let word_reset = Rc::new(WordResetSync::new());
+    let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
+    let mut clipboard = FakeClipboard::with_items(vec![ClipboardItem {
+        format_id: "public.utf8-plain-text".to_string(),
+        bytes: b"keep me".to_vec(),
+    }]);
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &targets,
+        sink: &mut sink,
+        clipboard: &mut clipboard,
+        word_reset: &word_reset,
+    };
+    let long_text = "a".repeat(120);
+    let res = ctrl.handle_insert(sid, &long_text, &mut rt);
+    assert!(matches!(
+        res.as_slice(),
+        [HostCommand::InsertResult(r)]
+            if r.session_id == sid && r.status == InsertStatus::HeldUnknownSafety
+    ));
+    assert!(sink.calls.is_empty(), "coarse container must not paste");
+    assert_eq!(clipboard.write_calls, 0);
+    assert_eq!(clipboard.items[0].bytes, b"keep me");
+
+    // 2) Switching Dvorak -> ABC changes `input_source_token` even though both are Latin,
+    // breaking CoarseContainer continuity.
+    let mut switched = snap.clone();
+    switched.security.input_source_token = Some(2002);
+    assert_eq!(
+        snap.check_continuity(&switched),
+        ContinuityCheck::Changed(ContinuityMismatch::KeyboardLayoutChanged)
+    );
+}
+
+#[test]
+fn transient_unverifiable_during_recording_invalidates_later_auto_insert() {
+    use seamora_host_policy::target::ContinuityConfidence;
+
+    let clock = FakeClock::new(1_000);
+    let targets = FakeTargetProvider::new(safe_target(0));
+    let mut ctrl = make_ready_controller();
+
+    let cmds = ctrl.handle_hotkey_signal(HotkeySignal::PttDown, &clock, &targets);
+    let sid = extract_started_session(&cmds);
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
+
+    // Transient accessibility loss while recording does not abort recording, but advances
+    // activity epoch so blind-spot recovery cannot silently auto-insert later.
+    targets.update_snapshot(|s| {
+        s.continuity = ContinuityConfidence::Unverifiable;
+    });
+    assert!(ctrl.poll_target(&targets).is_empty());
+    assert_eq!(ctrl.phase_kind(), HostPhaseKind::Recording);
+
+    // Target looks identical again before PttUp and insertion.
+    targets.update_snapshot(|s| {
+        s.continuity = ContinuityConfidence::VerifiedEditor;
+    });
+    ctrl.handle_hotkey_signal(HotkeySignal::PttUp, &clock, &targets);
+
+    let word_reset = Rc::new(WordResetSync::new());
+    let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
+    let mut clipboard = FakeClipboard::with_items(Vec::new());
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &targets,
+        sink: &mut sink,
+        clipboard: &mut clipboard,
+        word_reset: &word_reset,
+    };
+    let res = ctrl.handle_insert(sid, "must hold", &mut rt);
+    assert!(matches!(
+        res.as_slice(),
+        [HostCommand::InsertResult(r)]
+            if r.session_id == sid && r.status == InsertStatus::FocusChanged
     ));
     assert!(sink.calls.is_empty());
 }

@@ -8,7 +8,8 @@
 //! UIA-eligible targets.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::MonotonicTime;
 
@@ -30,6 +31,12 @@ pub const OLD_FIELD_GUARD_MS: u64 = 100;
 
 /// Cold-browser retry delays when UIA initially returns a coarse container (`Document`/`Window`).
 pub const COLD_CONTAINER_RETRIES_MS: [u64; 3] = [50, 150, 400];
+
+/// Hard upper bound for transient raw pass-through while awaiting the first timeout's 120 ms retry.
+pub const TIMEOUT_RETRY_BYPASS_MS: u64 = 220;
+
+/// Bounded retry delays when UIA transiently reports `Unavailable` (separate from timeout backoff).
+pub const UNAVAILABLE_RETRIES_MS: [u64; 1] = [NAV_RETRY_PROBE_MS];
 
 /// Number of consecutive probe timeouts for one PID before backing off.
 pub const PID_BACKOFF_THRESHOLD: u8 = 2;
@@ -286,7 +293,10 @@ pub struct PasswordGuardState {
     old_field_guard_until: Option<MonotonicTime>,
     transition_bypass_until: Option<MonotonicTime>,
     sticky_password_until: Option<MonotonicTime>,
+    allow_transient_bypass: bool,
     cold_retry_count: u8,
+    timeout_retry_count: u8,
+    unavailable_retry_count: u8,
     /// Bounded FIFO set of hashed `RuntimeId` tokens confirmed as password fields (for eye-toggle latch).
     latched_tokens: VecDeque<u64>,
     pid_backoffs: HashMap<u32, PidBackoff>,
@@ -337,11 +347,15 @@ impl PasswordGuardState {
         self.old_field_guard_until = None;
         self.sticky_password_until = None;
         self.cold_retry_count = 0;
+        self.timeout_retry_count = 0;
+        self.unavailable_retry_count = 0;
 
         if !in_scope || root_hwnd == 0 || self.is_pid_backed_off(pid, now) {
+            self.allow_transient_bypass = false;
             self.transition_bypass_until = None;
             return ProbeSchedule::None;
         }
+        self.allow_transient_bypass = true;
         self.transition_bypass_until = Some(MonotonicTime(
             now.as_millis().saturating_add(TRANSITION_PASS_THROUGH_MS),
         ));
@@ -360,12 +374,15 @@ impl PasswordGuardState {
         if self.is_pid_backed_off(self.pid, now) {
             // Fail open on backed-off PIDs rather than staying stuck in ConfirmedPassword.
             self.verdict = FieldPasswordClass::Unknown;
+            self.allow_transient_bypass = false;
             self.transition_bypass_until = None;
             return ProbeSchedule::None;
         }
 
         self.generation = self.generation.wrapping_add(1);
         self.cold_retry_count = 0;
+        self.timeout_retry_count = 0;
+        self.unavailable_retry_count = 0;
 
         match trigger {
             NavigationTrigger::Enter => {
@@ -373,6 +390,7 @@ impl PasswordGuardState {
                 // takes >35ms); only schedule a background check at 120ms for autofocused forms.
                 // Also unlatch the current element token so SPA form submissions that reuse the
                 // same `<input>` DOM node (password -> text) don't stay falsely latched.
+                self.allow_transient_bypass = false;
                 if let Some(tok) = self.current_token {
                     self.unlatch_token(tok);
                 }
@@ -389,6 +407,7 @@ impl PasswordGuardState {
                     ));
                 }
                 self.verdict = FieldPasswordClass::Unknown;
+                self.allow_transient_bypass = true;
                 self.pre_nav_token = self.current_token;
                 self.old_field_guard_until = Some(MonotonicTime(
                     now.as_millis().saturating_add(OLD_FIELD_GUARD_MS),
@@ -409,6 +428,7 @@ impl PasswordGuardState {
                     ));
                 }
                 self.verdict = FieldPasswordClass::Unknown;
+                self.allow_transient_bypass = true;
                 // Preserve any active Tab/Click old-field guard so an early container
                 // EVENT_OBJECT_FOCUS cannot wipe the guard before the renderer moves DOM focus.
                 if !self.old_field_guard_until.is_some_and(|until| now < until) {
@@ -458,22 +478,52 @@ impl PasswordGuardState {
                 self.stats.timeouts = self.stats.timeouts.saturating_add(1);
                 let entry = self.pid_backoffs.entry(pid).or_default();
                 entry.consecutive_timeouts = entry.consecutive_timeouts.saturating_add(1);
-                if entry.consecutive_timeouts >= PID_BACKOFF_THRESHOLD {
+                let backed_off = entry.consecutive_timeouts >= PID_BACKOFF_THRESHOLD;
+                if backed_off {
                     entry.cooldown_until = Some(MonotonicTime(
                         now.as_millis().saturating_add(PID_BACKOFF_MS),
                     ));
                 }
-                // Fail open on timeouts rather than staying locked in ConfirmedPassword (any
-                // active sticky_password_until still provides a bounded 1s hold).
+                // Committee converged fail-open recovery: on the first timeout before PID backoff,
+                // schedule one bounded retry (120 ms) and—when transition pass-through is allowed
+                // (never after Enter)—hold raw pass-through under a short hard deadline so slow
+                // first-probe cold browsers still protect passwords without locking ordinary typing.
+                // On the second consecutive timeout, fail open immediately with the 30s PID backoff.
                 self.verdict = FieldPasswordClass::Unknown;
-                self.transition_bypass_until = None;
-                ProbeResultEffect::Settled
+                if !backed_off && self.timeout_retry_count == 0 {
+                    self.timeout_retry_count = 1;
+                    self.transition_bypass_until = if self.allow_transient_bypass {
+                        Some(MonotonicTime(
+                            now.as_millis().saturating_add(TIMEOUT_RETRY_BYPASS_MS),
+                        ))
+                    } else {
+                        None
+                    };
+                    ProbeResultEffect::ScheduleRetryAfter(NAV_RETRY_PROBE_MS)
+                } else {
+                    self.transition_bypass_until = None;
+                    ProbeResultEffect::Settled
+                }
             }
             PasswordProbeOutcome::Unavailable => {
-                self.reset_pid_timeouts(pid);
+                // Keep PID timeout counter intact (alternating TimedOut/Unavailable must not reset
+                // timeout backoff) and grant a separate bounded retry budget without extending
+                // pass-through on unsupported apps that perpetually report Unavailable.
                 self.verdict = FieldPasswordClass::Unknown;
-                self.transition_bypass_until = None;
-                ProbeResultEffect::Settled
+                let idx = usize::from(self.unavailable_retry_count);
+                if let Some(&delay_ms) = UNAVAILABLE_RETRIES_MS.get(idx) {
+                    self.unavailable_retry_count = self.unavailable_retry_count.saturating_add(1);
+                    if !self
+                        .transition_bypass_until
+                        .is_some_and(|until| now < until)
+                    {
+                        self.transition_bypass_until = None;
+                    }
+                    ProbeResultEffect::ScheduleRetryAfter(delay_ms)
+                } else {
+                    self.transition_bypass_until = None;
+                    ProbeResultEffect::Settled
+                }
             }
             PasswordProbeOutcome::Observed {
                 is_password,
@@ -527,7 +577,12 @@ impl PasswordGuardState {
                 // retries while the accessibility tree warms up.
                 if is_coarse_container {
                     self.verdict = FieldPasswordClass::Unknown;
-                    self.transition_bypass_until = None;
+                    if !self
+                        .transition_bypass_until
+                        .is_some_and(|until| now < until)
+                    {
+                        self.transition_bypass_until = None;
+                    }
                     let idx = usize::from(self.cold_retry_count);
                     if let Some(&delay_ms) = COLD_CONTAINER_RETRIES_MS.get(idx) {
                         self.cold_retry_count = self.cold_retry_count.saturating_add(1);
@@ -568,7 +623,10 @@ impl PasswordGuardState {
         self.old_field_guard_until = None;
         self.transition_bypass_until = None;
         self.sticky_password_until = None;
+        self.allow_transient_bypass = false;
         self.cold_retry_count = 0;
+        self.timeout_retry_count = 0;
+        self.unavailable_retry_count = 0;
         self.latched_tokens.clear();
         self.pid_backoffs.clear();
     }
@@ -758,6 +816,343 @@ impl AtomicPasswordDecision {
             }
             _ => KeyboardPasswordDecision::Allow,
         }
+    }
+}
+
+/// Target switch snapshot delivered from the keyboard hook thread into [`PasswordMonitorCore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetSwitchCmd {
+    pub now_ms: u64,
+    pub root_hwnd: u64,
+    pub focus_hwnd: u64,
+    pub fg_pid: u32,
+    pub focus_pid: u32,
+    pub in_scope: bool,
+}
+
+/// Lossless POD mailbox connecting the hook/listener threads to the asynchronous UIA worker.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordMonitorMailbox {
+    pub pending_session_resume: bool,
+    pub pending_target: Option<TargetSwitchCmd>,
+    pub pending_nav: Option<(u64, NavigationTrigger)>,
+    pub pending_focus_event: Option<(u64, u64)>, // (now_ms, root_hwnd)
+}
+
+impl PasswordMonitorMailbox {
+    pub const fn has_pending(&self) -> bool {
+        self.pending_session_resume
+            || self.pending_target.is_some()
+            || self.pending_nav.is_some()
+            || self.pending_focus_event.is_some()
+    }
+}
+
+/// Pure safe Rust generation-synchronized coordinator shared between low-level keyboard hook,
+/// WinEvent focus listener, and UIA worker threads.
+///
+/// All decision publications and RPC result commits are validated against `probe_epoch` and the
+/// mailbox under a tiny, non-blocking `Mutex<PasswordMonitorMailbox>` (never held across UIA/COM
+/// RPCs, sleeps, or external callbacks) so no obsolete command or in-flight probe can ever
+/// overwrite a newer hook decision or mutate committed [`PasswordGuardState`].
+pub struct PasswordMonitorCore {
+    decision: AtomicPasswordDecision,
+    probe_epoch: AtomicU64,
+    shutdown: AtomicBool,
+    active_root_hwnd: AtomicU64,
+    active_focus_hwnd: AtomicU64,
+    active_focus_pid: AtomicU32,
+    active_in_scope: AtomicBool,
+    backed_off_pid: AtomicU32,
+    backed_off_until_ms: AtomicU64,
+    uia_confirmed: AtomicBool,
+    mailbox: Mutex<PasswordMonitorMailbox>,
+}
+
+impl Default for PasswordMonitorCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PasswordMonitorCore {
+    pub fn new() -> Self {
+        Self {
+            decision: AtomicPasswordDecision::new(),
+            probe_epoch: AtomicU64::new(1),
+            shutdown: AtomicBool::new(false),
+            active_root_hwnd: AtomicU64::new(0),
+            active_focus_hwnd: AtomicU64::new(0),
+            active_focus_pid: AtomicU32::new(0),
+            active_in_scope: AtomicBool::new(false),
+            backed_off_pid: AtomicU32::new(0),
+            backed_off_until_ms: AtomicU64::new(0),
+            uia_confirmed: AtomicBool::new(false),
+            mailbox: Mutex::new(PasswordMonitorMailbox::default()),
+        }
+    }
+
+    pub fn load_decision(
+        &self,
+        now: MonotonicTime,
+        root_hwnd: u64,
+        focus_hwnd: u64,
+    ) -> KeyboardPasswordDecision {
+        self.decision.load_decision(now, root_hwnd, focus_hwnd)
+    }
+
+    pub fn probe_epoch(&self) -> u64 {
+        self.probe_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub fn is_uia_confirmed(&self) -> bool {
+        self.uia_confirmed.load(Ordering::Acquire)
+    }
+
+    pub fn is_pid_backed_off_now(&self, pid: u32, now_ms: u64) -> bool {
+        pid != 0
+            && self.backed_off_pid.load(Ordering::Acquire) == pid
+            && now_ms < self.backed_off_until_ms.load(Ordering::Acquire)
+    }
+
+    fn publish_backoff_locked(&self, pid: u32, until: Option<MonotonicTime>) {
+        if let Some(deadline) = until {
+            self.backed_off_until_ms
+                .store(deadline.as_millis(), Ordering::Release);
+            self.backed_off_pid.store(pid, Ordering::Release);
+        } else if self.backed_off_pid.load(Ordering::Acquire) == pid {
+            self.backed_off_pid.store(0, Ordering::Release);
+            self.backed_off_until_ms.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn post_target_switch(&self, cmd: TargetSwitchCmd) {
+        if let Ok(mut mb) = self.mailbox.lock() {
+            self.probe_epoch.fetch_add(1, Ordering::AcqRel);
+            self.uia_confirmed.store(false, Ordering::Release);
+            if !cmd.in_scope || cmd.root_hwnd == 0 {
+                self.decision.store_allow();
+                self.active_root_hwnd.store(0, Ordering::Release);
+                self.active_focus_hwnd.store(0, Ordering::Release);
+                self.active_focus_pid.store(0, Ordering::Release);
+                self.active_in_scope.store(false, Ordering::Release);
+            } else {
+                if !self.is_pid_backed_off_now(cmd.focus_pid, cmd.now_ms) {
+                    self.decision.store_transition(
+                        cmd.root_hwnd,
+                        cmd.focus_hwnd,
+                        MonotonicTime::from_millis(
+                            cmd.now_ms.saturating_add(TRANSITION_PASS_THROUGH_MS),
+                        ),
+                    );
+                } else {
+                    self.decision.store_allow();
+                }
+                self.active_root_hwnd
+                    .store(cmd.root_hwnd, Ordering::Release);
+                self.active_focus_hwnd
+                    .store(cmd.focus_hwnd, Ordering::Release);
+                self.active_focus_pid
+                    .store(cmd.focus_pid, Ordering::Release);
+                self.active_in_scope.store(true, Ordering::Release);
+            }
+            mb.pending_target = Some(cmd);
+            mb.pending_nav = None;
+            mb.pending_focus_event = None;
+        }
+    }
+
+    pub fn post_navigation(
+        &self,
+        now_ms: u64,
+        root_hwnd: u64,
+        focus_hwnd: u64,
+        trigger: NavigationTrigger,
+    ) {
+        if let Ok(mut mb) = self.mailbox.lock() {
+            self.probe_epoch.fetch_add(1, Ordering::AcqRel);
+            if matches!(trigger, NavigationTrigger::Tab | NavigationTrigger::Click) {
+                let focus_pid = self.active_focus_pid.load(Ordering::Acquire);
+                let cur = self.decision.load_decision(
+                    MonotonicTime::from_millis(now_ms),
+                    root_hwnd,
+                    focus_hwnd,
+                );
+                if cur.is_confirmed_password() {
+                    self.decision.store_sticky(
+                        root_hwnd,
+                        focus_hwnd,
+                        MonotonicTime::from_millis(now_ms.saturating_add(STICKY_PASSWORD_MS)),
+                    );
+                } else if matches!(
+                    cur,
+                    KeyboardPasswordDecision::Allow | KeyboardPasswordDecision::TransitionBypass
+                ) && !self.is_pid_backed_off_now(focus_pid, now_ms)
+                {
+                    self.decision.store_transition(
+                        root_hwnd,
+                        focus_hwnd,
+                        MonotonicTime::from_millis(
+                            now_ms.saturating_add(TRANSITION_PASS_THROUGH_MS),
+                        ),
+                    );
+                }
+            }
+            mb.pending_nav = Some((now_ms, trigger));
+        }
+    }
+
+    /// Record an `EVENT_OBJECT_FOCUS` inside the active foreground window tree.
+    /// Advances `probe_epoch` AND synchronously publishes the bounded transition (or sticky)
+    /// protection under the mailbox lock so immediate typing during an in-flight ordinary-field
+    /// RPC is protected right away (respecting PID backoff and preserving Enter policy).
+    pub fn post_focus_event(&self, now_ms: u64, root_hwnd: u64) -> bool {
+        if self.shutdown.load(Ordering::Acquire) || !self.active_in_scope.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut mb) = self.mailbox.lock() else {
+            return false;
+        };
+        if self.shutdown.load(Ordering::Acquire)
+            || !self.active_in_scope.load(Ordering::Acquire)
+            || self.active_root_hwnd.load(Ordering::Acquire) != root_hwnd
+            || root_hwnd == 0
+        {
+            return false;
+        }
+        self.probe_epoch.fetch_add(1, Ordering::AcqRel);
+        let focus_hwnd = self.active_focus_hwnd.load(Ordering::Acquire);
+        let focus_pid = self.active_focus_pid.load(Ordering::Acquire);
+        let cur =
+            self.decision
+                .load_decision(MonotonicTime::from_millis(now_ms), root_hwnd, focus_hwnd);
+        if cur.is_confirmed_password() {
+            self.decision.store_sticky(
+                root_hwnd,
+                focus_hwnd,
+                MonotonicTime::from_millis(now_ms.saturating_add(STICKY_PASSWORD_MS)),
+            );
+        } else if matches!(
+            cur,
+            KeyboardPasswordDecision::Allow | KeyboardPasswordDecision::TransitionBypass
+        ) && !self.is_pid_backed_off_now(focus_pid, now_ms)
+        {
+            self.decision.store_transition(
+                root_hwnd,
+                focus_hwnd,
+                MonotonicTime::from_millis(now_ms.saturating_add(TRANSITION_PASS_THROUGH_MS)),
+            );
+        }
+        mb.pending_focus_event = Some((now_ms, root_hwnd));
+        true
+    }
+
+    pub fn post_session_resume(&self) {
+        if let Ok(mut mb) = self.mailbox.lock() {
+            self.probe_epoch.fetch_add(1, Ordering::AcqRel);
+            self.decision.store_allow();
+            self.backed_off_pid.store(0, Ordering::Release);
+            self.backed_off_until_ms.store(0, Ordering::Release);
+            self.uia_confirmed.store(false, Ordering::Release);
+            self.active_root_hwnd.store(0, Ordering::Release);
+            self.active_focus_hwnd.store(0, Ordering::Release);
+            self.active_focus_pid.store(0, Ordering::Release);
+            self.active_in_scope.store(false, Ordering::Release);
+            mb.pending_session_resume = true;
+            mb.pending_target = None;
+            mb.pending_nav = None;
+            mb.pending_focus_event = None;
+        }
+    }
+
+    pub fn post_shutdown(&self) {
+        if let Ok(mut mb) = self.mailbox.lock() {
+            self.shutdown.store(true, Ordering::SeqCst);
+            self.probe_epoch.fetch_add(1, Ordering::SeqCst);
+            self.decision.store_allow();
+            self.backed_off_pid.store(0, Ordering::Release);
+            self.backed_off_until_ms.store(0, Ordering::Release);
+            self.uia_confirmed.store(false, Ordering::Release);
+            self.active_root_hwnd.store(0, Ordering::Release);
+            self.active_focus_hwnd.store(0, Ordering::Release);
+            self.active_focus_pid.store(0, Ordering::Release);
+            self.active_in_scope.store(false, Ordering::Release);
+            mb.pending_target = None;
+            mb.pending_nav = None;
+            mb.pending_focus_event = None;
+        } else {
+            self.shutdown.store(true, Ordering::SeqCst);
+            self.probe_epoch.fetch_add(1, Ordering::SeqCst);
+            self.decision.store_allow();
+        }
+    }
+
+    /// Atomically snapshot `probe_epoch` and drain all pending mailbox commands.
+    pub fn drain_mailbox(&self) -> Option<(u64, PasswordMonitorMailbox)> {
+        let mut mb = self.mailbox.lock().ok()?;
+        let epoch = self.probe_epoch.load(Ordering::Acquire);
+        let drained = std::mem::take(&mut *mb);
+        Some((epoch, drained))
+    }
+
+    /// Publish worker state derived from a mailbox drain ONLY if no newer hook or focus event
+    /// arrived since `drained_epoch`. Returns `Some(uia_confirmed)` when committed.
+    pub fn commit_drained_if_current(
+        &self,
+        drained_epoch: u64,
+        guard: &PasswordGuardState,
+        now: MonotonicTime,
+        focus_pid: u32,
+    ) -> Option<bool> {
+        let mb = self.mailbox.lock().ok()?;
+        if self.shutdown.load(Ordering::Acquire)
+            || self.probe_epoch.load(Ordering::Acquire) != drained_epoch
+            || mb.has_pending()
+        {
+            return None;
+        }
+        guard.publish_into(now, &self.decision);
+        self.publish_backoff_locked(focus_pid, guard.pid_backoff_until(focus_pid, now));
+        let now_pw = guard.verdict() == FieldPasswordClass::Password;
+        self.uia_confirmed.store(now_pw, Ordering::Release);
+        Some(now_pw)
+    }
+
+    /// Validate `probe_epoch` + mailbox emptiness BEFORE mutating `guard` or publishing shared
+    /// decisions, ensuring a superseded UIA RPC never mutates PID backoff, latches, sticky state,
+    /// or the lock-free keyboard decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_probe_result_if_current(
+        &self,
+        probe_epoch: u64,
+        guard: &mut PasswordGuardState,
+        done_now: MonotonicTime,
+        probe_gen: u64,
+        root_hwnd: u64,
+        focus_hwnd: u64,
+        focus_pid: u32,
+        outcome: PasswordProbeOutcome,
+        elapsed_ms: u64,
+    ) -> Option<(ProbeResultEffect, bool)> {
+        let mb = self.mailbox.lock().ok()?;
+        if self.shutdown.load(Ordering::Acquire)
+            || self.probe_epoch.load(Ordering::Acquire) != probe_epoch
+            || mb.has_pending()
+        {
+            return None;
+        }
+        let effect = guard.on_probe_result(
+            done_now, probe_gen, root_hwnd, focus_hwnd, focus_pid, outcome, elapsed_ms,
+        );
+        guard.publish_into(done_now, &self.decision);
+        self.publish_backoff_locked(focus_pid, guard.pid_backoff_until(focus_pid, done_now));
+        let now_pw = guard.verdict() == FieldPasswordClass::Password;
+        self.uia_confirmed.store(now_pw, Ordering::Release);
+        Some((effect, now_pw))
     }
 }
 
@@ -1257,6 +1652,413 @@ mod tests {
         st.publish_into(t(1900), &atomic);
         assert_eq!(
             atomic.load_decision(t(1900), 10, 20),
+            KeyboardPasswordDecision::Allow
+        );
+    }
+
+    #[test]
+    fn first_timeout_schedules_bounded_retry_and_second_timeout_backs_off() {
+        let mut st = PasswordGuardState::new();
+        let atomic = AtomicPasswordDecision::new();
+        assert_eq!(
+            st.on_target_switch(t(100), 10, 20, 77, true),
+            ProbeSchedule::Immediate
+        );
+        let gen1 = st.generation();
+
+        // First timeout on an interactive target switch schedules a 120ms retry and holds a
+        // short hard-bounded pass-through deadline so cold browser probes still protect passwords.
+        assert_eq!(
+            st.on_probe_result(
+                t(300),
+                gen1,
+                10,
+                20,
+                77,
+                PasswordProbeOutcome::TimedOut,
+                200,
+            ),
+            ProbeResultEffect::ScheduleRetryAfter(NAV_RETRY_PROBE_MS)
+        );
+        assert!(!st.is_pid_backed_off(77, t(301)));
+        st.publish_into(t(300), &atomic);
+        assert_eq!(
+            atomic.load_decision(t(420), 10, 20),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+        // Hard deadline fails open cleanly even if the worker never returns.
+        assert_eq!(
+            atomic.load_decision(t(300 + TIMEOUT_RETRY_BYPASS_MS), 10, 20),
+            KeyboardPasswordDecision::Allow
+        );
+
+        // Second consecutive timeout triggers 30s PID backoff and fails open immediately.
+        assert_eq!(
+            st.on_probe_result(
+                t(450),
+                gen1,
+                10,
+                20,
+                77,
+                PasswordProbeOutcome::TimedOut,
+                200,
+            ),
+            ProbeResultEffect::Settled
+        );
+        assert!(st.is_pid_backed_off(77, t(451)));
+        st.publish_into(t(450), &atomic);
+        assert_eq!(
+            atomic.load_decision(t(450), 10, 20),
+            KeyboardPasswordDecision::Allow
+        );
+    }
+
+    #[test]
+    fn unavailable_has_bounded_retry_and_does_not_reset_timeout_backoff() {
+        let mut st = PasswordGuardState::new();
+        st.on_target_switch(t(100), 10, 20, 88, true);
+        let gen1 = st.generation();
+
+        // First timeout increments PID timeout counter to 1.
+        assert_eq!(
+            st.on_probe_result(
+                t(300),
+                gen1,
+                10,
+                20,
+                88,
+                PasswordProbeOutcome::TimedOut,
+                200,
+            ),
+            ProbeResultEffect::ScheduleRetryAfter(NAV_RETRY_PROBE_MS)
+        );
+
+        // Transient Unavailable gets its own bounded retry without resetting PID timeout count.
+        st.on_navigation_trigger(t(400), NavigationTrigger::Click);
+        let gen2 = st.generation();
+        assert_eq!(
+            st.on_probe_result(
+                t(425),
+                gen2,
+                10,
+                20,
+                88,
+                PasswordProbeOutcome::Unavailable,
+                3,
+            ),
+            ProbeResultEffect::ScheduleRetryAfter(NAV_RETRY_PROBE_MS)
+        );
+        // Unexpired 35ms transition bypass is preserved (not extended past 435ms).
+        assert_eq!(
+            st.decision_at(t(430)),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+        assert_eq!(st.decision_at(t(435)), KeyboardPasswordDecision::Allow);
+
+        // Second Unavailable in the same generation settles and fails open.
+        assert_eq!(
+            st.on_probe_result(
+                t(545),
+                gen2,
+                10,
+                20,
+                88,
+                PasswordProbeOutcome::Unavailable,
+                3,
+            ),
+            ProbeResultEffect::Settled
+        );
+
+        // Subsequent timeout MUST still trigger 2-timeout PID backoff (Unavailable didn't reset it).
+        st.on_navigation_trigger(t(600), NavigationTrigger::Tab);
+        let gen3 = st.generation();
+        assert_eq!(
+            st.on_probe_result(
+                t(800),
+                gen3,
+                10,
+                20,
+                88,
+                PasswordProbeOutcome::TimedOut,
+                200,
+            ),
+            ProbeResultEffect::Settled
+        );
+        assert!(st.is_pid_backed_off(88, t(801)));
+    }
+
+    #[test]
+    fn focus_event_during_inflight_rpc_prevents_stale_ordinary_publication_and_mutation() {
+        let core = PasswordMonitorCore::new();
+        let mut guard = PasswordGuardState::new();
+
+        // Establish active in-scope target on HWND 10/20 (PID 42) and drain mailbox.
+        core.post_target_switch(TargetSwitchCmd {
+            now_ms: 1000,
+            root_hwnd: 10,
+            focus_hwnd: 20,
+            fg_pid: 42,
+            focus_pid: 42,
+            in_scope: true,
+        });
+        let (ep1, drained1) = core.drain_mailbox().unwrap();
+        let cmd1 = drained1.pending_target.unwrap();
+        guard.on_target_switch(
+            t(cmd1.now_ms),
+            cmd1.root_hwnd,
+            cmd1.focus_hwnd,
+            cmd1.focus_pid,
+            cmd1.in_scope,
+        );
+        assert_eq!(
+            core.commit_drained_if_current(ep1, &guard, t(1000), 42),
+            Some(false)
+        );
+
+        // First probe confirms password field (token 700).
+        let gen_pw = guard.generation();
+        let commit_pw = core.commit_probe_result_if_current(
+            ep1,
+            &mut guard,
+            t(1010),
+            gen_pw,
+            10,
+            20,
+            42,
+            PasswordProbeOutcome::Observed {
+                is_password: true,
+                is_coarse_container: false,
+                element_token: Some(700),
+            },
+            10,
+        );
+        assert_eq!(commit_pw, Some((ProbeResultEffect::Settled, true)));
+        assert_eq!(
+            core.load_decision(t(1010), 10, 20),
+            KeyboardPasswordDecision::ConfirmedPassword
+        );
+
+        // Snapshot epoch before an in-flight RPC; JS programmatically moves focus -> EVENT_OBJECT_FOCUS!
+        let rpc_epoch = core.probe_epoch();
+        let rpc_gen = guard.generation();
+        assert!(core.post_focus_event(1050, 10));
+
+        // Stale Ordinary (or TimedOut) RPC result MUST be rejected WITHOUT mutating guard state,
+        // latches, PID timeout counters, or published ConfirmedPassword decision!
+        let stale_ord = core.commit_probe_result_if_current(
+            rpc_epoch,
+            &mut guard,
+            t(1060),
+            rpc_gen,
+            10,
+            20,
+            42,
+            PasswordProbeOutcome::Observed {
+                is_password: false,
+                is_coarse_container: false,
+                element_token: Some(999),
+            },
+            15,
+        );
+        assert_eq!(stale_ord, None);
+        assert_eq!(guard.verdict(), FieldPasswordClass::Password);
+        assert_eq!(
+            core.load_decision(t(1060), 10, 20),
+            KeyboardPasswordDecision::StickyPassword
+        );
+
+        // Rejected TimedOut RPC must NOT increment PID backoff or clear verdict.
+        let stale_to = core.commit_probe_result_if_current(
+            rpc_epoch,
+            &mut guard,
+            t(1070),
+            rpc_gen,
+            10,
+            20,
+            42,
+            PasswordProbeOutcome::TimedOut,
+            200,
+        );
+        assert_eq!(stale_to, None);
+        assert_eq!(guard.stats().timeouts, 0);
+        assert!(!guard.is_pid_backed_off(42, t(1071)));
+        assert_eq!(guard.verdict(), FieldPasswordClass::Password);
+    }
+
+    #[test]
+    fn newer_target_or_navigation_after_mailbox_drain_cannot_be_overwritten_by_worker() {
+        let core = PasswordMonitorCore::new();
+        let mut guard = PasswordGuardState::new();
+
+        // Target A (HWND 10/20) starts and is drained by worker.
+        core.post_target_switch(TargetSwitchCmd {
+            now_ms: 1000,
+            root_hwnd: 10,
+            focus_hwnd: 20,
+            fg_pid: 42,
+            focus_pid: 42,
+            in_scope: true,
+        });
+        let (ep_a, drained_a) = core.drain_mailbox().unwrap();
+        let cmd_a = drained_a.pending_target.unwrap();
+
+        // Before worker commits Target A, hook immediately switches to Target B (HWND 30/40)
+        // and arms a fresh TransitionBypass for Target B!
+        core.post_target_switch(TargetSwitchCmd {
+            now_ms: 1005,
+            root_hwnd: 30,
+            focus_hwnd: 40,
+            fg_pid: 99,
+            focus_pid: 99,
+            in_scope: true,
+        });
+        assert_eq!(
+            core.load_decision(t(1010), 30, 40),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+
+        // Worker finishes applying drained Target A and attempts to publish -> MUST be rejected!
+        guard.on_target_switch(
+            t(cmd_a.now_ms),
+            cmd_a.root_hwnd,
+            cmd_a.focus_hwnd,
+            cmd_a.focus_pid,
+            cmd_a.in_scope,
+        );
+        assert_eq!(
+            core.commit_drained_if_current(ep_a, &guard, t(1000), 42),
+            None
+        );
+        // Target B's TransitionBypass remains completely intact!
+        assert_eq!(
+            core.load_decision(t(1010), 30, 40),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+
+        // Next drain processes Target B and commits cleanly.
+        let (ep_b, drained_b) = core.drain_mailbox().unwrap();
+        let cmd_b = drained_b.pending_target.unwrap();
+        assert_eq!(cmd_b.root_hwnd, 30);
+        guard.on_target_switch(
+            t(cmd_b.now_ms),
+            cmd_b.root_hwnd,
+            cmd_b.focus_hwnd,
+            cmd_b.focus_pid,
+            cmd_b.in_scope,
+        );
+        assert_eq!(
+            core.commit_drained_if_current(ep_b, &guard, t(1005), 99),
+            Some(false)
+        );
+        assert_eq!(
+            core.load_decision(t(1015), 30, 40),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+
+        // Same check for navigation arriving right after mailbox drain.
+        let (ep_nav_prev, _) = core.drain_mailbox().unwrap();
+        core.post_navigation(1050, 30, 40, NavigationTrigger::Tab);
+        assert_eq!(
+            core.load_decision(t(1060), 30, 40),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+        assert_eq!(
+            core.commit_drained_if_current(ep_nav_prev, &guard, t(1050), 99),
+            None
+        );
+        assert_eq!(
+            core.load_decision(t(1060), 30, 40),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+    }
+
+    #[test]
+    fn focus_event_during_ordinary_field_rpc_publishes_immediate_bounded_protection_before_drain() {
+        let core = PasswordMonitorCore::new();
+        let mut guard = PasswordGuardState::new();
+
+        // Establish an ordinary web field with published `Allow`.
+        core.post_target_switch(TargetSwitchCmd {
+            now_ms: 1000,
+            root_hwnd: 10,
+            focus_hwnd: 20,
+            fg_pid: 42,
+            focus_pid: 42,
+            in_scope: true,
+        });
+        let (ep0, _) = core.drain_mailbox().unwrap();
+        guard.on_target_switch(t(1000), 10, 20, 42, true);
+        let gen0 = guard.generation();
+        assert_eq!(
+            core.commit_probe_result_if_current(
+                ep0,
+                &mut guard,
+                t(1010),
+                gen0,
+                10,
+                20,
+                42,
+                PasswordProbeOutcome::Observed {
+                    is_password: false,
+                    is_coarse_container: false,
+                    element_token: Some(111),
+                },
+                10,
+            ),
+            Some((ProbeResultEffect::Settled, false))
+        );
+        assert_eq!(
+            core.load_decision(t(1015), 10, 20),
+            KeyboardPasswordDecision::Allow
+        );
+
+        // Programmatic JS focus event arrives while another ordinary-field RPC is still running.
+        assert!(core.post_focus_event(1020, 10));
+
+        // BEFORE the worker even drains the mailbox, immediate bounded TransitionBypass is active!
+        assert_eq!(
+            core.load_decision(t(1025), 10, 20),
+            KeyboardPasswordDecision::TransitionBypass
+        );
+        // Bounded: expires cleanly to Allow after TRANSITION_PASS_THROUGH_MS if unresolved.
+        assert_eq!(
+            core.load_decision(t(1020 + TRANSITION_PASS_THROUGH_MS + 1), 10, 20),
+            KeyboardPasswordDecision::Allow
+        );
+
+        // Enter policy preserved: Enter navigation does NOT arm TransitionBypass from Allow.
+        let _ = core.drain_mailbox();
+        assert_eq!(
+            core.load_decision(t(1100), 10, 20),
+            KeyboardPasswordDecision::Allow
+        );
+        core.post_navigation(1100, 10, 20, NavigationTrigger::Enter);
+        assert_eq!(
+            core.load_decision(t(1105), 10, 20),
+            KeyboardPasswordDecision::Allow
+        );
+
+        // PID backoff respected: backed-off PID does NOT get TransitionBypass on focus event.
+        let (ep1, _) = core.drain_mailbox().unwrap();
+        let gen1 = guard.generation();
+        for i in 0..PID_BACKOFF_THRESHOLD {
+            let ts = 1200 + u64::from(i) * 10;
+            let _ = core.commit_probe_result_if_current(
+                ep1,
+                &mut guard,
+                t(ts),
+                gen1,
+                10,
+                20,
+                42,
+                PasswordProbeOutcome::TimedOut,
+                200,
+            );
+        }
+        assert!(core.is_pid_backed_off_now(42, 1250));
+        assert!(core.post_focus_event(1250, 10));
+        assert_eq!(
+            core.load_decision(t(1255), 10, 20),
             KeyboardPasswordDecision::Allow
         );
     }

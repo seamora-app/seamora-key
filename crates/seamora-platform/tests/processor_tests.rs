@@ -1129,7 +1129,28 @@ fn esc_restore_processor_edge_cases() {
     assert_eq!(p.engine().word(), "");
 }
 
-fn simulate_stream(opts: &Options, opts_gen: u64, seq: &[char]) -> String {
+fn pop_editor_unit(screen: &mut String, grapheme_mode: bool) {
+    if grapheme_mode {
+        use unicode_segmentation::UnicodeSegmentation;
+        if let Some((idx, _)) = screen.grapheme_indices(true).next_back() {
+            screen.truncate(idx);
+        }
+    } else {
+        screen.pop();
+    }
+}
+
+fn simulate_stream_with_nfd(
+    opts: &Options,
+    opts_gen: u64,
+    seq: &[char],
+    nfd_mode: seamora_platform::hook::processor::NfdBackspaceMode,
+) -> (String, String) {
+    use seamora_core::converter::Charset;
+    use seamora_platform::hook::processor::NfdBackspaceMode;
+
+    let grapheme_bs =
+        opts.encoding == Charset::UnicodeNfd && nfd_mode == NfdBackspaceMode::GraphemeCluster;
     let mut p = HookProcessor::new();
     let mut screen = String::new();
     for &ch in seq {
@@ -1144,16 +1165,20 @@ fn simulate_stream(opts: &Options, opts_gen: u64, seq: &[char]) -> String {
             ),
             _ => panic!("unsupported test char {ch:?}"),
         };
-        let action = p.handle_key(
+        let action = p.handle_key_at_with_encoding_and_nfd(
             key(lk, raw, true, shift, false, false, false, false),
             opts,
             opts_gen,
+            opts.encoding,
+            nfd_mode,
             true,
+            0,
+            None,
         );
         match action {
             HookAction::PassThrough => match lk {
                 LogicalKey::Backspace => {
-                    screen.pop();
+                    pop_editor_unit(&mut screen, grapheme_bs);
                 }
                 LogicalKey::Escape => {}
                 LogicalKey::Space => screen.push(' '),
@@ -1163,7 +1188,7 @@ fn simulate_stream(opts: &Options, opts_gen: u64, seq: &[char]) -> String {
             HookAction::Swallow | HookAction::ToggleMode | HookAction::ToggleCapsLock => {}
             HookAction::Inject { edit, trailing } => {
                 for _ in 0..edit.delete {
-                    screen.pop();
+                    pop_editor_unit(&mut screen, grapheme_bs);
                 }
                 screen.push_str(&edit.insert);
                 if let TrailingAction::Char(t) = trailing {
@@ -1172,7 +1197,17 @@ fn simulate_stream(opts: &Options, opts_gen: u64, seq: &[char]) -> String {
             }
         }
     }
-    screen
+    (screen, p.engine().word().to_string())
+}
+
+fn simulate_stream(opts: &Options, opts_gen: u64, seq: &[char]) -> String {
+    simulate_stream_with_nfd(
+        opts,
+        opts_gen,
+        seq,
+        seamora_platform::hook::processor::NfdBackspaceMode::GraphemeCluster,
+    )
+    .0
 }
 
 #[test]
@@ -1205,7 +1240,8 @@ fn p0_live_encoding_tcvn3_vni_nfd_viqr_with_backspace_esc_and_shortcuts() {
     let out_vni_esc = simulate_stream(&vni, 4, &['l', 'a', 'f', '\x1B']);
     assert_eq!(out_vni_esc, "laf");
 
-    // 5. Unicode NFD live typing + Backspace on 3-codepoint vowel `e\u{0302}\u{0301}` ("tiế" -> "ti")
+    // 5. Unicode NFD live typing, tone edits, Esc restore, and Backspace in both grapheme-cluster
+    // editors (macOS, Chromium/Firefox/Electron) and scalar-backspace editors (Win32 Edit/RichEdit).
     let mut nfd = Options::defaults();
     nfd.encoding = Charset::UnicodeNfd;
     let out_nfd = simulate_stream(&nfd, 5, &"tieengs".chars().collect::<Vec<_>>());
@@ -1215,6 +1251,38 @@ fn p0_live_encoding_tcvn3_vni_nfd_viqr_with_backspace_esc_and_shortcuts() {
     );
     let out_nfd_bs = simulate_stream(&nfd, 6, &['t', 'i', 'e', 'e', 's', '\x08']);
     assert_eq!(out_nfd_bs, "ti");
+    // Grapheme-editor NFD tone replacement, tone movement, and Esc restore must never eat base letters.
+    assert_eq!(
+        simulate_stream(&nfd, 8, &['a', 's', 'f']),
+        converter::encode("à", Charset::UnicodeNfd).unwrap()
+    );
+    assert_eq!(
+        simulate_stream(&nfd, 9, &['t', 'i', 'e', 'e', 's', 'f']),
+        converter::encode("tiề", Charset::UnicodeNfd).unwrap()
+    );
+    assert_eq!(
+        simulate_stream(&nfd, 10, &['h', 'o', 'a', 's', 'n']),
+        converter::encode("hoán", Charset::UnicodeNfd).unwrap()
+    );
+    assert_eq!(simulate_stream(&nfd, 11, &['l', 'a', 'f', '\x1B']), "laf");
+    // Scalar-backspace NFD editor parity (Win32 Edit / RichEdit / Word).
+    let (scalar_nfd_bs, _) = simulate_stream_with_nfd(
+        &nfd,
+        12,
+        &['t', 'i', 'e', 'e', 's', '\x08'],
+        seamora_platform::hook::processor::NfdBackspaceMode::UnicodeScalar,
+    );
+    assert_eq!(scalar_nfd_bs, "ti");
+    let (scalar_nfd_tone, _) = simulate_stream_with_nfd(
+        &nfd,
+        13,
+        &['h', 'o', 'a', 's', 'n'],
+        seamora_platform::hook::processor::NfdBackspaceMode::UnicodeScalar,
+    );
+    assert_eq!(
+        scalar_nfd_tone,
+        converter::encode("hoán", Charset::UnicodeNfd).unwrap()
+    );
 
     // 6. Shortcuts under TCVN3: "vn " expands directly into TCVN3 "ViÖt Nam "
     let mut sc_tcvn = Options::defaults();
@@ -2103,4 +2171,116 @@ fn cancel_consumed_key_releases_keyup_and_clears_esc_restored() {
     ));
     p2.cancel_consumed_key(0x1B);
     assert_eq!(p2.take_last_esc_restored(), None);
+}
+
+#[test]
+fn non_us_layout_punct_char_preserves_exact_trailing_character() {
+    let mut p = HookProcessor::new();
+    let opts = Options::defaults();
+    for &ch in b"TOOI" {
+        let _ = p.handle_key(
+            key(
+                LogicalKey::Letter(ch),
+                ch as u32,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            &opts,
+            1,
+            true,
+        );
+    }
+    assert_eq!(p.engine().word(), "tôi");
+
+    // UK keyboard Shift+2 produces '"' instead of US '@' -> deferred/shortcut/boundary delivery
+    // must preserve '"' verbatim.
+    let mut sc_opts = Options::defaults();
+    sc_opts.shortcuts_enabled = true;
+    sc_opts.shortcut_map.insert("vn", "Việt Nam");
+    let mut p2 = HookProcessor::new();
+    for &ch in b"VN" {
+        let _ = p2.handle_key(
+            key(
+                LogicalKey::Letter(ch),
+                ch as u32,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            &sc_opts,
+            2,
+            true,
+        );
+    }
+    let uk_quote = key(
+        LogicalKey::PunctChar('"'),
+        0x32,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(
+        p2.handle_key(uk_quote, &sc_opts, 2, true),
+        HookAction::Inject {
+            edit: Edit {
+                delete: 2,
+                insert: "Việt Nam".to_string(),
+            },
+            trailing: TrailingAction::Char('"'),
+        }
+    );
+}
+
+#[test]
+fn english_repeat_undo_backspace_stays_in_sync_between_screen_and_engine() {
+    use seamora_platform::hook::processor::NfdBackspaceMode;
+
+    let opts = Options::defaults();
+    // 1. Post-boundary: pass -> Space -> BS -> BS => screen "pas" AND engine "pas" (then 't' -> "past").
+    let (screen1, word1) = simulate_stream_with_nfd(
+        &opts,
+        1,
+        &['p', 'a', 's', 's', ' ', '\x08', '\x08'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen1, "pas");
+    assert_eq!(word1, "pas");
+    let (screen1b, word1b) = simulate_stream_with_nfd(
+        &opts,
+        2,
+        &['p', 'a', 's', 's', ' ', '\x08', '\x08', 't'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen1b, "past");
+    assert_eq!(word1b, "past");
+
+    // 2. Mid-word full_raw promotion: password -> BS => screen "passwor" AND engine "passwor".
+    let (screen2, word2) = simulate_stream_with_nfd(
+        &opts,
+        3,
+        &['p', 'a', 's', 's', 'w', 'o', 'r', 'd', '\x08'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen2, "passwor");
+    assert_eq!(word2, "passwor");
+
+    // 3. Mid-word raw fallback: p-a-s-s-w -> BS => screen "pas" AND engine "pas" (not "pass").
+    let (screen3, word3) = simulate_stream_with_nfd(
+        &opts,
+        4,
+        &['p', 'a', 's', 's', 'w', '\x08'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen3, "pas");
+    assert_eq!(word3, "pas");
 }

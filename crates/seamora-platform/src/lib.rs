@@ -1,5 +1,6 @@
 pub mod apps;
 pub mod clipboard;
+pub mod clipboard_chain;
 pub mod conflicts;
 pub mod hook;
 pub mod hotkey;
@@ -170,6 +171,19 @@ pub fn configure_background_app_on_main_thread() {
     {
         macos::dock::set_activation_policy(false);
         macos::hook::register_wake_observers_on_main_thread();
+    }
+}
+
+/// Register an immediate macOS frontmost-application switch callback on the main UI thread so
+/// Excluded Apps, DeliveryMode, and Smart Switch update without waiting for the 250 ms poll.
+pub fn register_macos_app_activate_callback(cb: Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::hook::register_app_activate_callback(cb);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cb;
     }
 }
 

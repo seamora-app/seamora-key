@@ -36,8 +36,8 @@ use seamora_platform::{
     PlatformInputHook, SingleInstanceGuard, activate_app_on_main_thread, check_hotkey_conflicts,
     check_permissions, configure_background_app_on_main_thread,
     configure_hud_window_on_main_thread, is_process_elevated, open_accessibility_settings,
-    open_external_url, paths, platform_startup, prompt_accessibility_permission, restart_as_admin,
-    set_dock_presence_on_main_thread,
+    open_external_url, paths, platform_startup, prompt_accessibility_permission,
+    register_macos_app_activate_callback, restart_as_admin, set_dock_presence_on_main_thread,
 };
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -792,6 +792,11 @@ impl App {
         self.reap_faulted_extension();
         match message {
             Message::InitPlatformOnMainThread => {
+                if let Some(tx) = bridge_tx() {
+                    register_macos_app_activate_callback(Arc::new(move || {
+                        let _ = tx.unbounded_send(PlatformBridgeEvent::RefreshMacContext);
+                    }));
+                }
                 configure_background_app_on_main_thread();
                 let opts = self.store.current();
                 sync_theme_palette(opts.theme_mode);
@@ -1001,9 +1006,9 @@ impl App {
                 self.dispatch_host_event(HostEvent::OptionsChanged)
             }
             Message::RestartAsAdmin => {
-                // Explicitly notify extension and release single-instance lock BEFORE relaunching
-                // elevated so the elevated process never races against sockets/pipes/mutex.
-                self.shutdown_extension_for_exit();
+                // Release keyboard/hotkey hooks and single-instance lock BEFORE relaunching
+                // elevated so the elevated process does not hit the mutex, while keeping the
+                // extension alive until UAC actually succeeds (so UAC Cancel leaves Voice intact).
                 self.hotkey_manager.take();
                 self.hook.take();
                 if let Some(m) = INSTANCE_GUARD.get()
@@ -1015,15 +1020,26 @@ impl App {
                     && !self.windows.values().any(|k| *k == WindowKind::Main);
                 match restart_as_admin(start_tray) {
                     Ok(()) => {
+                        self.shutdown_extension_for_exit();
                         self.tray.take();
                         iced::exit()
                     }
                     Err(e) => {
-                        // User cancelled UAC or OS rejected elevation: restore lock & hook cleanly.
+                        // User cancelled UAC or OS rejected elevation: MUST reacquire single-instance
+                        // ownership BEFORE restoring hooks/hotkeys. If another instance took over
+                        // while UAC was open, shut down cleanly so two keyboard hooks never coexist.
+                        let reacquired = reacquire_instance_lock_after_uac_cancel(
+                            SingleInstanceGuard::acquire(),
+                        );
+                        let Some(guard) = reacquired else {
+                            self.shutdown_extension_for_exit();
+                            self.tray.take();
+                            return iced::exit();
+                        };
                         if let Some(m) = INSTANCE_GUARD.get()
                             && let Ok(mut g) = m.lock()
                         {
-                            *g = SingleInstanceGuard::acquire().ok().flatten();
+                            *g = Some(guard);
                         }
                         if let Some(tx) = bridge_tx() {
                             let sink: seamora_platform::traits::HookEventSink =
@@ -1038,17 +1054,24 @@ impl App {
                                 self.hook_slot.bind_reset_signal(h.voice_reset_signal());
                                 self.hook = Some(h);
                                 self.hook_ok = true;
+                            } else {
+                                self.hook_ok = false;
                             }
                         }
+                        let mut tasks = Vec::new();
                         if let Ok(mgr) = PlatformHotkeyManager::new() {
                             self.hotkey_manager = Some(mgr);
-                            let _ = self.sync_hotkey_on_load();
+                            if let Some(hk_task) = self.sync_hotkey_on_load() {
+                                tasks.push(hk_task);
+                            }
                         }
-                        if self.main_tab == MainTab::Extension {
-                            self.main_tab = MainTab::General;
-                        }
+                        tasks.push(self.dispatch_host_event(HostEvent::HookHealth {
+                            ok: self.hook_ok,
+                            accessibility_granted: self.permission == PermissionStatus::Granted,
+                        }));
                         self.refresh_tray();
-                        self.show_notice(e.to_string())
+                        tasks.push(self.show_notice(e.to_string()));
+                        Task::batch(tasks)
                     }
                 }
             }
@@ -1150,6 +1173,9 @@ impl App {
             Message::RecheckPermissions => {
                 self.permission = check_permissions();
                 self.competing_imes = detect_competing_imes();
+                if let Some(h) = &self.hook {
+                    let _ = h.refresh_context_on_main_thread();
+                }
                 let ext_task = self.dispatch_host_event(HostEvent::HookHealth {
                     ok: self.hook_ok,
                     accessibility_granted: self.permission == PermissionStatus::Granted,
@@ -1189,7 +1215,7 @@ impl App {
                 }
             }
             Message::ShortcutsRestore => {
-                let reloaded = self.store.restore_saved();
+                let reloaded = self.store.restore_shortcuts_only();
                 let text = format_shortcuts_text(&reloaded.shortcut_map);
                 self.shortcuts_editor.reload(text);
                 self.refresh_tray();
@@ -1244,7 +1270,7 @@ impl App {
                 }
             }
             Message::ExcludedAppsRestore => {
-                let reloaded = self.store.restore_saved();
+                let reloaded = self.store.restore_excluded_apps_only();
                 self.excluded_apps_editor
                     .reload_excluded(reloaded.excluded_apps.format_text());
                 self.refresh_tray();
@@ -1311,7 +1337,7 @@ impl App {
                 }
             }
             Message::AppProfilesRestore => {
-                let reloaded = self.store.restore_saved();
+                let reloaded = self.store.restore_app_profiles_only();
                 self.excluded_apps_editor
                     .reload_profiles(reloaded.app_profiles.format_text());
                 self.refresh_tray();
@@ -1338,7 +1364,7 @@ impl App {
                 }
             }
             Message::UserDictRestore => {
-                let reloaded = self.store.restore_saved();
+                let reloaded = self.store.restore_user_english_only();
                 self.excluded_apps_editor
                     .reload_user_dict(reloaded.user_english.format_text());
                 self.refresh_tray();
@@ -2118,8 +2144,9 @@ impl App {
                                     return Task::batch([ext_task, hud_task]);
                                 }
                                 HotkeySlot::OpenConverter => {
-                                    let _ = self.load_clipboard_into_converter();
-                                    return self.open_or_focus(WindowKind::Converter);
+                                    let clip_task = self.load_clipboard_into_converter();
+                                    let open_task = self.open_or_focus(WindowKind::Converter);
+                                    return Task::batch([open_task, clip_task]);
                                 }
                                 HotkeySlot::QuickConvert => {
                                     return self.perform_quick_convert_clipboard();
@@ -2223,6 +2250,7 @@ impl App {
         }
     }
 
+    #[must_use = "returned Task may open a notice dialog and must be executed"]
     fn load_clipboard_into_converter(&mut self) -> Task<Message> {
         let en = self.store.current().english_ui;
         let rich = read_rich_clipboard()
@@ -2654,6 +2682,7 @@ impl App {
         }
     }
 
+    #[must_use = "returned Task may open a hotkey conflict dialog and must be executed"]
     fn sync_hotkey_on_load(&mut self) -> Option<Task<Message>> {
         let o = self.store.current();
         let mut tasks = Vec::new();
@@ -2841,6 +2870,7 @@ impl App {
         Task::none()
     }
 
+    #[must_use = "returned Task opens or focuses the dialog window and must be executed"]
     fn show_notice(&mut self, text: String) -> Task<Message> {
         let en = self.store.current().english_ui;
         self.show_dialog(DialogState {
@@ -2853,6 +2883,7 @@ impl App {
         })
     }
 
+    #[must_use = "returned Task opens or focuses the dialog window and must be executed"]
     fn show_dialog(&mut self, state: DialogState) -> Task<Message> {
         self.dialog_state = Some(state);
         self.open_or_focus(WindowKind::Dialog)
@@ -2867,6 +2898,7 @@ impl App {
         set_dock_presence_on_main_thread(has_normal_window(self.windows.values()));
     }
 
+    #[must_use = "returned Task opens or focuses the window and must be executed"]
     fn open_or_focus(&mut self, kind: WindowKind) -> Task<Message> {
         let mut ext_task = Task::none();
         if kind == WindowKind::Main {
@@ -2949,6 +2981,10 @@ impl App {
         }
         Task::none()
     }
+}
+
+fn reacquire_instance_lock_after_uac_cancel<T>(res: std::io::Result<Option<T>>) -> Option<T> {
+    res.ok().flatten()
 }
 
 #[cfg(test)]
@@ -3053,5 +3089,21 @@ mod tests {
             WindowKind::Main,
             WindowKind::Converter
         ]));
+    }
+
+    #[test]
+    fn uac_cancel_refuses_hook_restart_when_another_instance_owns_lock() {
+        assert_eq!(
+            reacquire_instance_lock_after_uac_cancel(Ok(Some(42))),
+            Some(42)
+        );
+        assert_eq!(
+            reacquire_instance_lock_after_uac_cancel::<i32>(Ok(None)),
+            None
+        );
+        assert_eq!(
+            reacquire_instance_lock_after_uac_cancel::<i32>(Err(std::io::Error::other("busy"))),
+            None
+        );
     }
 }

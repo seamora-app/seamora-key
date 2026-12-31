@@ -151,12 +151,33 @@ pub struct MacOsAppSwitch {
     pub secure_input_blocker: Option<SecureInputInfo>,
 }
 
+/// Global counter bumped immediately when macOS posts `NSWorkspaceDidActivateApplicationNotification`
+/// so background event-tap target continuity checks notice app switches without waiting for the
+/// next full UI refresh cycle.
+static WORKSPACE_ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Notify the macOS context layer immediately upon `NSWorkspaceDidActivateApplicationNotification`.
+pub fn note_workspace_app_activated() {
+    WORKSPACE_ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Snapshot of macOS destination identity used to verify that frontmost app, Secure Event Input,
+/// and application activation generation did not change across clipboard staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacTargetIdentity {
+    pub frontmost_pid: i32,
+    pub secure_input_epoch: u64,
+    pub activation_gen: u64,
+    pub workspace_activation_epoch: u64,
+}
+
 /// Thread-safe cache of macOS frontmost application & keyboard input source state.
 /// Updated strictly on the main thread (avoiding macOS 13+ HIToolbox main-queue assertions),
 /// and read lock-free from the `CGEventTap` thread.
 pub struct MacOsContextCache {
     own_pid: i32,
     frontmost_pid: AtomicI32,
+    activation_gen: AtomicU64,
     is_own_app: AtomicBool,
     is_excluded_app: AtomicBool,
     delivery_mode: AtomicU8, // 0 = Direct, 1 = GuardChar, 2 = Clipboard
@@ -174,6 +195,7 @@ impl MacOsContextCache {
         Self {
             own_pid: std::process::id() as i32,
             frontmost_pid: AtomicI32::new(0),
+            activation_gen: AtomicU64::new(0),
             is_own_app: AtomicBool::new(false),
             is_excluded_app: AtomicBool::new(false),
             delivery_mode: AtomicU8::new(0),
@@ -194,7 +216,7 @@ impl MacOsContextCache {
         let workspace = NSWorkspace::sharedWorkspace();
         if let Some(app) = workspace.frontmostApplication() {
             let pid = app.processIdentifier();
-            self.frontmost_pid.store(pid, Ordering::Release);
+            let prev_pid = self.frontmost_pid.swap(pid, Ordering::AcqRel);
             let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
             let own = pid == self.own_pid || is_own_family_bundle(bundle_id.as_deref());
             self.is_own_app.store(own, Ordering::Release);
@@ -227,6 +249,9 @@ impl MacOsContextCache {
                 }
                 changed
             };
+            if pid != prev_pid || app_changed {
+                self.activation_gen.fetch_add(1, Ordering::AcqRel);
+            }
 
             if !own && let Some(id) = bundle_id {
                 {
@@ -357,6 +382,24 @@ impl MacOsContextCache {
             return false;
         }
         true
+    }
+
+    /// Capture current destination identity (frontmost PID, Secure Event Input epoch, and
+    /// activation generations) for continuity verification across clipboard staging.
+    pub fn target_identity(&self) -> MacTargetIdentity {
+        let _ = self.observe_secure_input();
+        MacTargetIdentity {
+            frontmost_pid: self.frontmost_pid.load(Ordering::Acquire),
+            secure_input_epoch: self.secure_input_epoch.load(Ordering::Acquire),
+            activation_gen: self.activation_gen.load(Ordering::Acquire),
+            workspace_activation_epoch: WORKSPACE_ACTIVATION_EPOCH.load(Ordering::Acquire),
+        }
+    }
+
+    /// Verify both that the destination identity matches `initial` AND that the target is still
+    /// eligible (not own app, not excluded, not Secure Event Input, Latin input source).
+    pub fn is_same_allowed_target(&self, initial: MacTargetIdentity) -> bool {
+        self.is_target_allowed() && self.target_identity() == initial
     }
 }
 
