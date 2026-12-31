@@ -4,7 +4,8 @@ use seamora_input_os::{
     EventMarkerKind, KEYBOARD_INJECTION_MARKER, MarkedEventDisposition, VOICE_INJECTION_MARKER,
     VoiceResetSignal, WINDOWS_ES_PASSWORD, classify_event_marker, classify_macos_hook_event,
     classify_macos_user_data, classify_windows_extra_info, classify_windows_hook_event,
-    is_classic_edit_class, is_classic_password_style,
+    is_classic_edit_class, is_classic_password_style, is_password_capable_edit_class,
+    is_password_capable_edit_style,
 };
 
 #[test]
@@ -201,6 +202,65 @@ fn windows_classic_password_style_matches_edit_and_richedit_only() {
     assert!(!is_classic_password_style("", WINDOWS_ES_PASSWORD));
 }
 
+#[test]
+fn windows_password_capable_edit_class_covers_superclassed_edits_without_false_positives() {
+    // Classic edits
+    assert!(is_password_capable_edit_class("Edit"));
+    assert!(is_password_capable_edit_class("RichEdit20W"));
+    assert!(is_password_capable_edit_class("RICHEDIT50W"));
+
+    // Superclassed Win32 edits (WinForms, VB6, Delphi)
+    assert!(is_password_capable_edit_class(
+        "WindowsForms10.EDIT.app.0.141b42a_r7_ad1"
+    ));
+    assert!(is_password_capable_edit_class("ThunderRT6TextBox"));
+    assert!(is_password_capable_edit_class("ThunderTextBox"));
+    assert!(is_password_capable_edit_class("TEdit"));
+    assert!(is_password_capable_edit_class("TMaskEdit"));
+
+    // Must NOT widen `is_classic_edit_class` (delivery-mode heuristics stay intact).
+    assert!(!is_classic_edit_class(
+        "WindowsForms10.EDIT.app.0.141b42a_r7_ad1"
+    ));
+    assert!(!is_classic_edit_class("ThunderRT6TextBox"));
+    assert!(!is_classic_edit_class("TEdit"));
+
+    // Non-edit controls that reuse style bit 0x20 for unrelated flags must never match.
+    for cls in [
+        "Button",
+        "ListBox",
+        "ComboBox",
+        "Static",
+        "Chrome_WidgetWin_1",
+        "VFP766000000",
+        "WindowsForms10.Window.8.app.0.141b42a_r7_ad1",
+        "",
+    ] {
+        assert!(
+            !is_password_capable_edit_class(cls),
+            "unexpected match for {cls}"
+        );
+        assert!(
+            !is_password_capable_edit_style(cls, WINDOWS_ES_PASSWORD),
+            "unexpected password style match for {cls}"
+        );
+    }
+
+    assert!(is_password_capable_edit_style(
+        "WindowsForms10.EDIT.app.0.141b42a_r7_ad1",
+        0x5601_0000 | WINDOWS_ES_PASSWORD
+    ));
+    assert!(!is_password_capable_edit_style(
+        "WindowsForms10.EDIT.app.0.141b42a_r7_ad1",
+        0x5601_0000
+    ));
+    assert!(is_password_capable_edit_style(
+        "ThunderRT6TextBox",
+        WINDOWS_ES_PASSWORD
+    ));
+    assert!(is_password_capable_edit_style("TEdit", WINDOWS_ES_PASSWORD));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_secure_input_primitive_is_callable() {
@@ -211,6 +271,12 @@ fn macos_secure_input_primitive_is_callable() {
 #[test]
 fn windows_classic_password_primitive_handles_null_hwnd_safely() {
     assert!(!seamora_input_os::windows::is_classic_password(
+        std::ptr::null_mut()
+    ));
+    assert!(!seamora_input_os::windows::is_live_classic_password(
+        std::ptr::null_mut()
+    ));
+    assert!(!seamora_input_os::windows::has_es_password_style(
         std::ptr::null_mut()
     ));
     assert_eq!(

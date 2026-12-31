@@ -1,6 +1,6 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use seamora_core::converter::Charset;
@@ -162,6 +162,8 @@ pub struct MacOsContextCache {
     delivery_mode: AtomicU8, // 0 = Direct, 1 = GuardChar, 2 = Clipboard
     app_encoding_override: AtomicU8, // 0 = None, 1..=7 = Some(Charset as u8 + 1)
     latin_input_source: AtomicBool,
+    last_secure_input: AtomicBool,
+    secure_input_epoch: AtomicU64,
     frontmost_app_id: RwLock<Option<String>>,
     last_external_app_id: RwLock<Option<String>>,
     secure_input_blocker: RwLock<Option<SecureInputInfo>>,
@@ -177,6 +179,8 @@ impl MacOsContextCache {
             delivery_mode: AtomicU8::new(0),
             app_encoding_override: AtomicU8::new(0),
             latin_input_source: AtomicBool::new(true),
+            last_secure_input: AtomicBool::new(false),
+            secure_input_epoch: AtomicU64::new(0),
             frontmost_app_id: RwLock::new(None),
             last_external_app_id: RwLock::new(None),
             secure_input_blocker: RwLock::new(None),
@@ -257,6 +261,10 @@ impl MacOsContextCache {
         let is_latin = query_current_input_source_is_latin_on_main_thread();
         self.latin_input_source.store(is_latin, Ordering::Release);
 
+        // Bump `secure_input_epoch` whenever Secure Event Input activates so the event tap
+        // resets any stale pre-password composition buffer when typing resumes afterward.
+        let _ = self.observe_secure_input();
+
         // P1.3: Identify which app holds macOS Secure Input when active (including background stuck locks).
         let current_blocker = query_secure_input_blocker_app_on_main_thread(
             self.frontmost_pid.load(Ordering::Acquire),
@@ -278,9 +286,10 @@ impl MacOsContextCache {
                 .unwrap()
                 .clone()
                 .unwrap_or_default();
+            let excluded = !app_id.is_empty() && settings.is_app_excluded(&app_id);
             switch_event = Some(MacOsAppSwitch {
                 app_id,
-                excluded: self.is_excluded_app.load(Ordering::Acquire),
+                excluded,
                 mode_changed: false,
                 secure_input_blocker: current_blocker,
             });
@@ -322,11 +331,25 @@ impl MacOsContextCache {
         }
     }
 
+    /// Monotonic counter incremented whenever macOS Secure Event Input becomes active.
+    pub fn secure_input_epoch(&self) -> u64 {
+        self.secure_input_epoch.load(Ordering::Acquire)
+    }
+
+    fn observe_secure_input(&self) -> bool {
+        let secure_now = is_secure_event_input_enabled();
+        let was_secure = self.last_secure_input.swap(secure_now, Ordering::AcqRel);
+        if secure_now && !was_secure {
+            self.secure_input_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        secure_now
+    }
+
     /// Safe to call from the `CGEventTap` background thread.
     pub fn is_target_allowed(&self) -> bool {
         if self.is_own_app.load(Ordering::Acquire)
             || self.is_excluded_app.load(Ordering::Acquire)
-            || is_secure_event_input_enabled()
+            || self.observe_secure_input()
         {
             return false;
         }

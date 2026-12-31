@@ -350,7 +350,7 @@ impl TrayController {
             last_extension_menu: extension_menu,
             exit_item,
         };
-        ctrl.refresh_host_items(opts, hook_ok, permission, None, None, None, None);
+        ctrl.refresh_host_items(opts, hook_ok, permission, None, None, false, None, None);
         ctrl.sync_extension_switch();
         Ok((ctrl, ids))
     }
@@ -363,6 +363,7 @@ impl TrayController {
         permission: PermissionStatus,
         excluded_app: Option<&str>,
         active_encoding_override: Option<(&str, Charset)>,
+        password_field_active: bool,
         elevation_app: Option<&str>,
         secure_input_blocker: Option<&SecureInputInfo>,
         extension_menu: Option<ExtensionMenu>,
@@ -373,6 +374,7 @@ impl TrayController {
             permission,
             excluded_app,
             active_encoding_override,
+            password_field_active,
             elevation_app,
             secure_input_blocker,
         );
@@ -387,6 +389,7 @@ impl TrayController {
         permission: PermissionStatus,
         excluded_app: Option<&str>,
         active_encoding_override: Option<(&str, Charset)>,
+        password_field_active: bool,
         elevation_app: Option<&str>,
         secure_input_blocker: Option<&SecureInputInfo>,
     ) {
@@ -433,6 +436,11 @@ impl TrayController {
             format!(" ({}: {app})", t(en, "cần quyền Admin", "Admin required"))
         } else if let Some(app) = excluded_app {
             format!(" ({}: {app})", t(en, "loại trừ", "excluded"))
+        } else if password_field_active && opts.vietnamese {
+            format!(
+                " ({})",
+                t(en, "tạm dừng: ô mật khẩu", "paused: password field")
+            )
         } else if opts.vietnamese
             && let Some((app, charset)) = active_encoding_override
         {

@@ -6,11 +6,16 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use seamora_core::converter::Charset;
-use seamora_core::settings::{Options, SettingsStore};
+use seamora_core::settings::{Options, PasswordDetectionMode, SettingsStore};
 use seamora_core::viet::Edit;
+use seamora_host_policy::password_guard::{
+    NavigationTrigger, PasswordTargetTier, classify_windows_password_tier,
+};
 use seamora_input_os::hook_port::VoiceHookPort;
 use seamora_input_os::windows::capture::{KeyStateTracker, native_key_event};
-use seamora_input_os::windows::{is_classic_edit_class, is_classic_password, window_class_name};
+use seamora_input_os::windows::{
+    has_es_password_style, is_classic_edit_class, is_password_capable_edit_class, window_class_name,
+};
 use seamora_input_os::{
     MarkedEventDisposition, VoiceResetSignal, classify_windows_extra_info,
     classify_windows_hook_event,
@@ -49,14 +54,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GUITHREADINFO, GetForegroundWindow,
-    GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, IsWindowUnicode,
-    KBDLLHOOKSTRUCT, KillTimer, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED,
-    MSLLHOOKSTRUCT, PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
-    WNDCLASSW,
+    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GA_ROOT, GUITHREADINFO, GetAncestor,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK,
+    HWND_MESSAGE, IsWindowUnicode, KBDLLHOOKSTRUCT, KillTimer, LLKHF_LOWER_IL_INJECTED,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, PeekMessageW, PostThreadMessageW,
+    RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WNDCLASSW,
 };
 use windows_sys::core::BOOL;
 
@@ -73,6 +78,7 @@ use crate::windows::clipboard::stage_clipboard_for_paste_with_ansi;
 use crate::windows::input::{
     build_clipboard_paste_inputs_with_options, build_edit_inputs_with_ansi_map, make_key_input,
 };
+use crate::windows::password_monitor::PasswordMonitor;
 
 const WATCHDOG_TIMER_ID: usize = 1;
 const WATCHDOG_INTERVAL_MS: u32 = 2_000;
@@ -342,6 +348,7 @@ struct WinHookState {
     lshift_scan: u16,
     rshift_scan: u16,
     foreground: HWND,
+    root_hwnd: HWND,
     focus: HWND,
     layout: isize,
     target_pid: u32,
@@ -350,7 +357,9 @@ struct WinHookState {
     target_excluded: bool,
     elevation_blocked_app: Option<String>,
     last_opts_gen_for_target: u64,
-    allowed: bool,
+    base_allowed: bool,
+    focus_is_password_capable_class: bool,
+    password_monitor: PasswordMonitor,
     target_is_unicode: bool,
     ansi_map_hkl: Option<isize>,
     ansi_map: [u16; 256],
@@ -484,6 +493,7 @@ fn run_win_hook_thread(
         let lshift_scan = MapVirtualKeyW(VK_LSHIFT as u32, 0) as u16;
         let rshift_scan = MapVirtualKeyW(VK_RSHIFT as u32, 0) as u16;
         let now = GetTickCount();
+        let password_monitor = PasswordMonitor::new(Arc::clone(&sink));
         let mut state = Box::new(WinHookState {
             settings,
             sink,
@@ -503,6 +513,7 @@ fn run_win_hook_thread(
             lshift_scan,
             rshift_scan,
             foreground: ptr::null_mut(),
+            root_hwnd: ptr::null_mut(),
             focus: ptr::null_mut(),
             layout: 0,
             target_pid: 0,
@@ -511,7 +522,9 @@ fn run_win_hook_thread(
             target_excluded: false,
             elevation_blocked_app: None,
             last_opts_gen_for_target: 0,
-            allowed: false,
+            base_allowed: false,
+            focus_is_password_capable_class: false,
+            password_monitor,
             target_is_unicode: true,
             ansi_map_hkl: None,
             ansi_map: [0; 256],
@@ -749,6 +762,7 @@ fn check_hooks_watchdog(st: &mut WinHookState) {
     if session {
         let active = query_live_modifiers();
         st.processor.resync_modifiers(&active);
+        st.password_monitor.on_session_resume();
         if st.voice.is_some() {
             st.voice_tracker
                 .resync_modifiers(modifier_state_from_logical_keys(&active));
@@ -837,14 +851,19 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                             | WM_MOUSEHWHEEL
                     ) {
                         st.processor.on_mouse_event();
-                        if lparam != 0
-                            && let Some(port) = st.voice.as_deref()
-                        {
+                        if lparam != 0 {
                             // SAFETY: When `code >= 0` in `WH_MOUSE_LL`, Windows guarantees
                             // `lparam` points to a valid `MSLLHOOKSTRUCT` for this callback.
                             let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
                             if (ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) == 0 {
-                                port.on_pointer();
+                                if matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+                                    let now_ms = unsafe { GetTickCount64() };
+                                    st.password_monitor
+                                        .on_navigation(now_ms, NavigationTrigger::Click);
+                                }
+                                if let Some(port) = st.voice.as_deref() {
+                                    port.on_pointer();
+                                }
                             }
                         }
                     }
@@ -1010,20 +1029,18 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
         now_ms,
         now_dt,
     );
-    if let Some(restored) = st.processor.take_last_esc_restored() {
-        (st.sink)(HookEvent::EscRestoredWord(restored));
-    }
+    let pending_esc_restored = st.processor.take_last_esc_restored();
 
-    match action {
-        HookAction::PassThrough => false,
-        HookAction::Swallow => true,
+    let (swallow, nav_delivered) = match action {
+        HookAction::PassThrough => (false, true),
+        HookAction::Swallow => (true, false),
         HookAction::ToggleCapsLock => {
             let scan = unsafe { MapVirtualKeyW(VK_CAPITAL as u32, 0) as u16 };
             send_inputs(&[
                 make_key_input(VK_CAPITAL, scan, 0),
                 make_key_input(VK_CAPITAL, scan, KEYEVENTF_KEYUP),
             ]);
-            true
+            (true, false)
         }
         HookAction::ToggleMode => {
             let _ = validate_target(st);
@@ -1036,17 +1053,48 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
             }
             (st.sink)(HookEvent::ModeToggled);
             // Swallow Caps Lock release so OS LED does not flip on Caps Lock tap; let Shift/Ctrl release pass through.
-            key_input.key == LogicalKey::CapsLock
+            (key_input.key == LogicalKey::CapsLock, false)
         }
         HookAction::Inject { edit, trailing } => {
-            if !verify_focus_unchanged(st) {
-                st.processor.reset_word();
-                return false;
+            if !verify_focus_unchanged(st) || is_password_bypass_active_now(st) {
+                st.processor.cancel_consumed_key(vk);
+                (false, true)
+            } else {
+                match inject_edit(st, &edit, trailing) {
+                    InjectOutcome::Sent => {
+                        if let Some(restored) = pending_esc_restored {
+                            (st.sink)(HookEvent::EscRestoredWord(restored));
+                        }
+                        (true, true)
+                    }
+                    InjectOutcome::AbortedBeforeSend => {
+                        st.processor.cancel_consumed_key(vk);
+                        (false, true)
+                    }
+                    InjectOutcome::SendFailed => (true, false),
+                }
             }
-            inject_edit(st, &edit, trailing);
-            true
+        }
+    };
+
+    // Notify password monitor AFTER Tab/Enter finishes delivery so a Tab-committed shortcut or
+    // deferred-English edit is never aborted by its own TransitionBypass window.
+    if press && nav_delivered {
+        let post_ms = unsafe { GetTickCount64() };
+        match key_input.key {
+            LogicalKey::Tab => {
+                st.password_monitor
+                    .on_navigation(post_ms, NavigationTrigger::Tab);
+            }
+            LogicalKey::Enter => {
+                st.password_monitor
+                    .on_navigation(post_ms, NavigationTrigger::Enter);
+            }
+            _ => {}
         }
     }
+
+    swallow
 }
 
 fn focus_hwnd(thread: u32, fg: HWND) -> HWND {
@@ -1091,6 +1139,8 @@ fn validate_target(st: &mut WinHookState) -> bool {
             st.processor.reset_word();
         }
         st.foreground = fg;
+        let anc = unsafe { GetAncestor(fg, GA_ROOT) };
+        st.root_hwnd = if anc.is_null() { fg } else { anc };
         st.focus = f;
         st.layout = hkl;
         st.target_pid = fp;
@@ -1099,8 +1149,13 @@ fn validate_target(st: &mut WinHookState) -> bool {
         let fg_cls = window_class_name(fg);
         let shell_chrome = is_shell_chrome_class(&fg_cls);
         if shell_chrome {
-            st.allowed = false;
+            st.base_allowed = false;
+            st.focus_is_password_capable_class = false;
             st.delivery_mode = DeliveryMode::Direct;
+            let now_ms = unsafe { GetTickCount64() };
+            st.password_monitor
+                .on_target_switch(now_ms, 0, 0, 0, 0, false);
+            st.password_monitor.sync_password_ui_state(false);
             return false;
         }
 
@@ -1178,10 +1233,10 @@ fn validate_target(st: &mut WinHookState) -> bool {
                 }
             }
         }
-        st.allowed =
-            latin_layout && !is_own_app && !excluded && il_allowed && !is_classic_password(f);
+        st.base_allowed = latin_layout && !is_own_app && !excluded && il_allowed;
         let target_hwnd = if !f.is_null() { f } else { fg };
         let cls = window_class_name(target_hwnd);
+        st.focus_is_password_capable_class = is_password_capable_edit_class(&cls);
         let is_unicode_window =
             !target_hwnd.is_null() && unsafe { IsWindowUnicode(target_hwnd) } != 0;
         st.target_is_unicode = is_unicode_window;
@@ -1190,12 +1245,12 @@ fn validate_target(st: &mut WinHookState) -> bool {
             st.ansi_map_hkl = Some(hkl);
         }
         let opts = st.settings.current();
-        st.effective_encoding = if st.allowed {
+        st.effective_encoding = if st.base_allowed {
             opts.effective_encoding_for_app(st.target_app_id.as_deref())
         } else {
             opts.encoding
         };
-        st.delivery_mode = if st.allowed {
+        st.delivery_mode = if st.base_allowed {
             resolve_windows_delivery_mode_for_target(
                 st.target_app_id.as_deref(),
                 &cls,
@@ -1205,8 +1260,80 @@ fn validate_target(st: &mut WinHookState) -> bool {
         } else {
             DeliveryMode::Direct
         };
+
+        let now_ms = unsafe { GetTickCount64() };
+        if opts.password_detection == PasswordDetectionMode::Basic {
+            st.password_monitor.shutdown();
+        } else {
+            let tier = classify_windows_password_tier(
+                st.target_app_id.as_deref(),
+                &cls,
+                &fg_cls,
+                st.focus_is_password_capable_class,
+            );
+            let in_scope = st.base_allowed
+                && match opts.password_detection {
+                    PasswordDetectionMode::Basic => false,
+                    PasswordDetectionMode::Native => tier == PasswordTargetTier::NativeUia,
+                    PasswordDetectionMode::Web => {
+                        matches!(
+                            tier,
+                            PasswordTargetTier::NativeUia | PasswordTargetTier::WebUia
+                        )
+                    }
+                };
+            st.password_monitor.on_target_switch(
+                now_ms,
+                st.root_hwnd as usize as u64,
+                f as usize as u64,
+                pid,
+                fp,
+                in_scope,
+            );
+        }
     }
-    st.allowed
+    if !st.base_allowed {
+        st.password_monitor.sync_password_ui_state(false);
+        return false;
+    }
+    let live_pw = is_live_classic_password_now(st);
+    st.password_monitor.sync_password_ui_state(live_pw);
+    if live_pw {
+        st.processor.reset_word();
+        return false;
+    }
+    let now_ms = unsafe { GetTickCount64() };
+    if st
+        .password_monitor
+        .decision_now(
+            now_ms,
+            st.root_hwnd as usize as u64,
+            st.focus as usize as u64,
+        )
+        .should_bypass()
+    {
+        st.processor.reset_word();
+        return false;
+    }
+    true
+}
+
+fn is_live_classic_password_now(st: &WinHookState) -> bool {
+    st.focus_is_password_capable_class && has_es_password_style(st.focus)
+}
+
+fn is_password_bypass_active_now(st: &WinHookState) -> bool {
+    if is_live_classic_password_now(st) {
+        return true;
+    }
+    let now_ms = unsafe { GetTickCount64() };
+    st.password_monitor
+        .decision_now(
+            now_ms,
+            st.root_hwnd as usize as u64,
+            st.focus as usize as u64,
+        )
+        .should_bypass()
 }
 
 fn verify_focus_unchanged(st: &WinHookState) -> bool {
@@ -1216,23 +1343,15 @@ fn verify_focus_unchanged(st: &WinHookState) -> bool {
     fg == st.foreground && th != 0 && focus_hwnd(th, fg) == st.focus
 }
 
-fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
-    let l_shift = st.processor.is_mod_down(LogicalKey::LShift)
-        || (!st.synthesized_shift_release
-            && unsafe { (GetAsyncKeyState(VK_LSHIFT as i32) as u16 & 0x8000) != 0 });
-    let r_shift = st.processor.is_mod_down(LogicalKey::RShift)
-        || (!st.synthesized_shift_release
-            && unsafe { (GetAsyncKeyState(VK_RSHIFT as i32) as u16 & 0x8000) != 0 });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectOutcome {
+    Sent,
+    AbortedBeforeSend,
+    SendFailed,
+}
 
-    if l_shift {
-        st.synthesized_shift_release = true;
-        send_inputs(&[make_key_input(VK_LSHIFT, st.lshift_scan, KEYEVENTF_KEYUP)]);
-    }
-    if r_shift {
-        st.synthesized_shift_release = true;
-        send_inputs(&[make_key_input(VK_RSHIFT, st.rshift_scan, KEYEVENTF_KEYUP)]);
-    }
-
+/// Emit a computed edit to the active Windows focus control.
+fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) -> InjectOutcome {
     let mut insert_text = edit.insert.clone();
     if let TrailingAction::Char(ch) = trailing {
         insert_text.push(ch);
@@ -1248,6 +1367,8 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
             && !insert_text.is_empty()
             && !insert_text.is_ascii());
 
+    // Stage clipboard BEFORE releasing Shift and BEFORE final focus/password verification, because
+    // clipboard staging can retry/sleep briefly while competing apps hold the clipboard.
     let seq = if use_clipboard && stage_clipboard_for_paste_with_ansi(&insert_text, raw_legacy) {
         let use_shift_insert = st.target_app_id.as_deref().is_some_and(|exe| {
             matches!(
@@ -1282,21 +1403,55 @@ fn inject_edit(st: &mut WinHookState, edit: &Edit, trailing: TrailingAction) {
             ansi_map,
         )
     };
+
+    if !verify_focus_unchanged(st) || is_password_bypass_active_now(st) {
+        return InjectOutcome::AbortedBeforeSend;
+    }
+
+    let l_shift = st.processor.is_mod_down(LogicalKey::LShift)
+        || (!st.synthesized_shift_release
+            && unsafe { (GetAsyncKeyState(VK_LSHIFT as i32) as u16 & 0x8000) != 0 });
+    let r_shift = st.processor.is_mod_down(LogicalKey::RShift)
+        || (!st.synthesized_shift_release
+            && unsafe { (GetAsyncKeyState(VK_RSHIFT as i32) as u16 & 0x8000) != 0 });
+
+    if l_shift {
+        st.synthesized_shift_release = true;
+        send_inputs(&[make_key_input(VK_LSHIFT, st.lshift_scan, KEYEVENTF_KEYUP)]);
+    }
+    if r_shift {
+        st.synthesized_shift_release = true;
+        send_inputs(&[make_key_input(VK_RSHIFT, st.rshift_scan, KEYEVENTF_KEYUP)]);
+    }
+
+    let mut send_failed = false;
     if !seq.is_empty() && send_inputs(&seq) != seq.len() as u32 {
         st.processor.reset_word();
         (st.sink)(HookEvent::InjectionFailed);
+        send_failed = true;
     }
 
     let mut restore = Vec::with_capacity(2);
-    if l_shift && st.processor.is_mod_down(LogicalKey::LShift) {
+    if l_shift
+        && (st.processor.is_mod_down(LogicalKey::LShift)
+            || unsafe { (GetAsyncKeyState(VK_LSHIFT as i32) as u16 & 0x8000) != 0 })
+    {
         restore.push(make_key_input(VK_LSHIFT, st.lshift_scan, 0));
     }
-    if r_shift && st.processor.is_mod_down(LogicalKey::RShift) {
+    if r_shift
+        && (st.processor.is_mod_down(LogicalKey::RShift)
+            || unsafe { (GetAsyncKeyState(VK_RSHIFT as i32) as u16 & 0x8000) != 0 })
+    {
         restore.push(make_key_input(VK_RSHIFT, st.rshift_scan, 0));
     }
     st.synthesized_shift_release = false;
     if !restore.is_empty() {
         send_inputs(&restore);
+    }
+    if send_failed {
+        InjectOutcome::SendFailed
+    } else {
+        InjectOutcome::Sent
     }
 }
 

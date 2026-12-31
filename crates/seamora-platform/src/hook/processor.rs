@@ -253,6 +253,15 @@ impl HookProcessor {
         self.engine.reset();
         self.emitted_word.clear();
         self.en_macro_word.clear();
+        self.last_esc_restored = None;
+    }
+
+    /// Roll back active composition state and remove `raw_code` from `consumed` when a planned
+    /// injection is aborted before any synthetic keystrokes are emitted, so the subsequent key-up
+    /// passes through to the target application instead of being swallowed.
+    pub fn cancel_consumed_key(&mut self, raw_code: u32) {
+        self.consumed.remove(&raw_code);
+        self.reset_word();
     }
 
     /// Returns `true` when a pre-paste or voice word reset is pending for the next real keystroke.
@@ -316,6 +325,7 @@ impl HookProcessor {
         self.engine.reset();
         self.emitted_word.clear();
         self.en_macro_word.clear();
+        self.last_esc_restored = None;
         self.caps_down_ms = None;
         self.caps_other_key = false;
         self.chord = 0;
@@ -367,6 +377,7 @@ impl HookProcessor {
         self.engine.reset();
         self.emitted_word.clear();
         self.en_macro_word.clear();
+        self.last_esc_restored = None;
         self.chord = 0;
         if self.ctrl() || self.shift() {
             self.chord_invalid = true;
@@ -673,8 +684,7 @@ impl HookProcessor {
 
         self.en_macro_word.clear();
         if live_ctrl || live_alt || live_meta || !target_allowed {
-            self.engine.reset();
-            self.emitted_word.clear();
+            self.reset_word();
             return HookAction::PassThrough;
         }
 

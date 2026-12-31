@@ -4,6 +4,7 @@ pub mod elevation;
 pub mod hook;
 pub mod input;
 pub mod instance;
+pub mod password_monitor;
 pub mod startup;
 pub mod tray_menu;
 pub mod window;

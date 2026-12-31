@@ -223,3 +223,28 @@ pub fn is_classic_edit_class(class_name: &str) -> bool {
 pub fn is_classic_password_style(class_name: &str, window_style: i32) -> bool {
     is_classic_edit_class(class_name) && (window_style & WINDOWS_ES_PASSWORD) != 0
 }
+
+/// Returns `true` when `class_name` identifies a Win32 `Edit`/`RichEdit` control or a known
+/// superclassed Win32 edit control whose `GWL_STYLE` honors `ES_PASSWORD` (`0x20`):
+/// - Classic Win32 `Edit` and `RichEdit*`
+/// - WinForms `WindowsForms10.EDIT.*`
+/// - VB6 `ThunderRT6TextBox` / `ThunderTextBox`
+/// - Delphi / C++Builder VCL `TEdit` / `TMaskEdit`
+///
+/// Kept separate from [`is_classic_edit_class`] so text-delivery mode heuristics are unchanged.
+pub fn is_password_capable_edit_class(class_name: &str) -> bool {
+    if is_classic_edit_class(class_name) {
+        return true;
+    }
+    let lower = class_name.to_ascii_lowercase();
+    lower.starts_with("windowsforms10.edit.")
+        || lower == "thunderrt6textbox"
+        || lower == "thundertextbox"
+        || lower == "tedit"
+        || lower == "tmaskedit"
+}
+
+/// Pure style classification for a classic or superclassed Win32 edit password field (`ES_PASSWORD`).
+pub fn is_password_capable_edit_style(class_name: &str, window_style: i32) -> bool {
+    is_password_capable_edit_class(class_name) && (window_style & WINDOWS_ES_PASSWORD) != 0
+}

@@ -59,6 +59,7 @@ pub enum HookEvent {
     ElevationRequired { app_id: String },
     ElevationCleared,
     SecureInputBlocked(Option<SecureInputInfo>),
+    PasswordFieldChanged(bool),
     EscRestoredWord(String),
     InjectionFailed,
     PermissionChanged(PermissionStatus),

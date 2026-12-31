@@ -10,7 +10,7 @@ use seamora_core::i18n::{
     APP_VERSION, accessibility_banner, alt_modifier_label, hide_to_tray_label, hotkey_hint_label,
     open_system_settings_label, recheck_permission_label, start_to_tray_label, startup_label, t,
 };
-use seamora_core::settings::{Options, ThemeMode};
+use seamora_core::settings::{Options, PasswordDetectionMode, ThemeMode};
 use seamora_core::viet::InputMethod;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
 
@@ -146,8 +146,13 @@ fn count_active_advanced(opts: &Options, os: TargetOs) -> usize {
     .into_iter()
     .filter(|&v| v)
     .count();
-    if os == TargetOs::Windows && opts.run_as_admin {
-        count += 1;
+    if os == TargetOs::Windows {
+        if opts.run_as_admin {
+            count += 1;
+        }
+        if opts.password_detection == PasswordDetectionMode::Web {
+            count += 1;
+        }
     }
     count
 }
@@ -1335,6 +1340,21 @@ fn advanced_tab<'a>(
     ];
 
     if os == TargetOs::Windows {
+        let web_password_row = setting_toggle_row(
+            t(
+                en,
+                "Tạm dừng gõ tiếng Việt trong ô mật khẩu trên web",
+                "Pause Vietnamese typing in web password fields",
+            ),
+            Some(t(
+                en,
+                "Hỗ trợ Chrome, Edge, Firefox, WebView2 & Electron (có thể tăng nhẹ RAM trình duyệt)",
+                "Supports Chrome, Edge, Firefox, WebView2 & Electron (may slightly increase browser memory)",
+            )),
+            opts.password_detection == PasswordDetectionMode::Web,
+            Message::SetWebPasswordDetection,
+        );
+
         let admin_status_widget: Element<'a, Message> = if is_elevated {
             container(
                 text(t(en, "Đang chạy Admin", "Elevated"))
@@ -1389,6 +1409,8 @@ fn advanced_tab<'a>(
         .padding([8, 13]);
 
         smart_col = smart_col
+            .push(rule::horizontal(1).style(theme::flat_divider))
+            .push(web_password_row)
             .push(rule::horizontal(1).style(theme::flat_divider))
             .push(admin_row);
     }

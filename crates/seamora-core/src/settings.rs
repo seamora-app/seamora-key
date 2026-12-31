@@ -84,6 +84,51 @@ impl StartupAdapter for MemoryStartupAdapter {
     }
 }
 
+/// Enhanced password-field detection scope (Windows UIA; Tier 0 live Win32 `ES_PASSWORD` and
+/// macOS `IsSecureEventInputEnabled` are always on and cannot be disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PasswordDetectionMode {
+    /// Tier 0 only (live Win32 `ES_PASSWORD` / macOS Secure Event Input). No UIA worker.
+    Basic,
+    /// Tier 0 + Tier 1 native UIA apps (WPF, WinUI, UWP, Qt).
+    Native,
+    /// Tier 0 + Tier 1 + Tier 2 browsers (Chrome, Edge, Brave, Cốc Cốc, Firefox), WebView2,
+    /// and Electron login apps (excluding code editors). Default.
+    #[default]
+    Web,
+}
+
+impl PasswordDetectionMode {
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            PasswordDetectionMode::Basic => "Basic",
+            PasswordDetectionMode::Native => "Native",
+            PasswordDetectionMode::Web => "Web",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("Basic") {
+            Some(PasswordDetectionMode::Basic)
+        } else if t.eq_ignore_ascii_case("Native") {
+            Some(PasswordDetectionMode::Native)
+        } else if t.eq_ignore_ascii_case("Web") {
+            Some(PasswordDetectionMode::Web)
+        } else {
+            None
+        }
+    }
+
+    pub const fn uia_enabled(self) -> bool {
+        matches!(self, Self::Native | Self::Web)
+    }
+
+    pub const fn web_enabled(self) -> bool {
+        matches!(self, Self::Web)
+    }
+}
+
 /// Complete application options (100% schema parity with VKey.Net v0.8.2).
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -130,6 +175,7 @@ pub struct Options {
     pub theme_mode: ThemeMode,
     pub monochrome_tray_icon: bool,
     pub mode_hud: bool,
+    pub password_detection: PasswordDetectionMode,
 }
 
 impl Options {
@@ -176,6 +222,7 @@ impl Options {
             theme_mode: ThemeMode::Light,
             monochrome_tray_icon: false,
             mode_hud: false,
+            password_detection: PasswordDetectionMode::Web,
         }
     }
 
@@ -315,6 +362,7 @@ impl Options {
             && self.theme_mode == other.theme_mode
             && self.monochrome_tray_icon == other.monochrome_tray_icon
             && self.mode_hud == other.mode_hud
+            && self.password_detection == other.password_detection
     }
 }
 
@@ -863,6 +911,9 @@ impl SettingsStore {
         let theme_mode = get_ci(&d, "ThemeMode")
             .and_then(ThemeMode::from_ini)
             .unwrap_or(ThemeMode::Light);
+        let password_detection = get_ci(&d, "PasswordDetection")
+            .and_then(PasswordDetectionMode::from_ini)
+            .unwrap_or(PasswordDetectionMode::Web);
 
         let startup = if !launch {
             self.inner.read().unwrap().current.startup
@@ -930,6 +981,7 @@ impl SettingsStore {
             theme_mode,
             monochrome_tray_icon: parse_bool(&d, "MonochromeTrayIcon", false),
             mode_hud: parse_bool(&d, "ModeHud", false),
+            password_detection,
         };
 
         if launch {
@@ -1009,6 +1061,7 @@ impl SettingsStore {
             format!("ThemeMode={}", s.theme_mode.as_ini()),
             format!("MonochromeTrayIcon={}", format_bool(s.monochrome_tray_icon)),
             format!("ModeHud={}", format_bool(s.mode_hud)),
+            format!("PasswordDetection={}", s.password_detection.as_ini()),
         ];
         let existing = match fs::read_to_string(&self.settings_file) {
             Ok(text) => text,

@@ -202,6 +202,7 @@ struct TapContext {
     resync_requested: Arc<AtomicBool>,
     voice_reset: Arc<VoiceResetSignal>,
     last_frontmost_pid: i32,
+    last_secure_input_epoch: u64,
     tap_port: Option<CFRetained<CFMachPort>>,
     event_source: Option<CFRetained<CGEventSource>>,
     private_source_state_id: i64,
@@ -432,6 +433,7 @@ fn run_tap_thread(
         resync_requested,
         voice_reset,
         last_frontmost_pid: 0,
+        last_secure_input_epoch: 0,
         tap_port: None,
         event_source,
         private_source_state_id,
@@ -628,11 +630,21 @@ unsafe extern "C-unwind" fn tap_callback(
             ctx.held_keys = 0;
             ctx.processor.resync_modifiers(&[]);
         }
-        // Reset active word if frontmost application changed.
+        // Reset active word & resync modifiers if frontmost application changed or Secure Event
+        // Input ran since the previous event (macOS blocks tap callbacks during Secure Event Input,
+        // so modifier releases during Shift+Tab/Cmd+\ into a password field are never delivered).
         let pid = ctx.app_ctx.frontmost_pid();
-        if pid != ctx.last_frontmost_pid {
+        let sec_epoch = ctx.app_ctx.secure_input_epoch();
+        if pid != ctx.last_frontmost_pid || sec_epoch != ctx.last_secure_input_epoch {
             ctx.last_frontmost_pid = pid;
-            ctx.processor.reset_word();
+            ctx.last_secure_input_epoch = sec_epoch;
+            ctx.held_keys = 0;
+            let active_mods = active_mods_from_flags(raw_flags);
+            ctx.processor.resync_modifiers(&active_mods);
+        }
+        // Reconcile stale modifiers on every non-FlagsChanged key event against live CGEventFlags.
+        if event_type != CGEventType::FlagsChanged {
+            reconcile_stale_macos_modifiers(&mut ctx.processor, raw_flags);
         }
         // Apply any explicit pre-paste / voice word reset before processing the next real key.
         ctx.processor.sync_voice_reset_signal(&ctx.voice_reset);
@@ -715,9 +727,7 @@ unsafe extern "C-unwind" fn tap_callback(
             now_ms,
             now_dt,
         );
-        if let Some(restored) = ctx.processor.take_last_esc_restored() {
-            (ctx.sink)(HookEvent::EscRestoredWord(restored));
-        }
+        let pending_esc_restored = ctx.processor.take_last_esc_restored();
 
         match action {
             HookAction::PassThrough => event_ptr.as_ptr(),
@@ -738,6 +748,10 @@ unsafe extern "C-unwind" fn tap_callback(
                 event_ptr.as_ptr()
             }
             HookAction::Inject { edit, trailing } => {
+                if !ctx.app_ctx.is_target_allowed() {
+                    ctx.processor.cancel_consumed_key(keycode as u32);
+                    return event_ptr.as_ptr();
+                }
                 let mode = ctx.app_ctx.delivery_mode();
                 let held_mask = ctx.held_keys;
                 let carrier_keycode = keymap::choose_text_carrier_keycode(keycode, |k| {
@@ -755,6 +769,8 @@ unsafe extern "C-unwind" fn tap_callback(
                 ) {
                     ctx.processor.reset_word();
                     (ctx.sink)(HookEvent::InjectionFailed);
+                } else if let Some(restored) = pending_esc_restored {
+                    (ctx.sink)(HookEvent::EscRestoredWord(restored));
                 }
                 std::ptr::null_mut()
             }
@@ -949,4 +965,42 @@ fn inject_edit(
         }
     }
     true
+}
+
+fn active_mods_from_flags(raw_flags: u64) -> Vec<LogicalKey> {
+    let mut mods = Vec::with_capacity(8);
+    for key in [
+        LogicalKey::LShift,
+        LogicalKey::RShift,
+        LogicalKey::LCtrl,
+        LogicalKey::RCtrl,
+        LogicalKey::LAlt,
+        LogicalKey::RAlt,
+        LogicalKey::LMeta,
+        LogicalKey::RMeta,
+    ] {
+        if keymap::modifier_is_pressed(key, raw_flags) {
+            mods.push(key);
+        }
+    }
+    mods
+}
+
+fn reconcile_stale_macos_modifiers(processor: &mut HookProcessor, raw_flags: u64) {
+    if (raw_flags & FLAG_SHIFT) == 0 {
+        processor.drop_stale_modifier(LogicalKey::LShift);
+        processor.drop_stale_modifier(LogicalKey::RShift);
+    }
+    if (raw_flags & FLAG_CONTROL) == 0 {
+        processor.drop_stale_modifier(LogicalKey::LCtrl);
+        processor.drop_stale_modifier(LogicalKey::RCtrl);
+    }
+    if (raw_flags & FLAG_ALTERNATE) == 0 {
+        processor.drop_stale_modifier(LogicalKey::LAlt);
+        processor.drop_stale_modifier(LogicalKey::RAlt);
+    }
+    if (raw_flags & FLAG_COMMAND) == 0 {
+        processor.drop_stale_modifier(LogicalKey::LMeta);
+        processor.drop_stale_modifier(LogicalKey::RMeta);
+    }
 }

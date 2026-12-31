@@ -3,6 +3,7 @@
 pub mod capture;
 pub mod emit;
 pub mod keymap;
+pub mod password_probe;
 pub mod system;
 pub mod target;
 
@@ -16,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetClassNameW, GetW
 
 pub use crate::{
     WINDOWS_ES_PASSWORD as ES_PASSWORD, is_classic_edit_class, is_classic_password_style,
+    is_password_capable_edit_class, is_password_capable_edit_style,
 };
 pub use system::AccessibilityShortcutGuard;
 
@@ -80,6 +82,39 @@ pub fn is_classic_password(hwnd: HWND) -> bool {
     // SAFETY: `hwnd` is an opaque Win32 handle validated by the OS.
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
     is_classic_password_style(&cls, style)
+}
+
+/// Returns `true` when `hwnd` is a classic or superclassed Win32 edit control
+/// ([`is_password_capable_edit_class`]) with `ES_PASSWORD` (`0x20`) currently set in `GWL_STYLE`.
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "HWND is an opaque Win32 handle validated by GetWindowLongW, not a memory pointer"
+)]
+pub fn is_live_classic_password(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let cls = window_class_name(hwnd);
+    if !is_password_capable_edit_class(&cls) {
+        return false;
+    }
+    // SAFETY: `hwnd` is an opaque Win32 handle validated by the OS.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+    (style & ES_PASSWORD) != 0
+}
+
+/// Fast live `ES_PASSWORD` style check for a window whose class has already been verified via
+/// [`is_password_capable_edit_class`].
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "HWND is an opaque Win32 handle validated by GetWindowLongW, not a memory pointer"
+)]
+pub fn has_es_password_style(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: `hwnd` is an opaque Win32 handle validated by the OS.
+    (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_PASSWORD) != 0
 }
 
 /// Query currently held physical left/right modifier keys via `GetAsyncKeyState`.

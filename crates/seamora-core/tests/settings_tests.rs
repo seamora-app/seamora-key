@@ -589,3 +589,34 @@ fn per_app_encoding_profiles_merge_wildcards_and_settings_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn password_detection_mode_defaults_and_ini_roundtrip() {
+    use seamora_core::settings::PasswordDetectionMode;
+
+    let dir = temp_dir("password-detection-roundtrip");
+    let startup = Arc::new(MemoryStartupAdapter::new(false));
+    let store = SettingsStore::open(dir.clone(), startup.clone());
+    assert_eq!(
+        store.current().password_detection,
+        PasswordDetectionMode::Web
+    );
+    assert!(store.current().password_detection.uia_enabled());
+    assert!(store.current().password_detection.web_enabled());
+
+    for mode in [
+        PasswordDetectionMode::Native,
+        PasswordDetectionMode::Basic,
+        PasswordDetectionMode::Web,
+    ] {
+        let mut edited = (*store.current()).clone();
+        edited.password_detection = mode;
+        store.set(edited);
+        store.save().unwrap();
+
+        let reopened = SettingsStore::open(dir.clone(), startup.clone());
+        assert_eq!(reopened.current().password_detection, mode);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

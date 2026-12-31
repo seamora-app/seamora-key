@@ -1962,3 +1962,145 @@ fn handle_key_at_with_encoding_switches_cleanly_between_unicode_and_tcvn3() {
     let uni_again = type_word(&mut p, Charset::UnicodeNfc, "nam");
     assert_eq!(uni_again, "nam");
 }
+
+#[test]
+fn cancel_consumed_key_releases_keyup_and_clears_esc_restored() {
+    let mut p = HookProcessor::new();
+    let opts = Options::defaults();
+
+    // Type "laf" -> "là" (raw code 0x46 for 'F' gets marked consumed).
+    let l_down = key(
+        LogicalKey::Letter(b'L'),
+        0x4C,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    let l_up = key(
+        LogicalKey::Letter(b'L'),
+        0x4C,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    let a_down = key(
+        LogicalKey::Letter(b'A'),
+        0x41,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    let a_up = key(
+        LogicalKey::Letter(b'A'),
+        0x41,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    let f_down = key(
+        LogicalKey::Letter(b'F'),
+        0x46,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    let f_up = key(
+        LogicalKey::Letter(b'F'),
+        0x46,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+
+    assert_eq!(
+        p.handle_key(l_down, &opts, 1, true),
+        HookAction::PassThrough
+    );
+    assert_eq!(p.handle_key(l_up, &opts, 1, true), HookAction::PassThrough);
+    assert_eq!(
+        p.handle_key(a_down, &opts, 1, true),
+        HookAction::PassThrough
+    );
+    assert_eq!(p.handle_key(a_up, &opts, 1, true), HookAction::PassThrough);
+    assert!(matches!(
+        p.handle_key(f_down, &opts, 1, true),
+        HookAction::Inject { .. }
+    ));
+
+    // Simulate focus changing / password field appearing before synthetic injection runs:
+    // canceling the consumed key clears the word and lets the matching key-up pass through.
+    p.cancel_consumed_key(0x46);
+    assert!(p.engine().word().is_empty());
+    assert_eq!(p.handle_key(f_up, &opts, 1, true), HookAction::PassThrough);
+
+    // Esc restore followed by reset_word() (or disallowed target) clears last_esc_restored so
+    // fragments from sensitive fields cannot leak to UI dictionary suggestions.
+    let mut p2 = HookProcessor::new();
+    for &ch in b"LAF" {
+        let code = ch as u32;
+        let _ = p2.handle_key(
+            key(
+                LogicalKey::Letter(ch),
+                code,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            &opts,
+            1,
+            true,
+        );
+        let _ = p2.handle_key(
+            key(
+                LogicalKey::Letter(ch),
+                code,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            &opts,
+            1,
+            true,
+        );
+    }
+    let esc_down = key(
+        LogicalKey::Escape,
+        0x1B,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    assert!(matches!(
+        p2.handle_key(esc_down, &opts, 1, true),
+        HookAction::Inject { .. }
+    ));
+    p2.cancel_consumed_key(0x1B);
+    assert_eq!(p2.take_last_esc_restored(), None);
+}

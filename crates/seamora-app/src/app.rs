@@ -22,8 +22,8 @@ use seamora_core::money_vi::QUICK_SYMBOLS;
 use seamora_core::os_hotkeys::HotkeyText;
 use seamora_core::richtext;
 use seamora_core::settings::{
-    Options, SettingsStore, ThemeMode, format_shortcuts_text, format_unikey_macros,
-    parse_external_macros, parse_shortcuts_text,
+    Options, PasswordDetectionMode, SettingsStore, ThemeMode, format_shortcuts_text,
+    format_unikey_macros, parse_external_macros, parse_shortcuts_text,
 };
 use seamora_core::viet::InputMethod;
 use seamora_platform::apps::list_running_apps;
@@ -209,6 +209,7 @@ pub enum Message {
     SetMainTab(MainTab),
     SetSmartSwitch(bool),
     SetPerAppEncoding(bool),
+    SetWebPasswordDetection(bool),
     SetQuickTelex(bool),
     SetQuickStartConsonant(bool),
     SetQuickEndConsonant(bool),
@@ -601,6 +602,7 @@ pub struct App {
     last_external_app_id: Option<String>,
     active_app_excluded: Option<String>,
     active_app_encoding: Option<(String, Charset)>,
+    active_password_field: bool,
     elevation_required_app: Option<String>,
     secure_input_blocker: Option<SecureInputInfo>,
     competing_imes: Vec<String>,
@@ -708,6 +710,7 @@ impl App {
             last_external_app_id: None,
             active_app_excluded: None,
             active_app_encoding: None,
+            active_password_field: false,
             elevation_required_app: None,
             secure_input_blocker: None,
             competing_imes: Vec::new(),
@@ -953,6 +956,13 @@ impl App {
             }
             Message::SetSmartSwitch(v) => self.mutate_live(|o| o.smart_switch = v),
             Message::SetPerAppEncoding(v) => self.mutate_live(|o| o.per_app_encoding = v),
+            Message::SetWebPasswordDetection(v) => self.mutate_live(|o| {
+                o.password_detection = if v {
+                    PasswordDetectionMode::Web
+                } else {
+                    PasswordDetectionMode::Native
+                };
+            }),
             Message::SetQuickTelex(v) => self.mutate_live(|o| o.quick_telex = v),
             Message::SetQuickStartConsonant(v) => self.mutate_live(|o| o.quick_start_consonant = v),
             Message::SetQuickEndConsonant(v) => self.mutate_live(|o| o.quick_end_consonant = v),
@@ -1872,6 +1882,7 @@ impl App {
                 self.permission,
                 self.active_app_excluded.as_deref(),
                 active_encoding,
+                self.active_password_field,
                 self.elevation_required_app.as_deref(),
                 self.secure_input_blocker.as_ref(),
                 final_menu,
@@ -1968,8 +1979,14 @@ impl App {
                     && let Some((app_id, excluded, mode_changed, secure_blocker)) =
                         hook.refresh_context_on_main_thread()
                 {
-                    self.last_external_app_id = Some(app_id.clone());
-                    let next_excl = if excluded { Some(app_id) } else { None };
+                    if !app_id.is_empty() {
+                        self.last_external_app_id = Some(app_id.clone());
+                    }
+                    let next_excl = if excluded && !app_id.is_empty() {
+                        Some(app_id)
+                    } else {
+                        None
+                    };
                     let excl_changed = self.active_app_excluded != next_excl;
                     self.active_app_excluded = next_excl;
                     let next_enc = self.compute_active_app_encoding(&self.store.current());
@@ -2031,6 +2048,13 @@ impl App {
                 HookEvent::SecureInputBlocked(blocker) => {
                     if self.secure_input_blocker != blocker {
                         self.secure_input_blocker = blocker;
+                        self.refresh_tray();
+                    }
+                    Task::none()
+                }
+                HookEvent::PasswordFieldChanged(active) => {
+                    if self.active_password_field != active {
+                        self.active_password_field = active;
                         self.refresh_tray();
                     }
                     Task::none()
@@ -2883,7 +2907,7 @@ impl App {
                 }
                 let extra = (banners.min(3) as f32) * 56.0;
                 let win_admin_extra = if TargetOs::current() == TargetOs::Windows {
-                    52.0
+                    98.0
                 } else {
                     0.0
                 };

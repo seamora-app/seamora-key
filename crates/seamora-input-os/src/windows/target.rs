@@ -79,13 +79,13 @@ const UIA_CTRL_CUSTOM: UIA_CONTROLTYPE_ID = UIA_CustomControlTypeId;
 ///
 /// `!Send` / `!Sync` via `PhantomData<*const ()>` so `CoUninitialize` is guaranteed to run on the
 /// same thread that initialized COM.
-struct ComGuard {
+pub(crate) struct ComGuard {
     should_uninit: bool,
     _not_send: PhantomData<*const ()>,
 }
 
 impl ComGuard {
-    fn init_mta() -> io::Result<Self> {
+    pub(crate) fn init_mta() -> io::Result<Self> {
         // SAFETY: Initializing COM MTA for the current thread has no pointer preconditions.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
@@ -625,7 +625,7 @@ unsafe extern "system" fn collect_child_pid_cb(hwnd: HWND, lparam: LPARAM) -> BO
     1
 }
 
-fn collect_child_pids(parent: HWND, host_pid: u32) -> Vec<u32> {
+pub(crate) fn collect_child_pids(parent: HWND, host_pid: u32) -> Vec<u32> {
     let mut ctx = ChildPidCollector {
         host_pid,
         pids: Vec::new(),
@@ -648,7 +648,28 @@ fn element_process_id(el: &IUIAutomationElement) -> Option<u32> {
     u32::try_from(pid).ok().filter(|&p| p != 0)
 }
 
-fn compute_uia_element_token(el: &IUIAutomationElement, focus_hwnd: HWND) -> Option<u64> {
+pub(crate) fn compute_uia_element_token(
+    el: &IUIAutomationElement,
+    focus_hwnd: HWND,
+) -> Option<u64> {
+    compute_uia_element_token_inner(el, focus_hwnd, false)
+}
+
+/// Like [`compute_uia_element_token`], but rejects degenerate 2-integer HWND-fallback `RuntimeId`s
+/// (`[42, hwnd]`, where `42 == UiaAppendRuntimeId`) so an entire browser HWND is never mistakenly
+/// latched as a unique leaf-element token.
+pub(crate) fn compute_uia_leaf_element_token(
+    el: &IUIAutomationElement,
+    focus_hwnd: HWND,
+) -> Option<u64> {
+    compute_uia_element_token_inner(el, focus_hwnd, true)
+}
+
+fn compute_uia_element_token_inner(
+    el: &IUIAutomationElement,
+    focus_hwnd: HWND,
+    reject_hwnd_fallback: bool,
+) -> Option<u64> {
     // SAFETY: `el` is a valid `IUIAutomationElement` COM proxy; returned SAFEARRAY is immediately
     // owned by `SafeArrayGuard`.
     let raw_sa = unsafe { el.GetRuntimeId() }.ok()?;
@@ -685,8 +706,16 @@ fn compute_uia_element_token(el: &IUIAutomationElement, focus_hwnd: HWND) -> Opt
         return None;
     }
 
-    let mut hasher = DefaultHasher::new();
     let base = data_ptr.cast::<i32>();
+    if reject_hwnd_fallback && count <= 2 {
+        // SAFETY: `count >= 1` and `base` points to `count` locked `i32` elements.
+        let first = unsafe { ptr::read_unaligned(base) };
+        if first == 42 {
+            return None;
+        }
+    }
+
+    let mut hasher = DefaultHasher::new();
     for idx in 0..count {
         // SAFETY: `SafeArrayAccessData` locked `count` elements of `size_of::<i32>()` bytes each;
         // `read_unaligned` avoids assuming stricter alignment than the COM provider guarantees.

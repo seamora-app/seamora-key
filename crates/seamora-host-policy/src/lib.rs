@@ -21,6 +21,7 @@
 pub mod clipboard;
 pub mod hotkey;
 pub mod inject;
+pub mod password_guard;
 pub mod session;
 pub mod target;
 
