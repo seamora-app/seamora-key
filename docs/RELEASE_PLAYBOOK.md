@@ -16,7 +16,7 @@ Từ số phiên bản đầu vào dạng ngày **`<BUILD>` = `YYYYMMDD`** (ví 
 | :--- | :--- | :--- | :--- |
 | `VERSION` | `YYYY.MM.DD` (SemVer / CalendarVer) | `2026.12.31` | `Cargo.toml`, `crates/cakcak-pro/Cargo.toml`, `CFBundleShortVersionString`, tên file, Homebrew cask |
 | `BUILD` | `YYYYMMDD` | `20261231` | `CFBundleVersion`, `CHANGELOG.md`, thư mục R2 |
-| `MSIX_VERSION` | `<VERSION>.0` (mỗi phần `0..=65535`) | `2026.12.31.0` | `assets/windows/app.manifest`, `AppxManifest.xml`, `cakcak-<MSIX_VERSION>.msixbundle` |
+| `MSIX_VERSION` | `YYYY.<M*100+D>.0.0` (đơn điệu tăng, `> 2026.1218.1210.0`, mỗi phần `0..=65535`) | `2026.1231.0.0` | `AppxManifest.xml`, `cakcak-<MSIX_VERSION>.msixbundle` (Microsoft Store yêu cầu lớn hơn bản live `2026.1218.1210.0`) |
 | `RELEASE_DATE` | `YYYY-MM-DD` | `2026-12-31` | `CHANGELOG.md`, `render-packages.py`, website |
 | `GIT_TAG` | `cakcak-<VERSION>` | `cakcak-2026.12.31` | Tag & GitHub Release tại `seamora-app/seamora-key` |
 | `R2_BUCKET` | `vn-seamora-app-asset` | `vn-seamora-app-asset` | Cloudflare R2 (APAC) |
@@ -65,8 +65,8 @@ Từ số phiên bản đầu vào dạng ngày **`<BUILD>` = `YYYYMMDD`** (ví 
 1. **Trong `/Volumes/SS1T/RepoDev/seamora-key`:**
    - Cập nhật `version = "<VERSION>"` trong `Cargo.toml`.
    - Cập nhật `CFBundleShortVersionString` = `<VERSION>` và `CFBundleVersion` = `<BUILD>` trong `assets/macos/Info.plist`.
-   - Cập nhật `version="<MSIX_VERSION>"` trong `assets/windows/app.manifest`.
-   - Cập nhật giá trị mặc định `$Version = "<MSIX_VERSION>"` trong `scripts/build-windows-msix.ps1`.
+   - Cập nhật `version="<VERSION>.0"` trong `assets/windows/app.manifest`.
+   - Cập nhật giá trị mặc định `$Version = "<MSIX_VERSION>"` (`YYYY.<M*100+D>.0.0`) trong `scripts/build-windows-msix.ps1`.
    - Đảm bảo `packaging/msix/AppxManifest.template.xml` khai báo đúng thứ tự XSD:
      `<Capability Name="internetClient" />`, `<rescap:Capability Name="runFullTrust" />`, `<DeviceCapability Name="microphone" />`.
    - Thêm mục `## [<VERSION>] — <RELEASE_DATE> (Build <BUILD>)` lên đầu `CHANGELOG.md`.
@@ -83,7 +83,7 @@ Từ số phiên bản đầu vào dạng ngày **`<BUILD>` = `YYYYMMDD`** (ví 
 
 2. **Trong `/Volumes/SS1T/RepoDev/seamora-key-voice`:**
    - Cập nhật `version = "<VERSION>"` trong `crates/cakcak-pro/Cargo.toml`.
-   - Cập nhật `version="<MSIX_VERSION>"` trong `crates/seamora-input-host/windows/app.manifest`.
+   - Cập nhật `version="<VERSION>.0"` trong `crates/seamora-input-host/windows/app.manifest`.
    - Ghi đúng 40 ký tự `<KEY_SHA>` vào `HOST_REV`.
    - Làm mới `Cargo.lock` và kiểm tra toàn bộ workspace + giấy phép:
      ```bash
