@@ -67,7 +67,7 @@ Từ số phiên bản đầu vào dạng ngày **`<BUILD>` = `YYYYMMDD`** (ví 
    - Cập nhật `CFBundleShortVersionString` = `<VERSION>` và `CFBundleVersion` = `<BUILD>` trong `assets/macos/Info.plist`.
    - Cập nhật `version="<VERSION>.0"` trong `assets/windows/app.manifest`.
    - Cập nhật giá trị mặc định `$Version = "<MSIX_VERSION>"` (`YYYY.<M*100+D>.0.0`) trong `scripts/build-windows-msix.ps1`.
-   - Đảm bảo `packaging/msix/AppxManifest.template.xml` khai báo đúng thứ tự XSD:
+   - Đảm bảo `packaging/msix/AppxManifest.template.xml` giữ `<Properties><DisplayName>Seamora Key</DisplayName></Properties>` (khớp tên đã reserve trên Partner Center; `<uap:VisualElements DisplayName="CakCak">` giữ tên CakCak ở Start Menu) và khai báo đúng thứ tự XSD:
      `<Capability Name="internetClient" />`, `<rescap:Capability Name="runFullTrust" />`, `<DeviceCapability Name="microphone" />`.
    - Thêm mục `## [<VERSION>] — <RELEASE_DATE> (Build <BUILD>)` lên đầu `CHANGELOG.md`.
    - Làm mới `Cargo.lock` và chạy đầy đủ kiểm tra:

@@ -13,7 +13,8 @@
       ProcessorArchitecture="{{ARCH}}" />
 
   <Properties>
-    <DisplayName>CakCak</DisplayName>
+    <!-- Must match the reserved app name in Partner Center (Manage app names). -->
+    <DisplayName>Seamora Key</DisplayName>
     <PublisherDisplayName>Seamora</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
