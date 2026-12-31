@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,120 @@ unsafe extern "C" {
     fn IOServiceClose(connect: u32) -> i32;
     fn IOObjectRelease(object: u32) -> i32;
     fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+    fn IOHIDEventSystemClientCreateSimpleClient(allocator: *const c_void) -> *mut c_void;
+    fn IOHIDEventSystemClientCopyServices(client: *mut c_void) -> *const c_void;
+    fn IOHIDServiceClientConformsTo(service: *const c_void, usage_page: u32, usage: u32) -> i32;
+    fn IOHIDServiceClientCopyProperty(service: *const c_void, key: *const c_void) -> *const c_void;
+    fn IOHIDServiceClientSetProperty(
+        service: *const c_void,
+        key: *const c_void,
+        property: *const c_void,
+    ) -> u8;
     static mach_task_self_: u32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> *const c_void;
+    fn CFNumberCreate(
+        alloc: *const c_void,
+        the_type: isize,
+        value_ptr: *const c_void,
+    ) -> *const c_void;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFRelease(cf: *const c_void);
+}
+
+const K_HID_PAGE_GENERIC_DESKTOP: u32 = 0x01;
+const K_HID_USAGE_GD_KEYBOARD: u32 = 0x06;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+/// `CapsLockDelayOverride = 0` disables Apple `IOHIDKeyboardFilter`'s default 75 ms activation
+/// delay (which only delays `OFF -> ON` presses and silently drops quick taps before `CGEventTap`
+/// ever sees them). `-1` restores macOS's default delay.
+const MAC_CAPSLOCK_DELAY_DISABLE_MS: i32 = 0;
+const MAC_CAPSLOCK_DELAY_DEFAULT_MS: i32 = -1;
+/// Re-verify `CapsLockDelayOverride = 0` every ~5 s (20 × 250 ms ticks) while `CapsLockToggle`
+/// is enabled so newly connected or re-woken Bluetooth keyboards also receive the override.
+const MAC_CAPSLOCK_DELAY_RESYNC_TICKS: u32 = 20;
+
+/// Set or restore macOS `IOHIDKeyboardFilter`'s `CapsLockDelayOverride` property on all connected
+/// HID keyboard services (`kHIDPage_GenericDesktop` / `kHIDUsage_GD_Keyboard`).
+///
+/// Only writes to services whose current `CapsLockDelayOverride` differs from `delay_ms`, so
+/// periodic resyncs are read-only fast paths.
+fn set_macos_capslock_delay_override(delay_ms: i32) {
+    unsafe {
+        let client = IOHIDEventSystemClientCreateSimpleClient(std::ptr::null());
+        if client.is_null() {
+            return;
+        }
+        let services = IOHIDEventSystemClientCopyServices(client);
+        if !services.is_null() {
+            let key = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"CapsLockDelayOverride".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let num = CFNumberCreate(
+                std::ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&delay_ms as *const i32).cast(),
+            );
+            if !key.is_null() && !num.is_null() {
+                let number_type_id = CFNumberGetTypeID();
+                let count = CFArrayGetCount(services);
+                for idx in 0..count {
+                    let svc = CFArrayGetValueAtIndex(services, idx);
+                    if svc.is_null()
+                        || IOHIDServiceClientConformsTo(
+                            svc,
+                            K_HID_PAGE_GENERIC_DESKTOP,
+                            K_HID_USAGE_GD_KEYBOARD,
+                        ) == 0
+                    {
+                        continue;
+                    }
+                    let mut already_set = false;
+                    let cur = IOHIDServiceClientCopyProperty(svc, key);
+                    if !cur.is_null() {
+                        if CFGetTypeID(cur) == number_type_id {
+                            let mut existing: i32 = i32::MIN;
+                            if CFNumberGetValue(
+                                cur,
+                                K_CF_NUMBER_SINT32_TYPE,
+                                (&mut existing as *mut i32).cast(),
+                            ) != 0
+                                && existing == delay_ms
+                            {
+                                already_set = true;
+                            }
+                        }
+                        CFRelease(cur);
+                    }
+                    if !already_set {
+                        let _ = IOHIDServiceClientSetProperty(svc, key, num);
+                    }
+                }
+            }
+            if !num.is_null() {
+                CFRelease(num);
+            }
+            if !key.is_null() {
+                CFRelease(key);
+            }
+            CFRelease(services);
+        }
+        CFRelease(client);
+    }
 }
 
 /// Synchronize macOS hardware Caps Lock LED state via IOKit (`kIOHIDCapsLockState = 1`, P1.2).
@@ -75,6 +188,207 @@ fn set_macos_capslock_led(on: bool) {
         }
         let _ = IOObjectRelease(service);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacCapsLockDecision {
+    /// Pass the event straight through to macOS (`CapsLockToggle` disabled or modifier+Caps Lock).
+    PassThrough {
+        /// If a background plain-CapsLock LED-off reset is still in flight, override it with the
+        /// real OS target state so an intentional `Shift+Caps Lock` is never clobbered.
+        sync_real_caps: Option<bool>,
+    },
+    /// Plain Caps Lock press (`FLAG_ALPHA_SHIFT` set): toggle VN/EN, asynchronously clear the
+    /// hardware/IOHID Caps Lock state off the `CGEventTap` thread, and swallow the event.
+    ToggleAndResetLed,
+    /// Plain Caps Lock release/clear transition (`FLAG_ALPHA_SHIFT` cleared): pass through without
+    /// toggling so key-up after an async `IOHIDSetModifierLockState(false)` never reverts the
+    /// toggle and `WindowServer` returns cleanly to `OFF` for the next press.
+    IgnoreReleasePassThrough,
+}
+
+const fn classify_macos_capslock_flags_changed(
+    caps_lock_toggle: bool,
+    any_modifier_down: bool,
+    alpha_shift_on: bool,
+    reset_in_flight: bool,
+) -> MacCapsLockDecision {
+    if !caps_lock_toggle || any_modifier_down {
+        let sync_real_caps = if reset_in_flight {
+            Some(alpha_shift_on)
+        } else {
+            None
+        };
+        return MacCapsLockDecision::PassThrough { sync_real_caps };
+    }
+    if alpha_shift_on {
+        MacCapsLockDecision::ToggleAndResetLed
+    } else {
+        MacCapsLockDecision::IgnoreReleasePassThrough
+    }
+}
+
+struct CapsLedWorkerState {
+    requested_gen: u64,
+    desired: Option<bool>,
+    pending_delay_override: Option<i32>,
+    shutdown: bool,
+}
+
+/// Off-hook worker that performs `IOHIDSetModifierLockState` and keyboard `CapsLockDelayOverride`
+/// updates asynchronously.
+///
+/// On Bluetooth keyboards (e.g. BLE HID Output Reports via `AppleUserHIDEventDriver`),
+/// `IOHIDSetModifierLockState` can block for 250–650 ms synchronously. Running it off the
+/// `CGEventTap` thread keeps `tap_callback` sub-millisecond and prevents input stalls and
+/// `TapDisabledByTimeout`, while `suppress_alpha_shift` guards concurrent keystrokes until the
+/// reset finishes.
+struct MacCapsLockLedWorker {
+    suppress_alpha_shift: Arc<AtomicBool>,
+    state: Arc<(Mutex<CapsLedWorkerState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MacCapsLockLedWorker {
+    fn spawn_with(
+        set_led: impl Fn(bool) + Send + 'static,
+        set_delay: impl Fn(i32) + Send + 'static,
+    ) -> Option<Self> {
+        let suppress_alpha_shift = Arc::new(AtomicBool::new(false));
+        let state = Arc::new((
+            Mutex::new(CapsLedWorkerState {
+                requested_gen: 0,
+                desired: None,
+                pending_delay_override: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let suppress_bg = Arc::clone(&suppress_alpha_shift);
+        let state_bg = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name("seamora-key macOS capslock".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*state_bg;
+                let mut last_done_gen = 0u64;
+                loop {
+                    let (led_req, delay_req) = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.shutdown
+                            && st.pending_delay_override.is_none()
+                            && (st.requested_gen == last_done_gen || st.desired.is_none())
+                        {
+                            last_done_gen = st.requested_gen;
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        let delay_req = st.pending_delay_override.take();
+                        let led_req = if st.requested_gen != last_done_gen {
+                            st.desired.map(|desired| (st.requested_gen, desired))
+                        } else {
+                            None
+                        };
+                        (led_req, delay_req)
+                    };
+                    // Run IOKit completely outside the mutex so `tap_callback` never blocks.
+                    if let Some(delay_ms) = delay_req {
+                        set_delay(delay_ms);
+                    }
+                    if let Some((generation, desired)) = led_req {
+                        set_led(desired);
+                        last_done_gen = generation;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.requested_gen == generation {
+                            st.desired = None;
+                            suppress_bg.store(false, Ordering::Release);
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            suppress_alpha_shift,
+            state,
+            worker: Some(worker),
+        })
+    }
+
+    fn is_suppressing_alpha_shift(&self) -> bool {
+        self.suppress_alpha_shift.load(Ordering::Acquire)
+    }
+
+    fn request_reset_off(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.requested_gen = st.requested_gen.wrapping_add(1);
+        st.desired = Some(false);
+        self.suppress_alpha_shift.store(true, Ordering::Release);
+        cvar.notify_one();
+    }
+
+    fn sync_real_caps(&self, on: bool) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.suppress_alpha_shift.store(false, Ordering::Release);
+        st.requested_gen = st.requested_gen.wrapping_add(1);
+        st.desired = Some(on);
+        cvar.notify_one();
+    }
+
+    fn request_delay_override(&self, delay_ms: i32) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_delay_override = Some(delay_ms);
+        cvar.notify_one();
+    }
+
+    fn cancel_delay_override(&self) {
+        let (lock, _cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_delay_override = None;
+    }
+
+    fn clear_suppression(&self) {
+        let (lock, _cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.suppress_alpha_shift.store(false, Ordering::Release);
+        st.requested_gen = st.requested_gen.wrapping_add(1);
+        st.desired = None;
+    }
+}
+
+impl Drop for MacCapsLockLedWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.desired = None;
+            st.pending_delay_override = None;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn mac_capslock_worker() -> Option<&'static MacCapsLockLedWorker> {
+    static WORKER: OnceLock<Option<MacCapsLockLedWorker>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            MacCapsLockLedWorker::spawn_with(
+                set_macos_capslock_led,
+                set_macos_capslock_delay_override,
+            )
+        })
+        .as_ref()
+}
+
+fn warm_mac_capslock_worker() {
+    let _ = mac_capslock_worker();
 }
 
 struct SendableTapPort(CFRetained<CFMachPort>);
@@ -596,8 +910,16 @@ struct TapContext {
     started_at: Instant,
 }
 
+struct CapsDelaySyncState {
+    last_enabled: bool,
+    override_applied: bool,
+    ticks_since_sync: u32,
+}
+
 /// macOS global keyboard & mouse hook using `CGEventTap` on a dedicated `CFRunLoop` thread.
 pub struct MacOsInputHook {
+    settings: Arc<SettingsStore>,
+    caps_delay_sync: Mutex<CapsDelaySyncState>,
     stop: Arc<AtomicBool>,
     resync_requested: Arc<AtomicBool>,
     recreate_requested: Arc<AtomicBool>,
@@ -624,9 +946,21 @@ impl MacOsInputHook {
         let run_loop: Arc<Mutex<Option<SendableRunLoop>>> = Arc::new(Mutex::new(None));
         let tap_port: Arc<Mutex<Option<SendableTapPort>>> = Arc::new(Mutex::new(None));
 
-        // Pre-warm the off-hook clipboard worker asynchronously outside `tap_callback`.
+        // Pre-warm the off-hook clipboard and Caps Lock LED workers outside `tap_callback`.
         warm_mac_clipboard_worker();
+        warm_mac_capslock_worker();
 
+        let initial_caps_toggle = settings.current().caps_lock_toggle;
+        if initial_caps_toggle && let Some(worker) = mac_capslock_worker() {
+            worker.request_delay_override(MAC_CAPSLOCK_DELAY_DISABLE_MS);
+        }
+        let caps_delay_sync = Mutex::new(CapsDelaySyncState {
+            last_enabled: initial_caps_toggle,
+            override_applied: initial_caps_toggle,
+            ticks_since_sync: 0,
+        });
+
+        let settings_bg = Arc::clone(&settings);
         let stop_bg = Arc::clone(&stop);
         let resync_bg = Arc::clone(&resync_requested);
         let recreate_bg = Arc::clone(&recreate_requested);
@@ -647,7 +981,7 @@ impl MacOsInputHook {
                     health_bg,
                     run_loop_bg,
                     tap_port_bg,
-                    settings,
+                    settings_bg,
                     app_ctx,
                     sink,
                 );
@@ -655,6 +989,8 @@ impl MacOsInputHook {
             .ok();
 
         Self {
+            settings,
+            caps_delay_sync,
             stop,
             resync_requested,
             recreate_requested,
@@ -684,6 +1020,45 @@ impl MacOsInputHook {
         let woke = WAKE_PENDING.swap(false, Ordering::AcqRel);
         if woke {
             self.resync_requested.store(true, Ordering::Release);
+        }
+        // Keep macOS `CapsLockDelayOverride = 0` synced while `CapsLockToggle` is enabled (and
+        // restore default `-1` when disabled), re-applying after Sleep/Wake and periodically for
+        // newly connected / re-woken Bluetooth keyboards.
+        let caps_toggle_enabled = self.settings.current().caps_lock_toggle;
+        let delay_update = {
+            let mut sync = self
+                .caps_delay_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if caps_toggle_enabled != sync.last_enabled {
+                sync.last_enabled = caps_toggle_enabled;
+                sync.ticks_since_sync = 0;
+                if caps_toggle_enabled {
+                    sync.override_applied = true;
+                    Some(MAC_CAPSLOCK_DELAY_DISABLE_MS)
+                } else if sync.override_applied {
+                    sync.override_applied = false;
+                    Some(MAC_CAPSLOCK_DELAY_DEFAULT_MS)
+                } else {
+                    None
+                }
+            } else if caps_toggle_enabled {
+                sync.ticks_since_sync = sync.ticks_since_sync.saturating_add(1);
+                if woke || sync.ticks_since_sync >= MAC_CAPSLOCK_DELAY_RESYNC_TICKS {
+                    sync.ticks_since_sync = 0;
+                    sync.override_applied = true;
+                    Some(MAC_CAPSLOCK_DELAY_DISABLE_MS)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(delay_ms) = delay_update
+            && let Some(worker) = mac_capslock_worker()
+        {
+            worker.request_delay_override(delay_ms);
         }
         // Clone the CFMachPort out so no mutex is held while calling CGEvent or VoiceHookPort.
         let tap_port = self
@@ -744,6 +1119,19 @@ impl Drop for MacOsInputHook {
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+        let should_restore = {
+            let mut sync = self
+                .caps_delay_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut sync.override_applied, false)
+        };
+        if should_restore {
+            if let Some(worker) = mac_capslock_worker() {
+                worker.cancel_delay_override();
+            }
+            set_macos_capslock_delay_override(MAC_CAPSLOCK_DELAY_DEFAULT_MS);
         }
     }
 }
@@ -853,6 +1241,9 @@ fn run_tap_thread(
 
         recreate_requested.store(false, Ordering::Release);
         ctx.held_keys = 0;
+        if let Some(worker) = mac_capslock_worker() {
+            worker.clear_suppression();
+        }
         ctx.processor.resync_modifiers(&[]);
 
         let Some(port) = (unsafe {
@@ -963,6 +1354,9 @@ unsafe extern "C-unwind" fn tap_callback(
                 CGEvent::tap_enable(port, true);
             }
             ctx.held_keys = 0;
+            if let Some(worker) = mac_capslock_worker() {
+                worker.clear_suppression();
+            }
             ctx.processor.resync_modifiers(&[]);
             if let Some(voice) = ctx.voice.as_deref()
                 && ctx.tap_port.as_deref().is_some_and(CGEvent::tap_is_enabled)
@@ -1018,7 +1412,16 @@ unsafe extern "C-unwind" fn tap_callback(
 
         let keycode =
             CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode) as u16;
-        let raw_flags = CGEvent::flags(Some(event)).0;
+        let mut raw_flags = CGEvent::flags(Some(event)).0;
+        // Strip stale `FLAG_ALPHA_SHIFT` from typing keystrokes while an async plain-CapsLock
+        // LED reset is in flight (prevents accidental uppercase letters during BLE LED round-trip).
+        if event_type != CGEventType::FlagsChanged
+            && (raw_flags & FLAG_ALPHA_SHIFT) != 0
+            && mac_capslock_worker().is_some_and(|w| w.is_suppressing_alpha_shift())
+        {
+            raw_flags &= !FLAG_ALPHA_SHIFT;
+            CGEvent::set_flags(Some(event), CGEventFlags(raw_flags));
+        }
         if let Some(voice) = ctx.voice.as_deref() {
             let source_pid =
                 CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID);
@@ -1050,6 +1453,9 @@ unsafe extern "C-unwind" fn tap_callback(
         // Resync modifiers & held keys after Sleep/Wake or session unlock (P1.3).
         if ctx.resync_requested.swap(false, Ordering::AcqRel) {
             ctx.held_keys = 0;
+            if let Some(worker) = mac_capslock_worker() {
+                worker.clear_suppression();
+            }
             ctx.processor.resync_modifiers(&[]);
         }
         // Reset active word & resync modifiers if frontmost application changed or Secure Event
@@ -1124,33 +1530,57 @@ unsafe extern "C-unwind" fn tap_callback(
         let opts_gen = ctx.settings.generation();
         let target_allowed = ctx.app_ctx.is_target_allowed();
 
-        // macOS Caps Lock mode switch (P1.2): plain Caps Lock press toggles VN/EN and resets LED;
-        // Shift + Caps Lock passes through to toggle real OS Caps Lock.
-        if logical == LogicalKey::CapsLock
-            && event_type == CGEventType::FlagsChanged
-            && opts.caps_lock_toggle
-            && !key_input.shift_down
-            && !key_input.ctrl_down
-            && !key_input.alt_down
-            && !key_input.meta_down
-        {
-            if (raw_flags & FLAG_ALPHA_SHIFT) != 0 {
-                ctx.processor.reset_word();
-                let next = ctx.settings.toggle_mode();
-                if next.smart_switch
-                    && let Some(app_id) = ctx.app_ctx.last_external_app_id()
-                    && !ctx.settings.is_app_excluded(&app_id)
-                {
-                    ctx.settings.record_app_mode(&app_id, next.vietnamese);
-                }
-                (ctx.sink)(HookEvent::ModeToggled);
-                set_macos_capslock_led(false);
-                return std::ptr::null_mut();
-            }
-            return event_ptr.as_ptr();
-        }
-
         let now_ms = ctx.started_at.elapsed().as_millis() as u64;
+
+        // macOS Caps Lock mode switch (P1.2): with `CapsLockDelayOverride = 0` and async
+        // `IOHIDSetModifierLockState(false)`, every plain Caps Lock press delivers `alpha=true` on
+        // key-down and `alpha=false` on key-up (regardless of hold duration). Toggle only on the
+        // `alpha=true` press edge and pass `alpha=false` through so key-up never reverts the mode.
+        // Shift/modifier + Caps Lock passes through untouched to toggle real OS Caps Lock.
+        if logical == LogicalKey::CapsLock && event_type == CGEventType::FlagsChanged {
+            let any_mod = key_input.shift_down
+                || key_input.ctrl_down
+                || key_input.alt_down
+                || key_input.meta_down;
+            let alpha_on = (raw_flags & FLAG_ALPHA_SHIFT) != 0;
+            let reset_in_flight =
+                mac_capslock_worker().is_some_and(|w| w.is_suppressing_alpha_shift());
+            match classify_macos_capslock_flags_changed(
+                opts.caps_lock_toggle,
+                any_mod,
+                alpha_on,
+                reset_in_flight,
+            ) {
+                MacCapsLockDecision::ToggleAndResetLed => {
+                    ctx.processor.reset_word();
+                    let next = ctx.settings.toggle_mode();
+                    if next.smart_switch
+                        && let Some(app_id) = ctx.app_ctx.last_external_app_id()
+                        && !ctx.settings.is_app_excluded(&app_id)
+                    {
+                        ctx.settings.record_app_mode(&app_id, next.vietnamese);
+                    }
+                    (ctx.sink)(HookEvent::ModeToggled);
+                    if let Some(worker) = mac_capslock_worker() {
+                        worker.request_reset_off();
+                    } else {
+                        set_macos_capslock_led(false);
+                    }
+                    return std::ptr::null_mut();
+                }
+                MacCapsLockDecision::IgnoreReleasePassThrough => {
+                    return event_ptr.as_ptr();
+                }
+                MacCapsLockDecision::PassThrough { sync_real_caps } => {
+                    if let Some(desired) = sync_real_caps
+                        && let Some(worker) = mac_capslock_worker()
+                    {
+                        worker.sync_real_caps(desired);
+                    }
+                    return event_ptr.as_ptr();
+                }
+            }
+        }
         let now_dt = if opts.shortcuts_enabled {
             Some(current_local_datetime())
         } else {
@@ -1177,10 +1607,6 @@ unsafe extern "C-unwind" fn tap_callback(
         match action {
             HookAction::PassThrough => event_ptr.as_ptr(),
             HookAction::Swallow => std::ptr::null_mut(),
-            HookAction::ToggleCapsLock => {
-                set_macos_capslock_led((raw_flags & FLAG_ALPHA_SHIFT) == 0);
-                std::ptr::null_mut()
-            }
             HookAction::ToggleMode => {
                 let next = ctx.settings.toggle_mode();
                 if next.smart_switch
@@ -1728,5 +2154,130 @@ mod tests {
             || cache.is_same_allowed_target(initial_target2),
         );
         assert_eq!(path2, PreInjectPath::AbortedTargetChanged);
+    }
+
+    #[test]
+    fn macos_capslock_toggles_once_on_press_and_ignores_release_for_quick_and_long_holds() {
+        // With `CapsLockDelayOverride = 0` + async `IOHIDSetModifierLockState(false)`, every
+        // physical press emits `alpha=true` on key-down and `alpha=false` on key-up (whether
+        // tapped in 138 ms or held > 1 s). Key-up must never revert the toggle.
+        assert_eq!(
+            classify_macos_capslock_flags_changed(true, false, true, false),
+            MacCapsLockDecision::ToggleAndResetLed
+        );
+        assert_eq!(
+            classify_macos_capslock_flags_changed(true, false, false, true),
+            MacCapsLockDecision::IgnoreReleasePassThrough
+        );
+        // Second press (even immediately after release) toggles cleanly again.
+        assert_eq!(
+            classify_macos_capslock_flags_changed(true, false, true, false),
+            MacCapsLockDecision::ToggleAndResetLed
+        );
+        // Long hold release after async reset already finished (`reset_in_flight = false`)
+        // must still be ignored without reverting mode.
+        assert_eq!(
+            classify_macos_capslock_flags_changed(true, false, false, false),
+            MacCapsLockDecision::IgnoreReleasePassThrough
+        );
+    }
+
+    #[test]
+    fn macos_capslock_modifier_or_disabled_passes_through_and_protects_real_caps_lock() {
+        // Disabled option always passes through.
+        assert_eq!(
+            classify_macos_capslock_flags_changed(false, false, true, false),
+            MacCapsLockDecision::PassThrough {
+                sync_real_caps: None
+            }
+        );
+        // Shift + Caps Lock while idle passes through without LED override.
+        assert_eq!(
+            classify_macos_capslock_flags_changed(true, true, true, false),
+            MacCapsLockDecision::PassThrough {
+                sync_real_caps: None
+            }
+        );
+        // Shift + Caps Lock ON while an async plain-CapsLock reset-off is still in flight must
+        // override the worker to `Some(true)` so the stale reset cannot turn off real Caps Lock.
+        assert_eq!(
+            classify_macos_capslock_flags_changed(true, true, true, true),
+            MacCapsLockDecision::PassThrough {
+                sync_real_caps: Some(true)
+            }
+        );
+    }
+
+    #[test]
+    fn macos_capslock_led_worker_runs_off_hook_and_respects_shift_caps_override() {
+        use std::sync::mpsc;
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_bg = Arc::clone(&calls);
+
+        let delay_calls = Arc::new(Mutex::new(Vec::new()));
+        let delay_calls_bg = Arc::clone(&delay_calls);
+        let (delay_tx, delay_rx) = mpsc::channel();
+
+        let worker = MacCapsLockLedWorker::spawn_with(
+            move |on| {
+                calls_bg.lock().unwrap().push(on);
+                let _ = started_tx.send(on);
+                let _ = release_rx.lock().unwrap().recv();
+            },
+            move |delay_ms| {
+                delay_calls_bg.lock().unwrap().push(delay_ms);
+                let _ = delay_tx.send(delay_ms);
+            },
+        )
+        .expect("spawn capslock worker");
+
+        worker.request_delay_override(MAC_CAPSLOCK_DELAY_DISABLE_MS);
+        assert_eq!(
+            delay_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            MAC_CAPSLOCK_DELAY_DISABLE_MS
+        );
+        assert!(!worker.is_suppressing_alpha_shift());
+        worker.request_reset_off();
+        assert!(worker.is_suppressing_alpha_shift());
+
+        // Worker picked up `false` and is blocked inside simulated IOKit call.
+        assert!(!started_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+
+        // User intentionally presses Shift+Caps Lock ON before the slow BLE LED call returns.
+        worker.sync_real_caps(true);
+        assert!(!worker.is_suppressing_alpha_shift());
+
+        // Unblock the first IOKit call (`false`); worker must immediately apply `true`.
+        release_tx.send(()).unwrap();
+        assert!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        release_tx.send(()).unwrap();
+
+        // Restoring default delay must run independently without setting suppression.
+        worker.request_delay_override(MAC_CAPSLOCK_DELAY_DEFAULT_MS);
+        assert_eq!(
+            delay_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            MAC_CAPSLOCK_DELAY_DEFAULT_MS
+        );
+
+        // Wait briefly for worker to finish settling state.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !worker.is_suppressing_alpha_shift()
+                && worker.state.0.lock().unwrap().desired.is_none()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*calls.lock().unwrap(), vec![false, true]);
+        assert_eq!(
+            *delay_calls.lock().unwrap(),
+            vec![MAC_CAPSLOCK_DELAY_DISABLE_MS, MAC_CAPSLOCK_DELAY_DEFAULT_MS]
+        );
+        assert!(!worker.is_suppressing_alpha_shift());
     }
 }

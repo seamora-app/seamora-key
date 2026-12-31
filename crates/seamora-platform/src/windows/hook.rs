@@ -787,10 +787,13 @@ fn check_hooks_watchdog(st: &mut WinHookState) {
                 .resync_modifiers(modifier_state_from_logical_keys(&active));
         }
         st.synthesized_shift_release = false;
-    } else if st.voice.is_some() {
-        let active = query_live_modifiers();
-        st.voice_tracker
-            .resync_modifiers(modifier_state_from_logical_keys(&active));
+    } else {
+        st.processor.reset_caps_lock_state();
+        if st.voice.is_some() {
+            let active = query_live_modifiers();
+            st.voice_tracker
+                .resync_modifiers(modifier_state_from_logical_keys(&active));
+        }
     }
     // SAFETY: Running on the hook message-loop thread with a valid `WinHookState`.
     let ok = unsafe { install_hooks(st, false).is_ok() };
@@ -1159,14 +1162,6 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
     let (swallow, nav_delivered) = match action {
         HookAction::PassThrough => (false, true),
         HookAction::Swallow => (true, false),
-        HookAction::ToggleCapsLock => {
-            let scan = unsafe { MapVirtualKeyW(VK_CAPITAL as u32, 0) as u16 };
-            send_inputs(&[
-                make_key_input(VK_CAPITAL, scan, 0),
-                make_key_input(VK_CAPITAL, scan, KEYEVENTF_KEYUP),
-            ]);
-            (true, false)
-        }
         HookAction::ToggleMode => {
             let _ = validate_target(st);
             let next = st.settings.toggle_mode();
@@ -1177,7 +1172,7 @@ fn handle_win_key(st: &mut WinHookState, msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool
                 st.settings.record_app_mode(&app_id, next.vietnamese);
             }
             (st.sink)(HookEvent::ModeToggled);
-            // Swallow Caps Lock release so OS LED does not flip on Caps Lock tap; let Shift/Ctrl release pass through.
+            // Swallow Caps Lock press so OS LED does not flip on Caps Lock toggle; let Shift/Ctrl release pass through.
             (key_input.key == LogicalKey::CapsLock, false)
         }
         HookAction::Inject { edit, trailing } => {

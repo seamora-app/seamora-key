@@ -839,14 +839,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
     )
     .padding([7, 13]);
 
-    let caps_hint = match os {
-        TargetOs::MacOs => t(en, "Shift+Caps để viết hoa", "Shift+Caps for Caps"),
-        TargetOs::Windows => t(
-            en,
-            "Giữ / Shift+Caps để viết hoa",
-            "Hold / Shift+Caps for Caps",
-        ),
-    };
+    let caps_hint = t(en, "Shift+Caps để viết hoa", "Shift+Caps for Caps");
 
     let preset_hotkeys = container(
         column![

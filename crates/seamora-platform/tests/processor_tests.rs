@@ -1185,7 +1185,7 @@ fn simulate_stream_with_nfd(
                 LogicalKey::Letter(_) => screen.push(ch),
                 _ => {}
             },
-            HookAction::Swallow | HookAction::ToggleMode | HookAction::ToggleCapsLock => {}
+            HookAction::Swallow | HookAction::ToggleMode => {}
             HookAction::Inject { edit, trailing } => {
                 for _ in 0..edit.delete {
                     pop_editor_unit(&mut screen, grapheme_bs);
@@ -1299,158 +1299,119 @@ fn p0_live_encoding_tcvn3_vni_nfd_viqr_with_backspace_esc_and_shortcuts() {
 }
 
 #[test]
-fn p1_caps_lock_tap_vs_hold_and_shift_passthrough() {
+fn p1_caps_lock_press_toggles_once_for_tap_and_hold_and_shift_passes_through() {
     let mut p = HookProcessor::new();
     let mut opts = Options::defaults();
     opts.caps_lock_toggle = true;
+    let caps = |pressed: bool, shift: bool| {
+        key(
+            LogicalKey::CapsLock,
+            0x14,
+            pressed,
+            shift,
+            false,
+            false,
+            false,
+            false,
+        )
+    };
 
-    // 1. Quick tap (120ms < 280ms) -> ToggleMode
+    // 1. Quick tap toggles immediately on press; matching release (after options_gen bumps from
+    //    toggling VN/EN) is swallowed so OS Caps Lock never flips.
     assert_eq!(
-        p.handle_key_at(
-            key(
-                LogicalKey::CapsLock,
-                0x14,
-                true,
-                false,
-                false,
-                false,
-                false,
-                false
-            ),
-            &opts,
-            1,
-            true,
-            1_000,
-            None,
-        ),
-        HookAction::Swallow
-    );
-    assert_eq!(
-        p.handle_key_at(
-            key(
-                LogicalKey::CapsLock,
-                0x14,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false
-            ),
-            &opts,
-            1,
-            true,
-            1_120,
-            None,
-        ),
+        p.handle_key_at(caps(true, false), &opts, 1, true, 1_000, None),
         HookAction::ToggleMode
     );
-
-    // 2. Long hold (350ms >= 280ms) -> ToggleCapsLock (real OS Caps Lock)
+    opts.vietnamese = false;
     assert_eq!(
-        p.handle_key_at(
-            key(
-                LogicalKey::CapsLock,
-                0x14,
-                true,
-                false,
-                false,
-                false,
-                false,
-                false
-            ),
-            &opts,
-            1,
-            true,
-            2_000,
-            None,
-        ),
+        p.handle_key_at(caps(false, false), &opts, 2, true, 1_080, None),
         HookAction::Swallow
     );
+
+    // 2. Long hold with OS auto-repeats toggles ONCE on initial press, swallows all auto-repeats
+    //    even after options_gen bumps, and swallows release regardless of hold duration.
     assert_eq!(
-        p.handle_key_at(
-            key(
-                LogicalKey::CapsLock,
-                0x14,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false
-            ),
-            &opts,
-            1,
-            true,
-            2_350,
-            None,
-        ),
-        HookAction::ToggleCapsLock
+        p.handle_key_at(caps(true, false), &opts, 2, true, 2_000, None),
+        HookAction::ToggleMode
+    );
+    opts.vietnamese = true;
+    for repeat_ms in [2_500, 2_540, 2_580, 2_620] {
+        assert_eq!(
+            p.handle_key_at(caps(true, false), &opts, 3, true, repeat_ms, None),
+            HookAction::Swallow
+        );
+    }
+    assert_eq!(
+        p.handle_key_at(caps(false, false), &opts, 3, true, 2_650, None),
+        HookAction::Swallow
     );
 
-    // 3. Shift + CapsLock always passes through untouched
+    // 3. Fast rollover (CapsLock DOWN -> Shift DOWN -> CapsLock UP) still swallows matching release.
     assert_eq!(
-        p.handle_key_at(
-            key(
-                LogicalKey::CapsLock,
-                0x14,
-                true,
-                true,
-                false,
-                false,
-                false,
-                false
-            ),
-            &opts,
-            1,
-            true,
-            3_000,
-            None,
-        ),
+        p.handle_key_at(caps(true, false), &opts, 3, true, 3_000, None),
+        HookAction::ToggleMode
+    );
+    opts.vietnamese = false;
+    assert_eq!(
+        p.handle_key_at(caps(false, true), &opts, 4, true, 3_040, None),
+        HookAction::Swallow
+    );
+
+    // 4. Shift + CapsLock always passes through untouched (including auto-repeat and release even
+    //    if Shift is lifted before Caps Lock is released).
+    assert_eq!(
+        p.handle_key_at(caps(true, true), &opts, 4, true, 4_000, None),
         HookAction::PassThrough
     );
     assert_eq!(
-        p.handle_key_at(
-            key(
-                LogicalKey::CapsLock,
-                0x14,
-                false,
-                true,
-                false,
-                false,
-                false,
-                false
-            ),
-            &opts,
-            1,
-            true,
-            3_050,
-            None,
-        ),
+        p.handle_key_at(caps(true, false), &opts, 4, true, 4_520, None),
+        HookAction::PassThrough
+    );
+    assert_eq!(
+        p.handle_key_at(caps(false, false), &opts, 4, true, 4_600, None),
         HookAction::PassThrough
     );
 
-    // 4. Disabled option passes CapsLock straight through
+    // 5. Next plain press after Shift+CapsLock release works cleanly again.
+    assert_eq!(
+        p.handle_key_at(caps(true, false), &opts, 4, true, 5_000, None),
+        HookAction::ToggleMode
+    );
+    assert_eq!(
+        p.handle_key_at(caps(false, false), &opts, 5, true, 5_060, None),
+        HookAction::Swallow
+    );
+
+    // 6. Disabled option passes CapsLock press, auto-repeat, and release straight through even if
+    //    toggled on mid-press.
     opts.caps_lock_toggle = false;
     assert_eq!(
-        p.handle_key_at(
-            key(
-                LogicalKey::CapsLock,
-                0x14,
-                true,
-                false,
-                false,
-                false,
-                false,
-                false
-            ),
-            &opts,
-            2,
-            true,
-            4_000,
-            None,
-        ),
+        p.handle_key_at(caps(true, false), &opts, 6, true, 6_000, None),
         HookAction::PassThrough
+    );
+    opts.caps_lock_toggle = true;
+    assert_eq!(
+        p.handle_key_at(caps(true, false), &opts, 7, true, 6_500, None),
+        HookAction::PassThrough
+    );
+    assert_eq!(
+        p.handle_key_at(caps(false, false), &opts, 7, true, 6_550, None),
+        HookAction::PassThrough
+    );
+
+    // 7. reset_caps_lock_state recovers cleanly if a Caps Lock release was lost (e.g. UAC/rehook).
+    assert_eq!(
+        p.handle_key_at(caps(true, false), &opts, 7, true, 7_000, None),
+        HookAction::ToggleMode
+    );
+    p.reset_caps_lock_state();
+    assert_eq!(
+        p.handle_key_at(caps(true, false), &opts, 8, true, 7_200, None),
+        HookAction::ToggleMode
+    );
+    assert_eq!(
+        p.handle_key_at(caps(false, false), &opts, 9, true, 7_250, None),
+        HookAction::Swallow
     );
 }
 
@@ -1770,7 +1731,7 @@ fn apply_screen_key(
     );
     match &action {
         HookAction::PassThrough => screen.push(ch),
-        HookAction::Swallow | HookAction::ToggleMode | HookAction::ToggleCapsLock => {}
+        HookAction::Swallow | HookAction::ToggleMode => {}
         HookAction::Inject { edit, trailing } => {
             for _ in 0..edit.delete {
                 screen.pop();

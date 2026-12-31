@@ -45,9 +45,6 @@ pub fn edit_for_encoding(
     }
 }
 
-/// Maximum press-to-release duration (ms) for a Caps Lock tap to toggle VN/EN mode (P1.2).
-pub const CAPS_TAP_THRESHOLD_MS: u64 = 280;
-
 /// US-ANSI punctuation keys that act as word boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PunctKey {
@@ -162,10 +159,8 @@ pub enum HookAction {
     PassThrough,
     /// Swallow the keystroke (do not deliver to target app).
     Swallow,
-    /// Modifier chord or Caps Lock tap completed on release: toggle Vietnamese/English mode.
+    /// Modifier chord release or plain Caps Lock press: toggle Vietnamese/English mode.
     ToggleMode,
-    /// Caps Lock long-hold completed on release while `CapsLockToggle` is enabled: toggle real OS Caps Lock.
-    ToggleCapsLock,
     /// Swallow the keystroke and inject the minimal replacement edit (+ optional trailing action).
     Inject {
         edit: Edit,
@@ -223,6 +218,20 @@ fn boundary_action(
     }
 }
 
+/// Tracks an active physical Caps Lock press so OS key auto-repeats and the matching key-up
+/// follow the same disposition as the initial key-down, even across `options_gen` bumps or
+/// modifier rollover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CapsLockPressState {
+    #[default]
+    Idle,
+    /// Plain Caps Lock press toggled VN/EN; swallow subsequent auto-repeats and matching key-up.
+    SwallowedToggle,
+    /// Caps Lock press passed through (e.g. `Shift+Caps Lock` or option disabled); keep passing
+    /// through auto-repeats and matching key-up even if Shift is lifted or the option changes.
+    PassedThrough,
+}
+
 /// Platform-independent state machine for keyboard hooks, modifier toggle chords,
 /// consumed-key release swallowing, and word boundary handling.
 pub struct HookProcessor {
@@ -233,9 +242,8 @@ pub struct HookProcessor {
     en_macro_word: String,
     /// Most recent raw word restored via `EscRestore`, ready for UI quick-add to personal dictionary (P1.5).
     last_esc_restored: Option<String>,
-    /// Caps Lock tap-vs-hold tracker (P1.2).
-    caps_down_ms: Option<u64>,
-    caps_other_key: bool,
+    /// Active physical Caps Lock press pairing (P1.2).
+    caps_state: CapsLockPressState,
     down_mods: HashSet<LogicalKey>,
     consumed: HashSet<u32>,
     last_options_gen: u64,
@@ -269,8 +277,7 @@ impl HookProcessor {
             emitted_word: String::new(),
             en_macro_word: String::new(),
             last_esc_restored: None,
-            caps_down_ms: None,
-            caps_other_key: false,
+            caps_state: CapsLockPressState::Idle,
             down_mods: HashSet::new(),
             consumed: HashSet::new(),
             last_options_gen: 0,
@@ -319,8 +326,6 @@ impl HookProcessor {
             self.chord = 0;
             self.chord_invalid = true;
         }
-        self.caps_down_ms = None;
-        self.caps_other_key = false;
     }
 
     /// Record an observed synthetic event tagged with `VOICE_INJECTION_MARKER`.
@@ -349,9 +354,13 @@ impl HookProcessor {
                 self.chord = 0;
                 self.chord_invalid = true;
             }
-            self.caps_down_ms = None;
-            self.caps_other_key = false;
         }
+    }
+
+    /// Clear any latched physical Caps Lock press pairing (e.g. after hook reinstall or unlock
+    /// where a key-up event may have been dropped).
+    pub fn reset_caps_lock_state(&mut self) {
+        self.caps_state = CapsLockPressState::Idle;
     }
 
     /// Rebuild modifier state and clear transient word/chord state after session unlock, wake, or stale-key drop.
@@ -367,8 +376,7 @@ impl HookProcessor {
         self.emitted_word.clear();
         self.en_macro_word.clear();
         self.last_esc_restored = None;
-        self.caps_down_ms = None;
-        self.caps_other_key = false;
+        self.caps_state = CapsLockPressState::Idle;
         self.chord = 0;
         self.chord_invalid = self.any_modifier_down();
         self.voice_reset_pending = false;
@@ -491,8 +499,8 @@ impl HookProcessor {
         }
     }
 
-    /// Process a single normalized keyboard event with monotonic timestamp `now_ms` (for Caps Lock
-    /// tap-vs-hold, P1.2) and optional local `now_dt` (for dynamic macro date/time tokens, P1.4).
+    /// Process a single normalized keyboard event with monotonic timestamp `now_ms` and optional
+    /// local `now_dt` (for dynamic macro date/time tokens, P1.4).
     pub fn handle_key_at(
         &mut self,
         input: KeyInput,
@@ -549,7 +557,7 @@ impl HookProcessor {
         encoding: Charset,
         nfd_mode: NfdBackspaceMode,
         target_allowed: bool,
-        now_ms: u64,
+        _now_ms: u64,
         now_dt: Option<DateTimeSnapshot>,
     ) -> HookAction {
         self.consume_pending_voice_reset();
@@ -560,49 +568,47 @@ impl HookProcessor {
             self.engine.reset();
             self.emitted_word.clear();
             self.en_macro_word.clear();
-            self.caps_down_ms = None;
-            self.caps_other_key = false;
         }
 
-        // Caps Lock tap-vs-hold mode toggle (P1.2):
-        // Quick tap (< 280ms) toggles VN/EN; long hold (>= 280ms) toggles real Caps Lock.
-        // Shift + Caps Lock always passes through to OS Caps Lock.
+        // Caps Lock mode toggle (P1.2, unified with macOS):
+        // Plain Caps Lock toggles VN/EN immediately on key-down (regardless of hold duration),
+        // while OS auto-repeats and the matching key-up are swallowed so real OS Caps Lock never
+        // flips. Modifier + Caps Lock (e.g. Shift + Caps Lock) passes through untouched to toggle
+        // real OS Caps Lock.
         if input.key == LogicalKey::CapsLock {
-            let live_mod = input.shift_down
-                || input.ctrl_down
-                || input.alt_down
-                || input.meta_down
-                || self.any_modifier_down();
-            if options.caps_lock_toggle && !live_mod {
-                if input.pressed {
-                    if self.caps_down_ms.is_none() {
-                        self.caps_down_ms = Some(now_ms);
-                        self.caps_other_key = false;
+            match self.caps_state {
+                CapsLockPressState::SwallowedToggle => {
+                    if !input.pressed {
+                        self.caps_state = CapsLockPressState::Idle;
                     }
                     return HookAction::Swallow;
-                } else if let Some(down_ms) = self.caps_down_ms.take() {
-                    let elapsed = now_ms.saturating_sub(down_ms);
-                    let other = self.caps_other_key;
-                    self.caps_other_key = false;
-                    if !other && elapsed < CAPS_TAP_THRESHOLD_MS {
+                }
+                CapsLockPressState::PassedThrough => {
+                    if !input.pressed {
+                        self.caps_state = CapsLockPressState::Idle;
+                    }
+                    return HookAction::PassThrough;
+                }
+                CapsLockPressState::Idle => {
+                    if !input.pressed {
+                        return HookAction::PassThrough;
+                    }
+                    let live_mod = input.shift_down
+                        || input.ctrl_down
+                        || input.alt_down
+                        || input.meta_down
+                        || self.any_modifier_down();
+                    if options.caps_lock_toggle && !live_mod {
+                        self.caps_state = CapsLockPressState::SwallowedToggle;
                         self.engine.reset();
                         self.emitted_word.clear();
                         self.en_macro_word.clear();
                         return HookAction::ToggleMode;
                     }
-                    return HookAction::ToggleCapsLock;
+                    self.caps_state = CapsLockPressState::PassedThrough;
+                    return HookAction::PassThrough;
                 }
-                return HookAction::Swallow;
             }
-            if !input.pressed {
-                self.caps_down_ms = None;
-                self.caps_other_key = false;
-            }
-            return HookAction::PassThrough;
-        }
-
-        if input.pressed && self.caps_down_ms.is_some() {
-            self.caps_other_key = true;
         }
 
         // Modifier key press/release: handle L-Shift+R-Shift and Ctrl+Shift toggle chords.
@@ -667,11 +673,6 @@ impl HookProcessor {
             } else {
                 HookAction::PassThrough
             };
-        }
-
-        // CapsLock press: pass through without invalidating active typing state.
-        if input.key == LogicalKey::CapsLock {
-            return HookAction::PassThrough;
         }
 
         let live_shift = input.shift_down || self.shift();
