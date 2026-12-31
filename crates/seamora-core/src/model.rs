@@ -540,7 +540,7 @@ impl<'a, 'b> TypingContext<'a, 'b> {
 
     pub fn is_shape_key(&self) -> bool {
         if self.is_vni() {
-            matches!(self.key, '6' | '7' | '8')
+            matches!(self.key, '6'..='8')
         } else {
             matches!(self.key, 'a' | 'e' | 'o' | 'w')
         }

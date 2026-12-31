@@ -16,9 +16,9 @@ use crate::viet::InputMethod;
 /// UI color theme preference (P2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemeMode {
-    #[default]
     Light,
     Dark,
+    #[default]
     System,
 }
 
@@ -219,7 +219,7 @@ impl Options {
             shortcuts_in_english: false,
             multiline_shift_enter: false,
             user_english: UserDictionary::new(),
-            theme_mode: ThemeMode::Light,
+            theme_mode: ThemeMode::System,
             monochrome_tray_icon: false,
             mode_hud: false,
             password_detection: PasswordDetectionMode::Web,
@@ -1003,7 +1003,7 @@ impl SettingsStore {
         let user_english = self.load_user_english_file();
         let theme_mode = get_ci(&d, "ThemeMode")
             .and_then(ThemeMode::from_ini)
-            .unwrap_or(ThemeMode::Light);
+            .unwrap_or(ThemeMode::System);
         let password_detection = get_ci(&d, "PasswordDetection")
             .and_then(PasswordDetectionMode::from_ini)
             .unwrap_or(PasswordDetectionMode::Web);

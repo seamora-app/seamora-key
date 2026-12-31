@@ -2,47 +2,43 @@ use std::fmt;
 
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, rule, scrollable, space, text, toggler,
+    tooltip,
 };
 use iced::{Alignment, Color, Element, Length, Padding};
 use seamora_core::converter::Charset;
 use seamora_core::hotkey::TargetOs;
 use seamora_core::i18n::{
-    APP_VERSION, accessibility_banner, alt_modifier_label, hide_to_tray_label, hotkey_hint_label,
-    open_system_settings_label, recheck_permission_label, start_to_tray_label, startup_label, t,
+    APP_VERSION, APP_WEBSITE, accessibility_banner, alt_modifier_label, hide_to_tray_label,
+    hotkey_hint_label, open_system_settings_label, recheck_permission_label, start_to_tray_label,
+    startup_label, t,
 };
 use seamora_core::settings::{Options, PasswordDetectionMode, ThemeMode};
 use seamora_core::viet::InputMethod;
 use seamora_platform::traits::{PermissionStatus, SecureInputInfo};
 
 use crate::app::Message;
-use crate::ui::about::{self, AboutInfo};
 use crate::ui::theme::{self, FONT_BOLD, FONT_REGULAR};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MainTab {
     #[default]
     General,
-    Extension,
     Advanced,
-    About,
+    Extension,
 }
 
 /// Ordered control-panel tabs shown in the main window header.
 pub fn visible_tabs(has_extension: bool) -> Vec<MainTab> {
     if has_extension {
-        vec![
-            MainTab::General,
-            MainTab::Extension,
-            MainTab::Advanced,
-            MainTab::About,
-        ]
+        vec![MainTab::General, MainTab::Advanced, MainTab::Extension]
     } else {
-        vec![MainTab::General, MainTab::Advanced, MainTab::About]
+        vec![MainTab::General, MainTab::Advanced]
     }
 }
 
 pub struct ExtensionTabView<'a> {
     pub label: String,
+    pub badge: Option<String>,
     pub content: Option<Element<'a, Message>>,
 }
 
@@ -69,20 +65,31 @@ impl fmt::Display for MethodItem {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ThemeItem {
-    mode: ThemeMode,
-    english: bool,
+fn next_theme_mode(mode: ThemeMode) -> ThemeMode {
+    match mode {
+        ThemeMode::Light => ThemeMode::Dark,
+        ThemeMode::Dark => ThemeMode::System,
+        ThemeMode::System => ThemeMode::Light,
+    }
 }
 
-impl fmt::Display for ThemeItem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let label = match self.mode {
-            ThemeMode::Light => t(self.english, "Sáng", "Light"),
-            ThemeMode::Dark => t(self.english, "Tối", "Dark"),
-            ThemeMode::System => t(self.english, "Hệ thống", "System"),
-        };
-        f.write_str(label)
+fn theme_mode_tooltip(mode: ThemeMode, en: bool) -> &'static str {
+    match mode {
+        ThemeMode::Light => t(
+            en,
+            "Giao diện: Sáng (bấm để đổi)",
+            "Theme: Light (click to cycle)",
+        ),
+        ThemeMode::Dark => t(
+            en,
+            "Giao diện: Tối (bấm để đổi)",
+            "Theme: Dark (click to cycle)",
+        ),
+        ThemeMode::System => t(
+            en,
+            "Giao diện: Hệ thống (bấm để đổi)",
+            "Theme: System (click to cycle)",
+        ),
     }
 }
 
@@ -129,34 +136,6 @@ const HOTKEY_KEYS: [HotkeyKeyItem; 27] = [
     HotkeyKeyItem('Z'),
 ];
 
-fn count_active_advanced(opts: &Options, os: TargetOs) -> usize {
-    let mut count = [
-        opts.smart_switch,
-        opts.per_app_encoding,
-        opts.quick_telex,
-        opts.quick_start_consonant,
-        opts.quick_end_consonant,
-        opts.allow_consonant_zfwj,
-        opts.esc_restore,
-        opts.auto_capitalize,
-        opts.always_use_clipboard,
-        opts.mode_hud,
-        opts.monochrome_tray_icon,
-    ]
-    .into_iter()
-    .filter(|&v| v)
-    .count();
-    if os == TargetOs::Windows {
-        if opts.run_as_admin {
-            count += 1;
-        }
-        if opts.password_detection == PasswordDetectionMode::Web {
-            count += 1;
-        }
-    }
-    count
-}
-
 /// Minimal transient floating pill shown briefly when toggling VN/EN mode (P2.2).
 pub fn hud_view(vietnamese: bool, english: bool) -> Element<'static, Message> {
     let pal = theme::p();
@@ -193,7 +172,6 @@ pub fn hud_view(vietnamese: bool, english: bool) -> Element<'static, Message> {
 pub fn view<'a>(
     opts: &'a Options,
     extension_tab: Option<ExtensionTabView<'a>>,
-    about_info: Option<AboutInfo>,
     save_enabled: bool,
     startup_saved_notice: bool,
     active_tab: MainTab,
@@ -209,51 +187,45 @@ pub fn view<'a>(
     let os = TargetOs::current();
 
     // -------------------------------------------------------------------------
-    // Header Bar: Brand + Version | Segmented Tabs | Tools + Theme + VI/EN
+    // Header Bar: Brand (+ Edition) | Flat Segmented Tabs | Tools + Theme + VI/EN
     // -------------------------------------------------------------------------
-    let version_pill = container(
-        text(format!("v{APP_VERSION}"))
-            .size(11)
-            .color(pal.text_muted),
-    )
-    .padding([2, 8])
-    .style(theme::version_pill_style);
+    let ext_badge = extension_tab.as_ref().and_then(|ext| ext.badge.clone());
 
     let mut identity = row![
-        theme::app_mark(28.0),
+        theme::app_mark(26.0),
         text(seamora_core::i18n::app_name(en))
-            .size(16.5)
+            .size(16.0)
             .font(FONT_BOLD)
             .color(pal.text_primary),
-        version_pill,
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+
+    if let Some(badge) = ext_badge.clone() {
+        identity = identity.push(
+            container(text(badge).size(9.5).font(FONT_BOLD).color(pal.accent_blue))
+                .padding([1.5, 6.5])
+                .style(theme::accent_pill_style),
+        );
+    }
 
     if seamora_platform::paths::is_portable_mode() {
         identity = identity.push(
             container(
                 text("Portable")
-                    .size(10.5)
+                    .size(10.0)
                     .font(FONT_BOLD)
                     .color(pal.ok_text),
             )
-            .padding([2, 7])
+            .padding([1.5, 6.5])
             .style(theme::auto_saved_pill_style),
         );
     }
 
     let has_extension = extension_tab.is_some();
     let is_general = active_tab == MainTab::General;
-    let is_extension = active_tab == MainTab::Extension;
     let is_advanced = active_tab == MainTab::Advanced;
-    let is_about = active_tab == MainTab::About;
-    let adv_active_count = count_active_advanced(opts, os);
-    let adv_tab_label = if adv_active_count > 0 {
-        format!("{} ({adv_active_count})", t(en, "Nâng cao", "Advanced"))
-    } else {
-        t(en, "Nâng cao", "Advanced").to_string()
-    };
+    let is_extension = active_tab == MainTab::Extension;
 
     let ext_label = extension_tab.as_ref().map(|ext| ext.label.clone());
     let mut nav_row = row![].spacing(2);
@@ -264,85 +236,73 @@ pub fn view<'a>(
                     .size(12)
                     .font(if is_general { FONT_BOLD } else { FONT_REGULAR }),
             )
-            .padding([4, 13])
+            .padding([4.5, 13.0])
             .style(theme::btn_segment(is_general))
             .on_press(Message::SetMainTab(MainTab::General))
             .into(),
-            MainTab::Extension => button(
-                text(ext_label.clone().unwrap_or_default())
+            MainTab::Advanced => button(
+                text(t(en, "Nâng cao", "Advanced"))
                     .size(12)
-                    .font(if is_extension {
-                        FONT_BOLD
-                    } else {
-                        FONT_REGULAR
-                    }),
+                    .font(if is_advanced { FONT_BOLD } else { FONT_REGULAR }),
             )
-            .padding([4, 13])
-            .style(theme::btn_segment(is_extension))
-            .on_press(Message::SetMainTab(MainTab::Extension))
+            .padding([4.5, 13.0])
+            .style(theme::btn_segment(is_advanced))
+            .on_press(Message::SetMainTab(MainTab::Advanced))
             .into(),
-            MainTab::Advanced => {
-                button(text(adv_tab_label.clone()).size(12).font(if is_advanced {
-                    FONT_BOLD
-                } else {
-                    FONT_REGULAR
-                }))
-                .padding([4, 13])
-                .style(theme::btn_segment(is_advanced))
-                .on_press(Message::SetMainTab(MainTab::Advanced))
-                .into()
+            MainTab::Extension => {
+                let mut label_row =
+                    row![text(ext_label.clone().unwrap_or_default()).size(12).font(
+                        if is_extension {
+                            FONT_BOLD
+                        } else {
+                            FONT_REGULAR
+                        }
+                    ),]
+                    .spacing(5)
+                    .align_y(Alignment::Center);
+                if let Some(badge) = ext_badge.clone() {
+                    label_row = label_row.push(
+                        container(text(badge).size(9.0).font(FONT_BOLD).color(pal.accent_blue))
+                            .padding([0.5, 5.0])
+                            .style(theme::accent_pill_style),
+                    );
+                }
+                button(label_row)
+                    .padding([4.5, 12.0])
+                    .style(theme::btn_segment(is_extension))
+                    .on_press(Message::SetMainTab(MainTab::Extension))
+                    .into()
             }
-            MainTab::About => button(
-                text(t(en, "Giới thiệu", "About"))
-                    .size(12)
-                    .font(if is_about { FONT_BOLD } else { FONT_REGULAR }),
-            )
-            .padding([4, 13])
-            .style(theme::btn_segment(is_about))
-            .on_press(Message::SetMainTab(MainTab::About))
-            .into(),
         };
         nav_row = nav_row.push(btn);
     }
     let nav_tabs = container(nav_row).padding(2).style(theme::pill_track_style);
 
-    let convert_btn = button(text(t(en, "Công cụ →", "Tools →")).size(12))
-        .padding([5, 10])
+    let convert_btn = button(text(t(en, "Công cụ", "Tools")).size(12))
+        .padding([4.5, 10.5])
         .style(theme::btn_secondary)
         .on_press(Message::OpenConverter);
 
-    let theme_items = [
-        ThemeItem {
-            mode: ThemeMode::Light,
-            english: en,
-        },
-        ThemeItem {
-            mode: ThemeMode::Dark,
-            english: en,
-        },
-        ThemeItem {
-            mode: ThemeMode::System,
-            english: en,
-        },
-    ];
-    let selected_theme = ThemeItem {
-        mode: opts.theme_mode,
-        english: en,
-    };
-    let theme_picker = pick_list(theme_items, Some(selected_theme), |item| {
-        Message::SetThemeMode(item.mode)
-    })
-    .width(Length::Fixed(80.0))
-    .padding([4, 8])
-    .text_size(11.5)
-    .style(theme::flat_pick_list)
-    .menu_style(theme::flat_menu);
+    let theme_btn = tooltip(
+        button(theme::theme_mode_icon(opts.theme_mode, 14.0))
+            .padding([6, 7])
+            .style(theme::btn_icon)
+            .on_press(Message::SetThemeMode(next_theme_mode(opts.theme_mode))),
+        container(
+            text(theme_mode_tooltip(opts.theme_mode, en))
+                .size(11)
+                .color(pal.text_primary),
+        )
+        .padding([4, 8])
+        .style(theme::card_style),
+        tooltip::Position::Bottom,
+    );
 
     // VI first (Vietnamese is the default interface language)
     let lang_vi_btn =
         button(
             text("VI")
-                .size(11.5)
+                .size(11.0)
                 .font(if !en { FONT_BOLD } else { FONT_REGULAR }),
         )
         .padding([3, 8])
@@ -351,7 +311,7 @@ pub fn view<'a>(
 
     let lang_en_btn = button(
         text("EN")
-            .size(11.5)
+            .size(11.0)
             .font(if en { FONT_BOLD } else { FONT_REGULAR }),
     )
     .padding([3, 8])
@@ -368,14 +328,14 @@ pub fn view<'a>(
             space::horizontal(),
             nav_tabs,
             space::horizontal(),
-            row![convert_btn, theme_picker, lang_pill]
+            row![convert_btn, theme_btn, lang_pill]
                 .spacing(6)
                 .align_y(Alignment::Center),
         ]
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([10, 16])
+    .padding([9, 16])
     .style(theme::surface_bar_style);
 
     // -------------------------------------------------------------------------
@@ -540,14 +500,20 @@ pub fn view<'a>(
                 .height(Length::Fill)
                 .into()
         }
-        MainTab::About => about::view(en, about_info.unwrap_or_default()),
     };
     body_col = body_col.push(tab_content);
 
     // -------------------------------------------------------------------------
-    // Anchored Footer Bar: Live Status | Window Controls | Persistence Actions
+    // Anchored Footer Bar: Live Status + Version/Updates/Website Intro | Actions
     // -------------------------------------------------------------------------
-    let (dot_color, status_color, status_label) = if startup_saved_notice {
+    let on_extension = active_tab == MainTab::Extension;
+    let (dot_color, status_color, status_label) = if on_extension {
+        (
+            pal.ok_text,
+            pal.text_muted,
+            t(en, "Tự động lưu", "Auto-saved"),
+        )
+    } else if startup_saved_notice {
         (
             pal.ok_text,
             pal.ok_text,
@@ -563,81 +529,87 @@ pub fn view<'a>(
         (
             pal.ok_text,
             pal.text_muted,
-            t(
-                en,
-                "Đã lưu · Thay đổi áp dụng ngay",
-                "Saved · Changes apply live",
-            ),
+            t(en, "Đã lưu · Áp dụng ngay", "Saved · Applied live"),
         )
     };
 
-    let status_indicator = row![
+    let footer_left = row![
         theme::color_dot(dot_color, 7.0),
-        text(status_label).size(12).color(status_color),
+        text(status_label).size(11.5).color(status_color),
+        text("·").size(11.5).color(pal.border_control),
+        text(format!("v{APP_VERSION}"))
+            .size(11.0)
+            .color(pal.text_muted),
+        text("·").size(11.5).color(pal.border_control),
+        button(text(t(en, "Cập nhật", "Updates")).size(11.5))
+            .padding(0)
+            .style(theme::btn_link_muted)
+            .on_press(Message::CheckUpdatesManual),
+        text("·").size(11.5).color(pal.border_control),
+        button(text(t(en, "Giới thiệu ↗", "About ↗")).size(11.5))
+            .padding(0)
+            .style(theme::btn_link)
+            .on_press(Message::OpenExternalUrl(APP_WEBSITE)),
     ]
     .spacing(7)
     .align_y(Alignment::Center);
 
-    let hide_btn = button(text(hide_to_tray_label(os, en)).size(12.5))
-        .padding([6, 12])
+    let hide_btn = button(text(hide_to_tray_label(os, en)).size(12.0))
+        .padding([5.5, 11.0])
         .style(theme::btn_secondary)
         .on_press(Message::HideToTray);
 
-    let exit_btn = button(text(t(en, "Thoát", "Exit")).size(12.5))
-        .padding([6, 11])
+    let exit_btn = button(text(t(en, "Thoát", "Exit")).size(12.0))
+        .padding([5.5, 10.5])
         .style(theme::btn_danger_ghost)
         .on_press(Message::ExitApp);
 
-    let footer_sep = container(rule::vertical(1).style(theme::flat_divider))
-        .height(Length::Fixed(20.0))
-        .padding([0, 4]);
+    let mut footer_actions = row![hide_btn, exit_btn]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
-    let defaults_btn = button(text(t(en, "Mặc định", "Defaults")).size(12.5))
-        .padding([6, 10])
-        .style(theme::btn_ghost)
-        .on_press(Message::ApplyDefaults);
+    if !on_extension {
+        let footer_sep = container(rule::vertical(1).style(theme::flat_divider))
+            .height(Length::Fixed(18.0))
+            .padding([0, 3]);
 
-    let mut revert_btn = button(text(t(en, "Hoàn lại", "Revert")).size(12.5))
-        .padding([6, 12])
-        .style(theme::btn_secondary);
-    if save_enabled {
-        revert_btn = revert_btn.on_press(Message::RevertToSaved);
-    }
+        let defaults_btn = button(text(t(en, "Mặc định", "Defaults")).size(12.0))
+            .padding([5.5, 10.0])
+            .style(theme::btn_ghost)
+            .on_press(Message::ApplyDefaults);
 
-    let mut save_btn = button(
-        text(t(en, "Lưu lại", "Save"))
-            .size(12.5)
-            .font(if save_enabled {
+        let mut revert_btn = button(text(t(en, "Hoàn lại", "Revert")).size(12.0))
+            .padding([5.5, 11.0])
+            .style(theme::btn_secondary);
+        if save_enabled {
+            revert_btn = revert_btn.on_press(Message::RevertToSaved);
+        }
+
+        let mut save_btn = button(text(t(en, "Lưu lại", "Save")).size(12.0).font(
+            if save_enabled {
                 FONT_BOLD
             } else {
                 FONT_REGULAR
-            }),
-    )
-    .padding([6, 15])
-    .style(theme::btn_primary);
-    if save_enabled {
-        save_btn = save_btn.on_press(Message::SaveOptions);
+            },
+        ))
+        .padding([5.5, 14.0])
+        .style(theme::btn_primary);
+        if save_enabled {
+            save_btn = save_btn.on_press(Message::SaveOptions);
+        }
+
+        footer_actions = footer_actions
+            .push(footer_sep)
+            .push(defaults_btn)
+            .push(revert_btn)
+            .push(save_btn);
     }
 
     let footer_bar = container(
-        row![
-            status_indicator,
-            space::horizontal(),
-            row![
-                hide_btn,
-                exit_btn,
-                footer_sep,
-                defaults_btn,
-                revert_btn,
-                save_btn,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        ]
-        .align_y(Alignment::Center),
+        row![footer_left, space::horizontal(), footer_actions].align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([10, 16])
+    .padding([9, 16])
     .style(theme::surface_bar_style);
 
     // -------------------------------------------------------------------------
@@ -1051,11 +1023,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
     );
 
     let repeat_row = setting_toggle_row(
-        t(
-            en,
-            "Gõ lặp phím dấu/mũ/móc để hoàn tác",
-            "Repeat tone, mark, or horn key to undo",
-        ),
+        t(en, "Gõ lặp phím dấu để hoàn tác", "Repeat tone key to undo"),
         Some("verr → ver  ·  vooo → voo"),
         opts.repeat_key_undo,
         Message::SetRepeatKeyUndo,
@@ -1082,7 +1050,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
             .spacing(1),
             space::horizontal(),
             row![
-                button(text(t(en, "Soạn danh sách →", "Edit list →")).size(12))
+                button(text(t(en, "Soạn…", "Edit…")).size(12))
                     .padding([4, 10])
                     .style(theme::btn_secondary)
                     .on_press(Message::OpenShortcuts),
@@ -1122,7 +1090,7 @@ fn general_tab<'a>(opts: &'a Options, os: TargetOs, en: bool) -> Element<'a, Mes
 
     // --- Bottom Full-Width Horizontal System Strip ---
     let auto_saved_badge = container(
-        text(t(en, "Tự động lưu", "Auto-saved"))
+        text(t(en, "Tự lưu", "Auto-saved"))
             .size(10.5)
             .font(FONT_BOLD)
             .color(pal.ok_text),
@@ -1202,18 +1170,18 @@ fn advanced_tab<'a>(
     let rules_count = opts.excluded_apps.len() + opts.app_profiles.len() + opts.user_english.len();
     let rules_btn_label = if rules_count > 0 {
         format!(
-            "{} ({rules_count}) →",
+            "{} ({rules_count})…",
             t(en, "Ứng dụng & Từ điển", "Apps & Dict")
         )
     } else {
-        t(en, "Ứng dụng & Từ điển →", "Apps & Dict →").to_string()
+        t(en, "Ứng dụng & Từ điển…", "Apps & Dict…").to_string()
     };
 
     let smart_header = container(
         text(t(
             en,
-            "SMART SWITCH, HỒ SƠ ỨNG DỤNG & TƯƠNG THÍCH",
-            "SMART SWITCH, APP PROFILES & COMPATIBILITY",
+            "THEO ỨNG DỤNG & TƯƠNG THÍCH",
+            "PER-APP & COMPATIBILITY",
         ))
         .size(10.5)
         .font(FONT_BOLD)
@@ -1262,11 +1230,11 @@ fn advanced_tab<'a>(
     let encoding_rules_count = opts.app_profiles.encoding_count();
     let encoding_btn_label = if encoding_rules_count > 0 {
         format!(
-            "{} ({encoding_rules_count}) →",
+            "{} ({encoding_rules_count})…",
             t(en, "Chọn ứng dụng", "Select apps")
         )
     } else {
-        t(en, "Chọn ứng dụng →", "Select apps →").to_string()
+        t(en, "Chọn ứng dụng…", "Select apps…").to_string()
     };
 
     let per_app_encoding_row = container(
@@ -1454,7 +1422,7 @@ fn advanced_tab<'a>(
 
     // Middle Right Card: Advanced Typing Behavior
     let rules_header = container(
-        text(t(en, "HÀNH VI GÕ NÂNG CAO", "ADVANCED TYPING"))
+        text(t(en, "HÀNH VI GÕ", "TYPING BEHAVIOR"))
             .size(10.5)
             .font(FONT_BOLD)
             .color(pal.text_muted),
@@ -1623,16 +1591,11 @@ mod tests {
     fn visible_tabs_order_with_and_without_extension() {
         assert_eq!(
             visible_tabs(false),
-            vec![MainTab::General, MainTab::Advanced, MainTab::About]
+            vec![MainTab::General, MainTab::Advanced]
         );
         assert_eq!(
             visible_tabs(true),
-            vec![
-                MainTab::General,
-                MainTab::Extension,
-                MainTab::Advanced,
-                MainTab::About,
-            ]
+            vec![MainTab::General, MainTab::Advanced, MainTab::Extension]
         );
     }
 

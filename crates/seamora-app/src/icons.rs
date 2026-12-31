@@ -957,4 +957,27 @@ mod tests {
             let _en_l = en_mono_badged_tray_icon_for_dark_bg(false);
         }
     }
+
+    #[test]
+    fn window_icon_has_transparent_corners() {
+        let img = decode_png_rgba(WINDOW_ICON_PNG);
+        assert_eq!((img.width, img.height), (64, 64));
+        let w = img.width as usize;
+        let h = img.height as usize;
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let off = (y * w + x) * 4;
+            assert_eq!(
+                img.rgba[off + 3],
+                0,
+                "AppIcon_64.png corner ({x},{y}) must be transparent, got {:?}",
+                &img.rgba[off..off + 4]
+            );
+        }
+        let mid_off = ((h / 2) * w + (w / 2)) * 4;
+        assert_eq!(
+            img.rgba[mid_off + 3],
+            255,
+            "AppIcon_64.png center must be opaque"
+        );
+    }
 }

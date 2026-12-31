@@ -10,6 +10,7 @@ use iced::{
     Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Shadow, Theme,
     border,
 };
+use seamora_core::settings::ThemeMode;
 
 // =============================================================================
 // CakCak — Flat Light & Dark Theme Palettes (zero shadows, crisp 1px borders)
@@ -219,6 +220,20 @@ pub fn version_pill_style(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn accent_pill_style(_theme: &Theme) -> container::Style {
+    let pal = p();
+    container::Style {
+        background: Some(Background::Color(pal.accent_soft)),
+        border: Border {
+            color: pal.accent_selection,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        snap: true,
+        ..Default::default()
+    }
+}
+
 pub fn auto_saved_pill_style(_theme: &Theme) -> container::Style {
     let pal = p();
     container::Style {
@@ -330,6 +345,87 @@ pub fn app_mark<'a, M: 'a>(size: f32) -> Element<'a, M> {
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .into()
+}
+
+/// Pure-vector icon for the compact header theme toggle button (Sun / Moon / Half-circle).
+pub fn theme_mode_icon<'a, M: 'a>(mode: ThemeMode, size: f32) -> Element<'a, M> {
+    canvas::Canvas::new(ThemeModeGlyph(mode))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
+struct ThemeModeGlyph(ThemeMode);
+
+impl<M> canvas::Program<M> for ThemeModeGlyph {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let pal = p();
+        let s = bounds.width.min(bounds.height) / 24.0;
+        let pt = |x: f32, y: f32| Point::new(x * s, y * s);
+        let stroke = canvas::Stroke::default()
+            .with_color(pal.text_secondary)
+            .with_width((1.8 * s).max(1.2))
+            .with_line_cap(canvas::LineCap::Round);
+
+        match self.0 {
+            ThemeMode::Light => {
+                // Sun circle + 8 rays
+                let sun = canvas::Path::circle(pt(12.0, 12.0), 4.2 * s);
+                frame.stroke(&sun, stroke);
+                let rays: [(f32, f32, f32, f32); 8] = [
+                    (12.0, 2.5, 12.0, 5.0),
+                    (12.0, 19.0, 12.0, 21.5),
+                    (2.5, 12.0, 5.0, 12.0),
+                    (19.0, 12.0, 21.5, 12.0),
+                    (5.3, 5.3, 7.1, 7.1),
+                    (16.9, 16.9, 18.7, 18.7),
+                    (18.7, 5.3, 16.9, 7.1),
+                    (7.1, 16.9, 5.3, 18.7),
+                ];
+                for (x1, y1, x2, y2) in rays {
+                    let ray = canvas::Path::line(pt(x1, y1), pt(x2, y2));
+                    frame.stroke(&ray, stroke);
+                }
+            }
+            ThemeMode::Dark => {
+                // Crescent moon
+                let moon = canvas::Path::new(|b| {
+                    b.move_to(pt(13.2, 3.2));
+                    b.bezier_curve_to(pt(7.6, 3.5), pt(3.5, 8.2), pt(3.8, 13.8));
+                    b.bezier_curve_to(pt(4.1, 18.8), pt(8.4, 21.8), pt(13.5, 21.0));
+                    b.bezier_curve_to(pt(16.9, 20.5), pt(19.6, 18.3), pt(20.6, 15.2));
+                    b.bezier_curve_to(pt(16.5, 16.0), pt(12.3, 13.2), pt(11.6, 9.0));
+                    b.bezier_curve_to(pt(11.3, 6.9), pt(11.9, 4.8), pt(13.2, 3.2));
+                    b.close();
+                });
+                frame.stroke(&moon, stroke);
+            }
+            ThemeMode::System => {
+                // Split contrast circle (System theme)
+                let ring = canvas::Path::circle(pt(12.0, 12.0), 8.2 * s);
+                frame.stroke(&ring, stroke);
+                let half = canvas::Path::new(|b| {
+                    b.move_to(pt(12.0, 3.8));
+                    b.bezier_curve_to(pt(16.5, 3.8), pt(20.2, 7.5), pt(20.2, 12.0));
+                    b.bezier_curve_to(pt(20.2, 16.5), pt(16.5, 20.2), pt(12.0, 20.2));
+                    b.close();
+                });
+                frame.fill(&half, pal.text_secondary);
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
 }
 
 struct SeamRibbonMark;
@@ -603,6 +699,22 @@ pub fn btn_link(_theme: &Theme, status: button::Status) -> button::Style {
     let color = match status {
         button::Status::Active => pal.accent_blue,
         button::Status::Hovered | button::Status::Pressed => pal.accent_hover,
+        button::Status::Disabled => pal.text_disabled,
+    };
+    button::Style {
+        background: None,
+        text_color: color,
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn btn_link_muted(_theme: &Theme, status: button::Status) -> button::Style {
+    let pal = p();
+    let color = match status {
+        button::Status::Active => pal.text_muted,
+        button::Status::Hovered | button::Status::Pressed => pal.text_primary,
         button::Status::Disabled => pal.text_disabled,
     };
     button::Style {

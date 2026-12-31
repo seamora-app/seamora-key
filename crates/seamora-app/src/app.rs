@@ -17,7 +17,7 @@ use seamora_core::app_rules::{AppDeliveryOverride, AppProfileMap, ExcludedApps};
 use seamora_core::converter::{self, CaseTransform, Charset, ConvertError, ConvertOptions};
 use seamora_core::english::UserDictionary;
 use seamora_core::hotkey::{ActionHotkeySpec, HotkeySpec, TargetOs};
-use seamora_core::i18n::{APP_VERSION, injection_failed_notice, t};
+use seamora_core::i18n::{APP_UPDATE_URL_PREFIX, APP_VERSION, injection_failed_notice, t};
 use seamora_core::money_vi::QUICK_SYMBOLS;
 use seamora_core::os_hotkeys::HotkeyText;
 use seamora_core::richtext;
@@ -51,7 +51,6 @@ use crate::extension::{
 use crate::icons;
 use crate::tray::{TrayController, TrayMenuIds};
 pub use crate::tray::{TrayMenuLayout, tray_menu_layout};
-use crate::ui::about::AboutInfo;
 use crate::ui::converter::{ConverterState, ConverterTab, SourceCharsetChoice};
 use crate::ui::dialog::{ConfirmAction, DialogKind, DialogState};
 use crate::ui::excluded_apps::{
@@ -955,11 +954,18 @@ impl App {
                 self.dispatch_host_event(HostEvent::OptionsChanged)
             }
             Message::SetMainTab(tab) => {
-                self.main_tab = if tab == MainTab::Extension && !self.has_extension() {
+                let next = if tab == MainTab::Extension && !self.has_extension() {
                     MainTab::General
                 } else {
                     tab
                 };
+                self.main_tab = next;
+                if next == MainTab::Extension && !self.notifying_panel_opened {
+                    self.notifying_panel_opened = true;
+                    let task = self.dispatch_host_event(HostEvent::PanelOpened);
+                    self.notifying_panel_opened = false;
+                    return task;
+                }
                 Task::none()
             }
             Message::SetSmartSwitch(v) => self.mutate_live(|o| o.smart_switch = v),
@@ -1152,7 +1158,7 @@ impl App {
                 Task::none()
             }
             Message::CheckUpdatesManual => {
-                let url = format!("https://seamora.app/releases?v={APP_VERSION}");
+                let url = format!("{APP_UPDATE_URL_PREFIX}{APP_VERSION}");
                 open_external_url(&url);
                 Task::none()
             }
@@ -1638,40 +1644,34 @@ impl App {
         match self.windows.get(&id) {
             Some(WindowKind::Main) => {
                 let extension_tab = self
-                    .call_ext_ref(|ext| ext.tab_label(self.cached_opts.english_ui))
-                    .and_then(|label| {
+                    .call_ext_ref(|ext| {
+                        let label = ext.tab_label(self.cached_opts.english_ui);
+                        let edition = ext.edition().trim();
+                        let badge = (!edition.is_empty() && !edition.eq_ignore_ascii_case("lite"))
+                            .then(|| edition.to_ascii_uppercase());
+                        (label, badge)
+                    })
+                    .and_then(|(label, badge)| {
                         if self.main_tab == MainTab::Extension {
                             let content = self.call_ext_ref(|ext| {
                                 ext.tab_view(&self.cached_opts).map(Message::Extension)
                             })?;
                             Some(ExtensionTabView {
                                 label,
+                                badge,
                                 content: Some(content),
                             })
                         } else {
                             Some(ExtensionTabView {
                                 label,
+                                badge,
                                 content: None,
                             })
                         }
                     });
-                let about_info = if self.main_tab == MainTab::About {
-                    let en = self.cached_opts.english_ui;
-                    let edition = self.call_ext_ref(|ext| ext.edition());
-                    let privacy_note = self.call_ext_ref(|ext| ext.privacy_note(en)).flatten();
-                    let has_extension = self.has_extension();
-                    Some(AboutInfo {
-                        has_extension,
-                        edition: if has_extension { edition } else { None },
-                        privacy_note: if has_extension { privacy_note } else { None },
-                    })
-                } else {
-                    None
-                };
                 main_window::view(
                     &self.cached_opts,
                     extension_tab,
-                    about_info,
                     self.cached_save_enabled,
                     self.startup_saved_notice,
                     self.main_tab,

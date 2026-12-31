@@ -36,8 +36,8 @@ impl Charset {
     ];
 
     pub const NAMES: [&'static str; 7] = [
-        "Unicode (NFC)",
-        "Unicode (NFD)",
+        "Unicode",
+        "Unicode tổng hợp (NFD)",
         "TCVN3 (ABC)",
         "VNI Windows",
         "VIQR",

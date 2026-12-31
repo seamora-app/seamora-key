@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "cakcak"
-version = "2026.12.22"
+version = "2026.12.31"
 dependencies = [
  "iced",
  "seamora-app",
@@ -2492,7 +2492,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seamora-app"
-version = "2026.12.22"
+version = "2026.12.31"
 dependencies = [
  "arboard",
  "futures-channel",
@@ -2510,14 +2510,14 @@ dependencies = [
 
 [[package]]
 name = "seamora-core"
-version = "2026.12.22"
+version = "2026.12.31"
 dependencies = [
  "unicode-normalization",
 ]
 
 [[package]]
 name = "seamora-host-policy"
-version = "2026.12.22"
+version = "2026.12.31"
 dependencies = [
  "getrandom",
  "unicode-normalization",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "seamora-input-os"
-version = "2026.12.22"
+version = "2026.12.31"
 dependencies = [
  "libc",
  "objc2 0.6.5",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "seamora-platform"
-version = "2026.12.22"
+version = "2026.12.31"
 dependencies = [
  "global-hotkey",
  "libc",

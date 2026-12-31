@@ -35,7 +35,7 @@
         EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
           DisplayName="CakCak"
-          Description="Bộ gõ tiếng Việt và công cụ chuyển mã văn bản nhỏ gọn, nhanh viết bằng Rust."
+          Description="Bộ gõ tiếng Việt, nhập liệu giọng nói ngoại tuyến trên máy (Pro) và công cụ chuyển mã văn bản nhỏ gọn viết bằng Rust."
           BackgroundColor="transparent"
           Square150x150Logo="Assets\Square150x150Logo.png"
           Square44x44Logo="Assets\Square44x44Logo.png">
@@ -59,6 +59,8 @@
   </Applications>
 
   <Capabilities>
+    <Capability Name="internetClient" />
     <rescap:Capability Name="runFullTrust" />
+    <DeviceCapability Name="microphone" />
   </Capabilities>
 </Package>

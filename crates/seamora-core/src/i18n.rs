@@ -13,7 +13,8 @@ pub const APP_COPYRIGHT: &str = "© 2026 Daniel Do";
 pub const APP_LICENSE: &str = env!("CARGO_PKG_LICENSE");
 pub const APP_LICENSE_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 pub const APP_SOURCE_URL: &str = "https://github.com/seamora-app/seamora-key";
-pub const APP_WEBSITE: &str = "https://seamora.app";
+pub const APP_WEBSITE: &str = "https://seamora.app/vi/products/seamora-key/";
+pub const APP_UPDATE_URL_PREFIX: &str = "https://seamora.app/vi/app/seamora-key/download?v=";
 pub const APP_EMAIL: &str = "connect@seamora.app";
 
 /// Bilingual text selector (`en` when `english` is true, otherwise `vi`).

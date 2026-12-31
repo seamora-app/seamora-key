@@ -4,6 +4,33 @@ Tất cả thay đổi đáng chú ý của **CakCak** (`vn.key.seamora.app`) đ
 
 ---
 
+## [2026.12.31] — 2026-12-31 (Build 20261231)
+
+Bản phát hành **CakCak 2026.12.31 (Pro)** phát hành thống nhất phiên bản **CakCak Pro** tích hợp **Nhập liệu giọng nói ngoại tuyến ngay trên thiết bị (TinyASR)**, thiết kế lại **Bảng điều khiển (Control Panel)** tinh gọn 1 màn hình, bổ sung cơ chế bảo vệ ô mật khẩu xuyên nền tảng, chuyển bảng mã tự động theo từng ứng dụng, đồng nhất hành vi `Caps Lock` trên macOS & Windows và tinh chỉnh toàn bộ bộ biểu tượng trong suốt sắc nét.
+
+### Tính năng mới & Thay đổi nổi bật / Highlights
+
+- **Nhập liệu giọng nói trên máy — CakCak Pro (On-device Voice Typing):** Tích hợp động cơ nhận dạng giọng nói **TinyASR** chạy hoàn toàn trên thiết bị (100% cục bộ, không gửi âm thanh lên đám mây, tải mô hình đã xác minh SHA-256 từ CDN `vn-asset.seamora.app` khi sử dụng lần đầu). Gộp toàn bộ bước thiết lập (Quyền truy cập → Ngôn ngữ & Dữ liệu trên máy → Micro & kiểm tra 2 giây → Phím tắt kích hoạt) vào **một màn hình duy nhất**, không sub-tab rườm rà.
+- **Thiết kế lại Bảng điều khiển (Control Panel) tinh gọn:** Lược bỏ tab Giới thiệu rời (chuyển sang liên kết trang sản phẩm `seamora.app/vi/products/seamora-key/` và kiểm tra cập nhật `seamora.app/vi/app/seamora-key/download?v=`), nút chuyển nhanh giao diện Sáng / Tối / Theo hệ thống ngay góc trên, đặt mặc định **Theo hệ thống (System Theme)** cho cài đặt mới và gọn hóa nhãn bảng mã (**Unicode**, **Unicode tổng hợp (NFD)**).
+- **Tự động chuyển bảng mã theo từng ứng dụng (`app_profiles.ini`):** Cho phép cấu hình bảng mã đầu ra riêng cho từng ứng dụng (ví dụ TCVN3 / VNI Windows cho ứng dụng đặc thù, Unicode cho ứng dụng hiện đại).
+- **Bỏ qua ô mật khẩu xuyên nền tảng:** Tự động tạm ngưng bỏ dấu khi người dùng gõ vào ô mật khẩu ở cả ứng dụng desktop lẫn biểu mẫu web, tăng cường độ an toàn và tránh gõ sai mật khẩu.
+- **Biểu tượng ứng dụng trong suốt sắc nét:** Tái dựng toàn bộ `AppIcon.ico` (9 kích thước), PNG macOS và 14 asset MSIX trên nền trong suốt chuẩn, khắc phục hoàn toàn viền trắng 4 góc trên Windows Taskbar / Alt+Tab / Start Menu.
+
+### Sửa lỗi & Cải thiện macOS / macOS Improvements & Fixes
+
+- **Sửa chuyển chế độ bằng `Caps Lock` & đồng nhất hành vi:** Cải thiện cơ chế nhấn nhanh `Caps Lock` để chuyển Việt/Anh ổn định trên macOS, thống nhất với Windows.
+- **Sửa nhận diện tiêu điểm Electron & ứng dụng ngoài AppKit:** Cải thiện độ chính xác khi nhận diện tiêu điểm và chèn văn bản giọng nói trên các ứng dụng Electron (VS Code, Slack, Notion, Discord…) và ứng dụng không thuần AppKit.
+- **Cổng build `#[cfg(target_os = "macos")]` sạch:** Cách ly callback kích hoạt ứng dụng macOS khỏi bản build đa nền tảng.
+
+### Sửa lỗi & Cải thiện Windows / Windows Improvements & Fixes
+
+- **Sửa truyền ký tự ANSI / TCVN3:** Bỏ `GuardChar` không cần thiết, ánh xạ lại mã trang ANSI và ghi đúng `CF_TEXT` khi dán bảng mã cũ trên Windows.
+- **Tăng cường độ ổn định hook, clipboard & trình giám sát mật khẩu:** Siết chặt xử lý hook bàn phím, cơ chế giao chữ qua clipboard và tự phục hồi khi chuyển đổi cửa sổ nhanh.
+- **Build tĩnh CRT (`+crt-static`) cho cả x64 & ARM64:** Loại bỏ phụ thuộc động vào `VCRUNTIME140.dll`, giúp gói `.zip` / Portable chạy độc lập trên mọi máy Windows 10/11 sạch.
+- **Phân phối không cảnh báo SmartScreen:** Hỗ trợ cài trực tiếp qua **Bộ cài Windows chính thức do Microsoft ký** (`get.microsoft.com/installer/download/9NKQ1D21TRNQ`) và **Microsoft Store**, đồng thời khai báo đầy đủ quyền `microphone` & `internetClient` trong gói MSIX cho tính năng Voice Typing Pro.
+
+---
+
 ## [2026.12.22] — 2026-12-22 (Build 20261222)
 
 Bản phát hành **CakCak 2026.12.22** đánh dấu tên gọi chính thức **CakCak** cho bộ gõ tiếng Việt mã nguồn mở (tách gọn hoàn toàn khỏi nhánh Lite/Pro cũ), giữ nguyên toàn bộ cấu hình và đường dẫn nâng cấp liền mạch từ **Seamora Key 2026.12.18**, đồng thời cải thiện trải nghiệm giao diện, phím tắt và độ ổn định trên **macOS** và **Windows**.
