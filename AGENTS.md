@@ -75,6 +75,8 @@ On Windows PowerShell:
 
 ## Release Bundle & GitHub Release Rules (CakCak)
 
+> **Master Multi-Channel Release SOP:** Follow [docs/RELEASE_PLAYBOOK.md](docs/RELEASE_PLAYBOOK.md) for the complete end-to-end **CakCak Pro** release workflow (GitHub Release, GitHub Actions Windows x64/ARM64 Static CRT, Apple Notarized macOS DMGs, Cloudflare R2, Homebrew tap, Microsoft Store MSIX + Microsoft-signed Web Installer, and `Seamora-IndieLaunch` website + `/app/seamora-key/download`). When the user asks to release version `<YYYYMMDD>` using that playbook, execute every step in order.
+
 When building a **CakCak** release bundle and publishing/updating a GitHub Release (`seamora-app/seamora-key`, tag `cakcak-<version>`), **all** of the following steps are mandatory (see [packaging/README.md](packaging/README.md) for full channel procedures):
 
 1. **Align version & write Changelog (`CHANGELOG.md`):**
