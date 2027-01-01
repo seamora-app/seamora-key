@@ -80,6 +80,8 @@ impl Default for SystemStateProbe {
 
 impl SystemStateSource for SystemStateProbe {
     fn sample(&mut self) -> SystemStateSample {
+        // Refresh cached foreground HKL AltGr capability outside the keyboard hook.
+        let _ = crate::windows::layout::global_windows_layout_monitor().refresh();
         let locked = is_wts_session_locked() || !is_input_desktop_default();
         let slept = match (self.last_sleep_gap_100ns, current_sleep_gap_100ns()) {
             (Some(prev), Some(curr)) => {

@@ -206,6 +206,48 @@ impl VoiceHotkey {
             },
         }
     }
+
+    /// Canonical lowercase ASCII hotkey string (e.g. `"right_alt"`, `"ctrl+alt+space"`).
+    pub fn to_canonical_string(self) -> String {
+        match self.normalized() {
+            Self::SoloModifier(m) => match m {
+                ModifierKey::RightAlt => "right_alt".to_string(),
+                ModifierKey::RightCtrl => "right_ctrl".to_string(),
+                ModifierKey::RightMeta => "right_meta".to_string(),
+                ModifierKey::Fn => "fn".to_string(),
+                ModifierKey::LeftAlt => "left_alt".to_string(),
+                ModifierKey::LeftCtrl => "left_ctrl".to_string(),
+                ModifierKey::LeftMeta => "left_meta".to_string(),
+                ModifierKey::LeftShift => "left_shift".to_string(),
+                ModifierKey::RightShift => "right_shift".to_string(),
+            },
+            Self::Chord { modifiers, key } => {
+                let mut out = String::new();
+                if modifiers.ctrl {
+                    out.push_str("ctrl+");
+                }
+                if modifiers.alt {
+                    out.push_str("alt+");
+                }
+                if modifiers.shift {
+                    out.push_str("shift+");
+                }
+                if modifiers.meta {
+                    out.push_str("meta+");
+                }
+                match key {
+                    TriggerKey::Letter(c) => out.push(c.to_ascii_lowercase()),
+                    TriggerKey::Digit(d) => out.push(char::from(b'0' + d)),
+                    TriggerKey::Function(n) => {
+                        out.push('f');
+                        out.push_str(&n.to_string());
+                    }
+                    TriggerKey::Space => out.push_str("space"),
+                }
+                out
+            }
+        }
+    }
 }
 
 /// Reason why a proposed voice hotkey is rejected by Host policy.
@@ -235,8 +277,10 @@ pub enum HotkeyRejectReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyValidationContext {
     pub os: HostOs,
-    /// True when the active keyboard layout uses RightAlt / Ctrl+Alt (AltGr) to produce text.
-    pub alt_gr_produces_text: bool,
+    /// True when the active keyboard layout has an AltGr / Option text-producing layer
+    /// (default `true` on macOS so `Option+<printable>` is rejected; dynamically detected via
+    /// `WindowsLayoutMonitor` on Windows).
+    pub layout_has_alt_gr: bool,
     /// Whether the user has explicitly approved this non-Shift combo on the Host.
     pub combo_approved: bool,
     /// Active CakCak V/E custom toggle hotkeys (e.g. `Alt+Z` / `Option+Z`).
@@ -247,9 +291,13 @@ pub struct HotkeyValidationContext {
 
 impl HotkeyValidationContext {
     pub fn for_os(os: HostOs) -> Self {
+        Self::with_layout_alt_gr(os, matches!(os, HostOs::MacOs))
+    }
+
+    pub fn with_layout_alt_gr(os: HostOs, layout_has_alt_gr: bool) -> Self {
         Self {
             os,
-            alt_gr_produces_text: false,
+            layout_has_alt_gr,
             combo_approved: true,
             ve_toggle_hotkeys: Vec::new(),
             reserved_app_hotkeys: Vec::new(),
@@ -273,7 +321,7 @@ pub fn validate_voice_hotkey(
             }
             if ctx.os == HostOs::Windows
                 && mod_key == ModifierKey::RightAlt
-                && ctx.alt_gr_produces_text
+                && ctx.layout_has_alt_gr
             {
                 return Err(HotkeyRejectReason::AltGrProducesText);
             }
@@ -309,9 +357,6 @@ pub fn validate_voice_hotkey(
             if !ctx.combo_approved {
                 return Err(HotkeyRejectReason::ComboNotApproved);
             }
-            if is_alt_gr_text_combo(ctx.os, ctx.alt_gr_produces_text, modifiers, key) {
-                return Err(HotkeyRejectReason::AltGrProducesText);
-            }
             if is_os_reserved_chord(ctx.os, modifiers, key) {
                 return Err(HotkeyRejectReason::OsShortcutConflict);
             }
@@ -328,6 +373,9 @@ pub fn validate_voice_hotkey(
                 .any(|h| h.normalized() == normalized)
             {
                 return Err(HotkeyRejectReason::AppHotkeyConflict);
+            }
+            if is_alt_gr_text_combo(ctx.os, ctx.layout_has_alt_gr, modifiers, key) {
+                return Err(HotkeyRejectReason::AltGrProducesText);
             }
             Ok(normalized)
         }
@@ -352,11 +400,11 @@ fn is_suitable_solo_modifier(key: ModifierKey, os: HostOs) -> bool {
 
 fn is_alt_gr_text_combo(
     os: HostOs,
-    alt_gr_produces_text: bool,
+    layout_has_alt_gr: bool,
     modifiers: ComboModifiers,
     key: TriggerKey,
 ) -> bool {
-    if !alt_gr_produces_text || !key.is_printable_text_key() {
+    if !layout_has_alt_gr || !key.is_printable_text_key() {
         return false;
     }
     match os {
@@ -464,8 +512,39 @@ pub struct RawKeyEvent {
     pub is_repeat: bool,
     pub modifiers: ModifierState,
     pub origin: EventOrigin,
-    /// True when the OS/layout reports this key event as AltGr text entry.
-    pub alt_gr_produces_text: bool,
+    /// True only when this physical keystroke actually traverses the AltGr layer (Windows fake
+    /// `LCtrl` scan `0x21D`, `RightAlt` on an AltGr layout, or physical `Ctrl+Alt` on an AltGr
+    /// layout). Distinct from static [`HotkeyValidationContext::layout_has_alt_gr`].
+    pub alt_gr_active: bool,
+}
+
+impl RawKeyEvent {
+    pub const fn new(
+        key: PolicyKey,
+        pressed: bool,
+        is_repeat: bool,
+        modifiers: ModifierState,
+        origin: EventOrigin,
+        alt_gr_active: bool,
+    ) -> Self {
+        Self {
+            key,
+            pressed,
+            is_repeat,
+            modifiers,
+            origin,
+            alt_gr_active,
+        }
+    }
+
+    pub const fn is_alt_gr_active(self) -> bool {
+        self.alt_gr_active
+    }
+
+    pub const fn with_alt_gr_active(mut self, alt_gr_active: bool) -> Self {
+        self.alt_gr_active = alt_gr_active;
+        self
+    }
 }
 
 /// Non-blocking signal emitted by the hook callback into the bounded Host queue.
@@ -632,7 +711,7 @@ impl HotkeyTracker {
         event: RawKeyEvent,
         queue: &mut BoundedSignalQueue<HotkeySignal>,
     ) -> HookCallbackDecision {
-        let other_mods = event.alt_gr_produces_text
+        let other_mods = event.alt_gr_active
             || event.modifiers.alt_gr
             || event
                 .modifiers
@@ -742,7 +821,7 @@ impl HotkeyTracker {
                             HookCallbackDecision::PassThrough
                         };
                     }
-                    if event.alt_gr_produces_text
+                    if event.alt_gr_active
                         || event.modifiers.alt_gr
                         || event.modifiers.other_modifiers_held(target_mod)
                     {
@@ -817,7 +896,7 @@ impl HotkeyTracker {
                             HookCallbackDecision::PassThrough
                         };
                     }
-                    if event.alt_gr_produces_text || event.modifiers.alt_gr {
+                    if event.alt_gr_active || event.modifiers.alt_gr {
                         return push_or_overflow(
                             queue,
                             HotkeySignal::UserKeyActivity,
@@ -931,14 +1010,7 @@ mod tests {
         modifiers: ModifierState,
         origin: EventOrigin,
     ) -> RawKeyEvent {
-        RawKeyEvent {
-            key,
-            pressed,
-            is_repeat: false,
-            modifiers,
-            origin,
-            alt_gr_produces_text: false,
-        }
+        RawKeyEvent::new(key, pressed, false, modifiers, origin, false)
     }
 
     #[test]

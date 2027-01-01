@@ -1,6 +1,7 @@
 #![allow(unsafe_code)]
 
 pub mod capture;
+pub mod clipboard;
 pub mod emit;
 pub mod keymap;
 pub mod system;

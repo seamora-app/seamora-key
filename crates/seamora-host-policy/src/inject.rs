@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::clipboard::{
     ClipboardBackend, ClipboardDeclineReason, ClipboardRestoreStatus, GuardedClipboardPolicy,
-    GuardedPasteOutcome, execute_guarded_paste,
+    GuardedPasteOutcome, execute_guarded_paste_with_settle,
 };
 use crate::target::{
     BlockReason, ContinuityCheck, ContinuityMismatch, TargetDecision, TargetProvider,
@@ -98,6 +98,8 @@ pub enum PreCheckFailure {
     UnknownSafety(UnknownReason),
     FocusChanged(ContinuityMismatch),
     LegacyEncoding,
+    /// Clipboard paste policy or target paste permission was revoked mid-transaction (`SF-04`).
+    ClipboardPasteDisallowed,
 }
 
 /// Reason the injector held a transcript instead of auto-inserting (nothing emitted).
@@ -128,6 +130,16 @@ pub enum InjectionOutcome {
         batches_sent: usize,
         clipboard_restore: Option<ClipboardRestoreStatus>,
     },
+    /// Guarded clipboard paste triggered `Ctrl+V` / `Cmd+V`, waited the settle window with target
+    /// continuity verified, and finalized non-clobbering clipboard restoration.
+    PasteTriggered {
+        restore_status: ClipboardRestoreStatus,
+    },
+    /// Guarded clipboard paste invoked `trigger_paste` (point of no return), after which paste
+    /// confirmation failed or target focus changed during settle. Never retried via Direct.
+    PasteIndeterminate {
+        restore_status: ClipboardRestoreStatus,
+    },
     Blocked(BlockReason),
     Held(HoldReason),
     Failed {
@@ -151,6 +163,14 @@ impl VoiceTextInjector {
 
     pub fn config(&self) -> VoiceInjectorConfig {
         self.config
+    }
+
+    pub fn set_config(&mut self, config: VoiceInjectorConfig) {
+        self.config = config;
+    }
+
+    pub fn set_clipboard_enabled(&mut self, enabled: bool) {
+        self.config.clipboard.enabled = enabled;
     }
 
     /// Perform guarded voice text injection against `initial_target`.
@@ -226,34 +246,44 @@ impl VoiceTextInjector {
         let paste_allowed = verified_snap.app.clipboard_paste_allowed
             && verified_snap.is_field_continuity_verified();
 
-        // Step 5: Prefer guarded clipboard paste ONLY when text is not short, paste is enabled,
-        // target allows paste, and all clipboard formats can be preserved without clobbering.
-        if !is_short && self.config.clipboard.enabled && paste_allowed {
+        // Step 5: Route to Guarded Clipboard Paste when transcript contains newlines OR exceeds
+        // short direct threshold, clipboard paste is enabled, and target allows paste.
+        if (sanitized.contains('\n') || !is_short) && self.config.clipboard.enabled && paste_allowed
+        {
+            let clipboard_policy_enabled = self.config.clipboard.enabled;
             let targets = runtime.targets;
             let word_reset = runtime.word_reset;
             let sink = &mut *runtime.sink;
-            let paste_outcome = execute_guarded_paste(
+            let waiter = &mut *runtime.waiter;
+            let paste_outcome = execute_guarded_paste_with_settle(
                 runtime.clipboard,
                 self.config.clipboard,
                 paste_allowed,
                 &sanitized,
                 || {
                     let fresh = targets.capture_snapshot(current_activity_epoch);
-                    verify_target_for_injection(initial_target, &fresh)
+                    verify_target_for_clipboard_paste(
+                        initial_target,
+                        &fresh,
+                        clipboard_policy_enabled,
+                    )
                 },
                 || {
                     word_reset.request_reset();
                 },
                 || sink.trigger_paste(VOICE_INJECTION_MARKER).is_ok(),
+                |settle_delay| {
+                    waiter.wait(settle_delay);
+                },
             );
 
             match paste_outcome {
-                GuardedPasteOutcome::Pasted { restore } => {
-                    return InjectionOutcome::Ok {
-                        method: InjectionMethod::GuardedClipboardPaste,
-                        batches_sent: 1,
-                        clipboard_restore: Some(restore),
-                    };
+                GuardedPasteOutcome::PasteTriggered { restore_status } => {
+                    return InjectionOutcome::PasteTriggered { restore_status };
+                }
+                GuardedPasteOutcome::PasteIndeterminate { restore_status } => {
+                    // Forbidden to retry Direct Unicode once `trigger_paste` has been called.
+                    return InjectionOutcome::PasteIndeterminate { restore_status };
                 }
                 GuardedPasteOutcome::AbortedBeforePaste { reason, .. } => {
                     return outcome_from_pre_check(reason);
@@ -261,20 +291,13 @@ impl VoiceTextInjector {
                 GuardedPasteOutcome::AbortedClipboardChanged { .. } => {
                     return InjectionOutcome::Held(HoldReason::ClipboardChangedBeforePaste);
                 }
-                GuardedPasteOutcome::PasteActionFailed { .. } => {
-                    return InjectionOutcome::Failed {
-                        partial: true,
-                        batches_sent: 0,
-                        total_batches: 1,
-                        reason: InjectionFailureReason::PasteTriggerFailed,
-                    };
-                }
                 GuardedPasteOutcome::Declined(decline) => {
                     if !verified_snap.app.unicode_direct_allowed {
                         let reason = HoldReason::ClipboardNotPreservable(decline);
                         return InjectionOutcome::Held(reason);
                     }
-                    // Safe fallback to grapheme-safe Unicode batching below.
+                    // Safe fallback to grapheme-safe Direct Unicode batching below because
+                    // `trigger_paste` was NOT called.
                 }
             }
         }
@@ -357,6 +380,28 @@ pub fn verify_target_for_injection(
     }
 }
 
+/// Verify target safety, continuity, AND live guarded clipboard paste eligibility (`SF-04`).
+///
+/// Re-verifies that `clipboard_policy_enabled` remains true, `current.app.clipboard_paste_allowed`
+/// has not been revoked dynamically, the target has not morphed into a terminal pane, and field
+/// continuity remains `VerifiedEditor`.
+pub fn verify_target_for_clipboard_paste(
+    initial_target: &TargetSnapshot,
+    current: &TargetSnapshot,
+    clipboard_policy_enabled: bool,
+) -> Result<(), PreCheckFailure> {
+    verify_target_for_injection(initial_target, current)?;
+    if !clipboard_policy_enabled
+        || !current.app.clipboard_paste_allowed
+        || current.app.is_terminal_app
+        || current.focus.as_ref().is_some_and(|f| f.is_terminal)
+        || !current.is_field_continuity_verified()
+    {
+        return Err(PreCheckFailure::ClipboardPasteDisallowed);
+    }
+    Ok(())
+}
+
 fn outcome_from_pre_check(fail: PreCheckFailure) -> InjectionOutcome {
     match fail {
         PreCheckFailure::Blocked(reason) => InjectionOutcome::Blocked(reason),
@@ -367,13 +412,17 @@ fn outcome_from_pre_check(fail: PreCheckFailure) -> InjectionOutcome {
             InjectionOutcome::Held(HoldReason::FocusChanged(mismatch))
         }
         PreCheckFailure::LegacyEncoding => InjectionOutcome::Held(HoldReason::LegacyEncoding),
+        PreCheckFailure::ClipboardPasteDisallowed => InjectionOutcome::Held(
+            HoldReason::ClipboardNotPreservable(ClipboardDeclineReason::DisallowedByTarget),
+        ),
     }
 }
 
 /// Normalize transcript to Unicode NFC, strip control characters and BiDi override controls,
-/// replace Tab with space, and replace newlines with spaces when targeting a single-line field or
-/// terminal.
-pub fn sanitize_transcript(raw: &str, single_line_or_terminal: bool) -> String {
+/// replace Tab with space, and (when `single_line_or_direct` is `true`) collapse newline runs
+/// (`\n`, `\n\n`, `\r\n`, `\u{2028}`, `\u{2029}`) into `""` between Han/Kana context characters
+/// and a single `' '` between Latin/Hangul/other scripts — never emitting Enter or Shift+Enter.
+pub fn sanitize_transcript(raw: &str, single_line_or_direct: bool) -> String {
     let nfc_first: String = raw.nfc().collect();
     let mut filtered = String::with_capacity(nfc_first.len());
     let mut chars = nfc_first.chars().peekable();
@@ -384,10 +433,10 @@ pub fn sanitize_transcript(raw: &str, single_line_or_terminal: bool) -> String {
                 if chars.peek() == Some(&'\n') {
                     let _ = chars.next();
                 }
-                filtered.push(if single_line_or_terminal { ' ' } else { '\n' });
+                filtered.push('\n');
             }
             '\n' | '\u{2028}' | '\u{2029}' => {
-                filtered.push(if single_line_or_terminal { ' ' } else { '\n' });
+                filtered.push('\n');
             }
             '\t' => {
                 // Never emit Tab as a hardware key or raw control character.
@@ -400,8 +449,71 @@ pub fn sanitize_transcript(raw: &str, single_line_or_terminal: bool) -> String {
         }
     }
 
-    // Re-normalize to NFC in case a stripped control sat between a base char and combining mark.
-    filtered.nfc().collect()
+    let normalized: String = filtered.nfc().collect();
+    if single_line_or_direct {
+        collapse_newlines_for_direct(&normalized)
+    } else {
+        normalized
+    }
+}
+
+/// Collapse runs of one or more `\n` for the Direct Unicode delivery path:
+/// - Leading or trailing `\n+` runs are dropped cleanly without trailing spaces.
+/// - Internal `\n+` runs collapse to `""` when both adjacent characters belong to Han/Kana/CJK
+///   fullwidth punctuation, or to a single `' '` otherwise (Latin, Hangul *eojeol*, digits, etc.).
+pub fn collapse_newlines_for_direct(nfc_text: &str) -> String {
+    if !nfc_text.contains('\n') {
+        return nfc_text.to_owned();
+    }
+    let mut out = String::with_capacity(nfc_text.len());
+    let mut last_non_newline: Option<char> = None;
+    let mut saw_newline = false;
+
+    for ch in nfc_text.chars() {
+        if ch == '\n' {
+            saw_newline = true;
+            continue;
+        }
+        if saw_newline {
+            saw_newline = false;
+            if let Some(prev) = last_non_newline
+                && !(is_han_or_kana_context(prev) && is_han_or_kana_context(ch))
+                && !out.ends_with(' ')
+                && ch != ' '
+            {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+        last_non_newline = Some(ch);
+    }
+
+    out
+}
+
+/// Returns `true` for Han ideographs, Hiragana/Katakana, Bopomofo, and CJK fullwidth punctuation
+/// where paragraph/line breaks in Japanese and Chinese collapse without inserting an ASCII space
+/// (Hangul syllables/jamo intentionally return `false` so Korean *eojeol* spacing uses `' '`).
+pub const fn is_han_or_kana_context(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}' // CJK Symbols and Punctuation (、。「」)
+            | '\u{3040}'..='\u{309F}' // Hiragana
+            | '\u{30A0}'..='\u{30FF}' // Katakana
+            | '\u{3100}'..='\u{312F}' // Bopomofo
+            | '\u{31A0}'..='\u{31BF}' // Bopomofo Extended
+            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+            | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+            | '\u{FF01}'..='\u{FF0F}' // Fullwidth CJK punctuation (!.. /)
+            | '\u{FF1A}'..='\u{FF20}' // Fullwidth CJK punctuation (:.. @)
+            | '\u{FF3B}'..='\u{FF40}' // Fullwidth CJK punctuation ([.. `)
+            | '\u{FF5B}'..='\u{FF9F}' // Fullwidth punctuation & Halfwidth Katakana
+            | '\u{20000}'..='\u{2CEAF}' // CJK Unified Ideographs Extensions B..F
+            | '\u{2EBF0}'..='\u{2EE5F}' // CJK Unified Ideographs Extension I
+            | '\u{30000}'..='\u{323AF}' // CJK Unified Ideographs Extensions G..H
+    )
 }
 
 fn is_unsafe_bidi_control(ch: char) -> bool {

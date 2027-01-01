@@ -9,7 +9,7 @@
 use std::fmt;
 use std::io;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::path::Path;
 
 /// Guard holding the single-instance lock for the lifetime of this process.
@@ -64,6 +64,149 @@ impl InstanceLock {
     }
 }
 
+/// Failure when acquiring a cross-process [`VoiceHotkeyLease`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyLeaseError {
+    /// Another running Seamora voice process already holds the lease for this canonical hotkey.
+    Conflict,
+    /// The canonical hotkey string is empty or contains disallowed characters.
+    InvalidHotkey,
+    /// OS directory, file, or kernel mutex operation failed.
+    Io(io::ErrorKind),
+}
+
+impl fmt::Display for HotkeyLeaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("voice hotkey is already leased by another process"),
+            Self::InvalidHotkey => f.write_str("invalid canonical voice hotkey identifier"),
+            Self::Io(_) => f.write_str("failed to access OS voice hotkey lease resource"),
+        }
+    }
+}
+
+impl std::error::Error for HotkeyLeaseError {}
+
+/// Sanitize a canonical voice hotkey string (e.g. `"right_alt"`, `"ctrl+alt+space"`) into a
+/// safe cross-platform lease token (`"right_alt"`, `"ctrl-alt-space"`).
+pub fn sanitize_hotkey_lease_name(canonical_hotkey: &str) -> Result<String, HotkeyLeaseError> {
+    let bytes = canonical_hotkey.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || bytes[0] == b'+'
+        || bytes[0] == b'-'
+        || bytes[0] == b'_'
+        || bytes[bytes.len() - 1] == b'+'
+        || bytes[bytes.len() - 1] == b'-'
+        || bytes[bytes.len() - 1] == b'_'
+    {
+        return Err(HotkeyLeaseError::InvalidHotkey);
+    }
+
+    let mut out = String::with_capacity(bytes.len());
+    let mut prev_plus = false;
+    for &b in bytes {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' => {
+                prev_plus = false;
+                out.push(b as char);
+            }
+            b'A'..=b'Z' => {
+                prev_plus = false;
+                out.push((b as char).to_ascii_lowercase());
+            }
+            b'+' => {
+                if prev_plus {
+                    return Err(HotkeyLeaseError::InvalidHotkey);
+                }
+                prev_plus = true;
+                out.push('-');
+            }
+            _ => return Err(HotkeyLeaseError::InvalidHotkey),
+        }
+    }
+    Ok(out)
+}
+
+/// Cross-process non-blocking voice hotkey lease preventing double-triggering when `CakCak Pro`
+/// and `Syllakey` run concurrently with overlapping voice hotkeys.
+///
+/// - macOS/Unix: `flock(LOCK_EX | LOCK_NB)` on `<_CS_DARWIN_USER_TEMP_DIR>/seamora.voice.leases/<key>.lease`
+///   (`0700` dir, `0600` file, `O_NOFOLLOW`, auto-released immediately by the kernel on `Drop` or crash).
+/// - Windows: named mutex `Local\seamora.voice.hotkey.<key>` (`ERROR_ALREADY_EXISTS` -> `Conflict`,
+///   closed via `CloseHandle` on `Drop`).
+pub struct VoiceHotkeyLease {
+    key: String,
+    #[cfg(target_os = "macos")]
+    _fd: std::os::fd::OwnedFd,
+    #[cfg(target_os = "windows")]
+    _handle: win_impl::OwnedMutex,
+}
+
+impl fmt::Debug for VoiceHotkeyLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceHotkeyLease")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VoiceHotkeyLease {
+    /// Attempt to acquire the cross-process lease for `canonical_hotkey` without blocking.
+    pub fn try_acquire(canonical_hotkey: &str) -> Result<Self, HotkeyLeaseError> {
+        let sanitized = sanitize_hotkey_lease_name(canonical_hotkey)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = sanitized;
+            let dir =
+                mac_impl::default_hotkey_lease_dir().map_err(|e| HotkeyLeaseError::Io(e.kind()))?;
+            Self::try_acquire_in_dir(&dir, canonical_hotkey)
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            match win_impl::acquire_with_prefix("Local\\seamora.voice.hotkey", &sanitized) {
+                Ok(Some(handle)) => Ok(Self {
+                    key: sanitized,
+                    _handle: handle,
+                }),
+                Ok(None) => Err(HotkeyLeaseError::Conflict),
+                Err(err) => Err(HotkeyLeaseError::Io(err.kind())),
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = sanitized;
+            Err(HotkeyLeaseError::Io(io::ErrorKind::Unsupported))
+        }
+    }
+
+    /// Sanitized canonical lease identifier owned by this guard.
+    pub fn lease_key(&self) -> &str {
+        &self.key
+    }
+
+    /// Acquire a hotkey lease inside a caller-supplied private `0700` directory (for tests).
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn try_acquire_in_dir(
+        dir: &Path,
+        canonical_hotkey: &str,
+    ) -> Result<Self, HotkeyLeaseError> {
+        let sanitized = sanitize_hotkey_lease_name(canonical_hotkey)?;
+        match mac_impl::acquire_named_file_in_dir(dir, &sanitized, "lease") {
+            Ok(Some(fd)) => Ok(Self {
+                key: sanitized,
+                _fd: fd,
+            }),
+            Ok(None) => Err(HotkeyLeaseError::Conflict),
+            Err(err) => Err(HotkeyLeaseError::Io(err.kind())),
+        }
+    }
+}
+
 fn validate_lock_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name.len() > 64
@@ -92,9 +235,10 @@ mod mac_impl {
     use std::ptr;
 
     const LOCK_DIR_NAME: &str = "app.seamora.key";
+    const HOTKEY_LEASE_DIR_NAME: &str = "seamora.voice.leases";
     const CS_DARWIN_USER_TEMP_DIR: libc::c_int = 65_537;
 
-    pub(super) fn default_lock_dir() -> io::Result<PathBuf> {
+    fn darwin_user_temp_dir() -> io::Result<PathBuf> {
         // SAFETY: Querying required length with NULL buffer and 0 length is defined by POSIX `confstr`.
         let required = unsafe { libc::confstr(CS_DARWIN_USER_TEMP_DIR, ptr::null_mut(), 0) };
         if required == 0 || required > 4096 {
@@ -120,15 +264,31 @@ mod mac_impl {
             return Err(io::Error::other("user temporary directory is empty"));
         }
 
-        Ok(PathBuf::from(OsString::from_vec(buf)).join(LOCK_DIR_NAME))
+        Ok(PathBuf::from(OsString::from_vec(buf)))
+    }
+
+    pub(super) fn default_lock_dir() -> io::Result<PathBuf> {
+        Ok(darwin_user_temp_dir()?.join(LOCK_DIR_NAME))
+    }
+
+    pub(super) fn default_hotkey_lease_dir() -> io::Result<PathBuf> {
+        Ok(darwin_user_temp_dir()?.join(HOTKEY_LEASE_DIR_NAME))
     }
 
     pub(super) fn acquire_in_dir(dir: &Path, name: &str) -> io::Result<Option<OwnedFd>> {
+        acquire_named_file_in_dir(dir, name, "lock")
+    }
+
+    pub(super) fn acquire_named_file_in_dir(
+        dir: &Path,
+        name: &str,
+        ext: &str,
+    ) -> io::Result<Option<OwnedFd>> {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let euid = unsafe { libc::geteuid() };
         ensure_private_dir(dir, euid)?;
 
-        let lock_path = dir.join(format!("{name}.lock"));
+        let lock_path = dir.join(format!("{name}.{ext}"));
         let lock_c = path_to_cstring(&lock_path)?;
 
         let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -268,7 +428,11 @@ mod win_impl {
     }
 
     pub(super) fn acquire(name: &str) -> io::Result<Option<OwnedMutex>> {
-        let full = format!("Local\\app.seamora.key.{name}");
+        acquire_with_prefix("Local\\app.seamora.key", name)
+    }
+
+    pub(super) fn acquire_with_prefix(prefix: &str, name: &str) -> io::Result<Option<OwnedMutex>> {
+        let full = format!("{prefix}.{name}");
         let mut wide: Vec<u16> = full.encode_utf16().collect();
         wide.push(0);
 

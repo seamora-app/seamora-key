@@ -9,8 +9,10 @@ use std::io;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use seamora_host_policy::hotkey::ModifierState;
 use seamora_host_policy::target::{
@@ -18,7 +20,7 @@ use seamora_host_policy::target::{
     KeyboardLayoutKind, ProcessIdentity, TargetProvider, TargetSecuritySignals, TargetSnapshot,
     WindowIdentity,
 };
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{E_NOINTERFACE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     SAFEARRAY,
@@ -28,11 +30,13 @@ use windows::Win32::System::Ole::{
     SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationValuePattern, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
-    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_PaneControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+    CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextEditPattern,
+    IUIAutomationTextPattern, IUIAutomationTextRange, IUIAutomationValuePattern,
+    UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
+    UIA_TextEditPatternId, UIA_TextPatternId, UIA_ValuePatternId,
 };
+use windows::core::HRESULT;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, FILETIME, GetLastError, HANDLE, HWND, LPARAM,
 };
@@ -54,6 +58,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use crate::hook_port::{AppPolicy, is_terminal_app_id};
+pub use crate::ime_policy::{
+    CompositionRangeStatus, TextEditCompositionProbe, WindowsImeOpenStatus,
+    classify_uia_focus_failure_probe, resolve_windows_ime_state,
+};
 use crate::windows::{
     OwnedHandle, is_classic_edit_class, is_classic_password_style, query_async_modifiers,
     window_class_name,
@@ -61,6 +69,9 @@ use crate::windows::{
 
 const UIA_TIMEOUT_MS: u32 = 200;
 const IME_TIMEOUT_MS: u32 = 100;
+const MTA_WORKER_INIT_TIMEOUT: Duration = Duration::from_secs(2);
+const MTA_WORKER_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+const MTA_WORKER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 const IMC_GETOPENSTATUS: usize = 0x0005;
 const ES_MULTILINE: i32 = 0x0004;
 
@@ -76,12 +87,12 @@ const UIA_CTRL_TEXT: UIA_CONTROLTYPE_ID = UIA_TextControlTypeId;
 const UIA_CTRL_PANE: UIA_CONTROLTYPE_ID = UIA_PaneControlTypeId;
 const UIA_CTRL_CUSTOM: UIA_CONTROLTYPE_ID = UIA_CustomControlTypeId;
 
-/// RAII guard balancing a thread's `CoInitializeEx` with `CoUninitialize`.
+/// RAII guard balancing a thread's `CoInitializeEx(COINIT_MULTITHREADED)` with `CoUninitialize`.
 ///
 /// `!Send` / `!Sync` via `PhantomData<*const ()>` so `CoUninitialize` is guaranteed to run on the
-/// same thread that initialized COM.
+/// same thread that initialized COM. Rejects `RPC_E_CHANGED_MODE` with an explicit error so UIA
+/// never runs on an STA thread (`SF-01`).
 pub(crate) struct ComGuard {
-    should_uninit: bool,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -91,13 +102,6 @@ impl ComGuard {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
             Ok(Self {
-                should_uninit: true,
-                _not_send: PhantomData,
-            })
-        } else if hr == RPC_E_CHANGED_MODE {
-            // Thread already entered a different COM apartment; do not balance with CoUninitialize.
-            Ok(Self {
-                should_uninit: false,
                 _not_send: PhantomData,
             })
         } else {
@@ -108,12 +112,10 @@ impl ComGuard {
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        if self.should_uninit {
-            // SAFETY: Balances the successful `CoInitializeEx` call on this same thread, and
-            // struct field ordering ensures all COM interfaces (`uia`) have already been released.
-            unsafe {
-                CoUninitialize();
-            }
+        // SAFETY: Balances the successful `S_OK`/`S_FALSE` `CoInitializeEx` call on this thread,
+        // and struct field ordering ensures all COM interfaces (`uia`) have already been released.
+        unsafe {
+            CoUninitialize();
         }
     }
 }
@@ -162,27 +164,58 @@ struct ProcessInfo {
 enum UiaOutcome {
     Matched(IUIAutomationElement),
     PidMismatch,
-    Failed,
+    Empty,
+    Failed(HRESULT),
 }
 
-/// Single-threaded Windows target snapshot provider using Win32 process/focus APIs and COM MTA
-/// `IUIAutomation2`.
-pub struct WindowsTargetProvider {
+/// Explicit 3-state COM adapter for `IUIAutomationTextEditPattern::GetActiveComposition` and
+/// `GetConversionTarget` in `windows 0.101`.
+///
+/// In `windows 0.101`, `windows_core::imp::from_abi()` converts a `NULL` COM range pointer when
+/// `HRESULT == S_OK` into `Err(Error::empty())` (`err.code().is_ok()`). This adapter strictly
+/// distinguishes `Active` (non-null range), `Empty` (`S_OK + NULL`), and `Failed(hr)` (`hr < 0`)
+/// so a real COM/timeout failure is never misclassified as `Empty` / `Inactive`.
+#[derive(Debug, Clone)]
+pub enum CompositionRangeQuery {
+    Active(IUIAutomationTextRange),
+    Empty,
+    Failed(HRESULT),
+}
+
+impl CompositionRangeQuery {
+    pub fn from_com_result(result: windows::core::Result<IUIAutomationTextRange>) -> Self {
+        match result {
+            Ok(range) => Self::Active(range),
+            Err(err) if err.code().is_ok() => Self::Empty,
+            Err(err) => Self::Failed(err.code()),
+        }
+    }
+
+    pub const fn to_status(&self) -> CompositionRangeStatus {
+        match self {
+            Self::Active(_) => CompositionRangeStatus::Active,
+            Self::Empty => CompositionRangeStatus::Empty,
+            Self::Failed(hr) => CompositionRangeStatus::Failed(hr.0),
+        }
+    }
+}
+
+struct InlineMtaState {
     policy: Arc<dyn AppPolicy>,
-    pending: Arc<AtomicU64>,
     own_integrity: Option<i32>,
     // Declared before `_com` so COM `Release` executes before `CoUninitialize`.
     uia: IUIAutomation2,
     _com: ComGuard,
 }
 
-impl WindowsTargetProvider {
-    /// Initialize COM MTA on the calling thread and create an `IUIAutomation2` instance with
-    /// 200 ms connection and transaction timeouts.
-    pub fn new(policy: Arc<dyn AppPolicy>, pending: Arc<AtomicU64>) -> io::Result<Self> {
+impl InlineMtaState {
+    fn init_on_current_mta_thread(
+        policy: Arc<dyn AppPolicy>,
+        own_integrity: Option<i32>,
+    ) -> io::Result<Self> {
         let com = ComGuard::init_mta()?;
-        // SAFETY: COM is initialized on this thread; `CUIAutomation8` is a standard Windows class
-        // implementing `IUIAutomation2`.
+        // SAFETY: COM MTA is initialized on this thread; `CUIAutomation8` is a standard Windows
+        // class implementing `IUIAutomation2`.
         let uia: IUIAutomation2 = unsafe {
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| io::Error::from_raw_os_error(e.code().0))?
@@ -194,42 +227,192 @@ impl WindowsTargetProvider {
             uia.SetTransactionTimeout(UIA_TIMEOUT_MS)
                 .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
         }
-        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not need to be closed.
-        let own_integrity = match process_integrity_handle(unsafe { GetCurrentProcess() }) {
-            ProcessIntegrity::Level(il) if il >= 0 => Some(il),
-            _ => None,
-        };
         Ok(Self {
             policy,
-            pending,
             own_integrity,
             uia,
             _com: com,
         })
     }
+}
 
-    fn fail_closed_snapshot(&self, window: Option<WindowIdentity>) -> TargetSnapshot {
-        TargetSnapshot {
-            process: None,
-            window,
-            focus: None,
-            app: self.policy.app_context(None, 0),
-            security: TargetSecuritySignals {
-                accessibility_granted: true,
-                secure_event_input: Some(false),
-                uipi: IntegrityStatus::Unknown,
-                macos_latin_input_source: None,
-                keyboard_layout: KeyboardLayoutKind::Unknown,
-                ime_composition: ImeCompositionState::Unknown,
-                input_source_token: None,
-            },
-            continuity: ContinuityConfidence::Unverifiable,
-            user_activity_epoch: 0,
+struct WorkerExitFlag(Arc<AtomicBool>);
+
+impl Drop for WorkerExitFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+enum UiaBackend {
+    Inline(InlineMtaState),
+    DedicatedMtaWorker {
+        req_tx: Option<mpsc::SyncSender<mpsc::SyncSender<TargetSnapshot>>>,
+        worker_exited: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+    },
+}
+
+impl Drop for UiaBackend {
+    fn drop(&mut self) {
+        if let Self::DedicatedMtaWorker {
+            req_tx,
+            worker_exited,
+            worker,
+        } = self
+        {
+            // Closing `req_tx` wakes an idle worker loop promptly. Never block `Drop` indefinitely
+            // on `handle.join()` if a third-party UIA provider wedged the worker thread.
+            let _ = req_tx.take();
+            let deadline = Instant::now() + MTA_WORKER_DROP_JOIN_TIMEOUT;
+            while !worker_exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if worker_exited.load(Ordering::Acquire)
+                && let Some(handle) = worker.take()
+            {
+                let _ = handle.join();
+            }
         }
     }
 }
 
+/// Windows target snapshot provider using Win32 process/focus APIs and COM MTA `IUIAutomation2`.
+///
+/// Runs inline when constructed on an uninitialized/MTA thread (such as `HostEngine`'s worker
+/// thread) and automatically spawns a dedicated COM MTA probe worker thread if the calling thread
+/// already entered an STA apartment (`RPC_E_CHANGED_MODE`), never silently running UIA on STA.
+pub struct WindowsTargetProvider {
+    policy: Arc<dyn AppPolicy>,
+    pending: Arc<AtomicU64>,
+    backend: UiaBackend,
+}
+
 impl WindowsTargetProvider {
+    /// Initialize COM MTA (inline or via dedicated MTA worker when the caller is an STA thread)
+    /// and create an `IUIAutomation2` instance with 200 ms connection and transaction timeouts.
+    pub fn new(policy: Arc<dyn AppPolicy>, pending: Arc<AtomicU64>) -> io::Result<Self> {
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not need to be closed.
+        let own_integrity = match process_integrity_handle(unsafe { GetCurrentProcess() }) {
+            ProcessIntegrity::Level(il) if il >= 0 => Some(il),
+            _ => None,
+        };
+
+        let backend =
+            match InlineMtaState::init_on_current_mta_thread(Arc::clone(&policy), own_integrity) {
+                Ok(inline) => UiaBackend::Inline(inline),
+                Err(err) if err.raw_os_error() == Some(RPC_E_CHANGED_MODE.0) => {
+                    let (init_tx, init_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+                    let (req_tx, req_rx) =
+                        mpsc::sync_channel::<mpsc::SyncSender<TargetSnapshot>>(1);
+                    let worker_exited = Arc::new(AtomicBool::new(false));
+                    let exited_bg = Arc::clone(&worker_exited);
+                    let worker_policy = Arc::clone(&policy);
+                    let worker = thread::Builder::new()
+                        .name("seamora-uia-mta".to_string())
+                        .spawn(move || {
+                            let _exit_guard = WorkerExitFlag(exited_bg);
+                            let state = match InlineMtaState::init_on_current_mta_thread(
+                                worker_policy,
+                                own_integrity,
+                            ) {
+                                Ok(s) => {
+                                    let _ = init_tx.send(Ok(()));
+                                    s
+                                }
+                                Err(e) => {
+                                    let _ = init_tx.send(Err(e));
+                                    return;
+                                }
+                            };
+                            while let Ok(reply_tx) = req_rx.recv() {
+                                let snap = state.query_target();
+                                let _ = reply_tx.send(snap);
+                            }
+                        })?;
+                    match init_rx.recv_timeout(MTA_WORKER_INIT_TIMEOUT) {
+                        Ok(Ok(())) => UiaBackend::DedicatedMtaWorker {
+                            req_tx: Some(req_tx),
+                            worker_exited,
+                            worker: Some(worker),
+                        },
+                        Ok(Err(e)) => {
+                            drop(req_tx);
+                            if worker_exited.load(Ordering::Acquire) {
+                                let _ = worker.join();
+                            }
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            drop(req_tx);
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "dedicated COM MTA worker startup timed out",
+                            ));
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+
+        Ok(Self {
+            policy,
+            pending,
+            backend,
+        })
+    }
+
+    fn fail_closed_snapshot(&self, window: Option<WindowIdentity>) -> TargetSnapshot {
+        fail_closed_snapshot_for_policy(self.policy.as_ref(), window)
+    }
+
+    fn query_target(&self) -> TargetSnapshot {
+        match &self.backend {
+            UiaBackend::Inline(state) => state.query_target(),
+            UiaBackend::DedicatedMtaWorker { req_tx, .. } => {
+                let Some(tx) = req_tx.as_ref() else {
+                    return self.fail_closed_snapshot(None);
+                };
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if tx.try_send(reply_tx).is_err() {
+                    return self.fail_closed_snapshot(None);
+                }
+                reply_rx
+                    .recv_timeout(MTA_WORKER_CALL_TIMEOUT)
+                    .unwrap_or_else(|_| self.fail_closed_snapshot(None))
+            }
+        }
+    }
+}
+
+fn fail_closed_snapshot_for_policy(
+    policy: &dyn AppPolicy,
+    window: Option<WindowIdentity>,
+) -> TargetSnapshot {
+    TargetSnapshot {
+        process: None,
+        window,
+        focus: None,
+        app: policy.app_context(None, 0),
+        security: TargetSecuritySignals {
+            accessibility_granted: true,
+            secure_event_input: Some(false),
+            uipi: IntegrityStatus::Unknown,
+            macos_latin_input_source: None,
+            keyboard_layout: KeyboardLayoutKind::Unknown,
+            ime_composition: ImeCompositionState::Unknown,
+            input_source_token: None,
+        },
+        continuity: ContinuityConfidence::Unverifiable,
+        user_activity_epoch: 0,
+    }
+}
+
+impl InlineMtaState {
+    fn fail_closed_snapshot(&self, window: Option<WindowIdentity>) -> TargetSnapshot {
+        fail_closed_snapshot_for_policy(self.policy.as_ref(), window)
+    }
+
     /// Everything except the activity epoch, which the caller stamps afterwards.
     fn query_target(&self) -> TargetSnapshot {
         // SAFETY: `GetForegroundWindow` has no preconditions and may return null.
@@ -254,7 +437,8 @@ impl WindowsTargetProvider {
         }
 
         let focus_hwnd = query_focus_hwnd(fg_thread, fg);
-        let (keyboard_layout, ime_composition) = query_keyboard_and_ime(fg_thread, focus_hwnd);
+        let (keyboard_layout, ime_open, input_source_token) =
+            query_keyboard_and_ime_open_status(fg_thread, focus_hwnd);
 
         let fg_proc = inspect_process(fg_pid, self.own_integrity);
         let is_app_frame_host = fg_proc
@@ -262,14 +446,15 @@ impl WindowsTargetProvider {
             .as_deref()
             .is_some_and(|id| id.eq_ignore_ascii_case("applicationframehost.exe"));
 
-        // SAFETY: `self.uia` is a valid `IUIAutomation2` instance on this thread.
-        let uia_el = unsafe { self.uia.GetFocusedElement() }.ok();
+        // SAFETY: `self.uia` is a valid `IUIAutomation2` instance on this MTA thread (outside
+        // `WH_KEYBOARD_LL`). Distinguish `S_OK + NULL` (`Empty`) from negative HRESULT failures.
+        let uia_res = unsafe { self.uia.GetFocusedElement() };
 
         let (target_pid, proc_info, uia_outcome) = if is_app_frame_host {
             let child_pids = collect_child_pids(root_hwnd, fg_pid);
-            match uia_el {
-                Some(el) => match element_process_id(&el) {
-                    Some(upid)
+            match uia_res {
+                Ok(el) => match element_process_id(&el) {
+                    Ok(Some(upid))
                         if upid == fg_pid
                             || child_pids.contains(&upid)
                             || child_pids.is_empty() =>
@@ -281,34 +466,67 @@ impl WindowsTargetProvider {
                         };
                         (upid, info, UiaOutcome::Matched(el))
                     }
-                    _ => (fg_pid, fg_proc, UiaOutcome::PidMismatch),
+                    Ok(_) => (fg_pid, fg_proc, UiaOutcome::PidMismatch),
+                    Err(hr) => (fg_pid, fg_proc, UiaOutcome::Failed(hr)),
                 },
-                None => (fg_pid, fg_proc, UiaOutcome::Failed),
+                Err(err) if err.code().is_ok() => (fg_pid, fg_proc, UiaOutcome::Empty),
+                Err(err) => (fg_pid, fg_proc, UiaOutcome::Failed(err.code())),
             }
         } else {
-            match uia_el {
-                Some(el) => {
-                    if element_process_id(&el) == Some(fg_pid) {
-                        (fg_pid, fg_proc, UiaOutcome::Matched(el))
-                    } else {
-                        (fg_pid, fg_proc, UiaOutcome::PidMismatch)
-                    }
-                }
-                None => (fg_pid, fg_proc, UiaOutcome::Failed),
+            match uia_res {
+                Ok(el) => match element_process_id(&el) {
+                    Ok(Some(upid)) if upid == fg_pid => (fg_pid, fg_proc, UiaOutcome::Matched(el)),
+                    Ok(_) => (fg_pid, fg_proc, UiaOutcome::PidMismatch),
+                    Err(hr) => (fg_pid, fg_proc, UiaOutcome::Failed(hr)),
+                },
+                Err(err) if err.code().is_ok() => (fg_pid, fg_proc, UiaOutcome::Empty),
+                Err(err) => (fg_pid, fg_proc, UiaOutcome::Failed(err.code())),
             }
         };
 
-        let app = self
+        let mut app = self
             .policy
             .app_context(proc_info.app_id.as_deref(), target_pid);
         let is_terminal_app =
             app.is_terminal_app || proc_info.app_id.as_deref().is_some_and(is_terminal_app_id);
 
-        let focus = match uia_outcome {
-            UiaOutcome::Matched(el) => Some(inspect_uia_focus(&el, focus_hwnd, is_terminal_app)),
-            UiaOutcome::PidMismatch => None,
-            UiaOutcome::Failed => classic_edit_fallback(focus_hwnd, target_pid, is_terminal_app),
+        let (focus, text_edit_probe, is_leaf_editor) = match &uia_outcome {
+            UiaOutcome::Matched(el) => {
+                let focus_id = inspect_uia_focus(el, focus_hwnd, is_terminal_app);
+                let text_edit = if matches!(
+                    ime_open,
+                    WindowsImeOpenStatus::Closed | WindowsImeOpenStatus::Open
+                ) {
+                    probe_uia_text_edit_composition(el)
+                } else {
+                    TextEditCompositionProbe::NotQueried
+                };
+                let focus_cls = window_class_name(focus_hwnd);
+                let has_leaf = compute_uia_leaf_element_token(el, focus_hwnd).is_some()
+                    || is_classic_edit_class(&focus_cls)
+                    || focus_id.is_terminal;
+                (Some(focus_id), text_edit, has_leaf)
+            }
+            UiaOutcome::PidMismatch => (None, TextEditCompositionProbe::Unsupported, false),
+            UiaOutcome::Empty => {
+                let fallback = classic_edit_fallback(focus_hwnd, target_pid, is_terminal_app);
+                let has_leaf = fallback.is_some();
+                (fallback, TextEditCompositionProbe::Unsupported, has_leaf)
+            }
+            UiaOutcome::Failed(hr) => {
+                let fallback = classic_edit_fallback(focus_hwnd, target_pid, is_terminal_app);
+                let has_leaf = fallback.is_some();
+                // MF-01: Never convert a real COM failure on an IME-capable layout into
+                // `Unsupported`, even when `classic_edit_fallback` identified the control.
+                let probe = classify_uia_focus_failure_probe(ime_open, hr.0);
+                (fallback, probe, has_leaf)
+            }
         };
+
+        if is_terminal_app || focus.as_ref().is_some_and(|f| f.is_terminal) {
+            app.is_terminal_app = true;
+            app.clipboard_paste_allowed = false;
+        }
 
         let process = proc_info.start_time_ticks.map(|ticks| ProcessIdentity {
             pid: target_pid,
@@ -320,10 +538,16 @@ impl WindowsTargetProvider {
             && window.is_some()
             && focus.as_ref().and_then(|f| f.element_token).is_some()
         {
-            ContinuityConfidence::VerifiedEditor
+            if is_leaf_editor {
+                ContinuityConfidence::VerifiedEditor
+            } else {
+                ContinuityConfidence::CoarseContainer
+            }
         } else {
             ContinuityConfidence::Unverifiable
         };
+
+        let ime_composition = resolve_windows_ime_state(ime_open, text_edit_probe, continuity);
 
         TargetSnapshot {
             process,
@@ -337,7 +561,7 @@ impl WindowsTargetProvider {
                 macos_latin_input_source: None,
                 keyboard_layout,
                 ime_composition,
-                input_source_token: None,
+                input_source_token,
             },
             continuity,
             user_activity_epoch: 0,
@@ -372,16 +596,21 @@ fn query_focus_hwnd(thread: u32, fallback_fg: HWND) -> HWND {
     }
 }
 
-fn query_keyboard_and_ime(
+fn query_keyboard_and_ime_open_status(
     fg_thread: u32,
     focus_hwnd: HWND,
-) -> (KeyboardLayoutKind, ImeCompositionState) {
+) -> (KeyboardLayoutKind, WindowsImeOpenStatus, Option<u64>) {
     // SAFETY: `GetKeyboardLayout` accepts any thread ID with no pointer preconditions.
     let hkl = unsafe { GetKeyboardLayout(fg_thread) };
     let raw = (hkl as usize) & 0xFFFF_FFFF;
     if raw == 0 {
-        return (KeyboardLayoutKind::Unknown, ImeCompositionState::Unknown);
+        return (
+            KeyboardLayoutKind::Unknown,
+            WindowsImeOpenStatus::ProbeFailed,
+            None,
+        );
     }
+    let token = Some(raw as u64);
 
     let lang_id = (raw & 0xFFFF) as u16;
     let primary_lang = lang_id & 0x03FF;
@@ -401,13 +630,13 @@ fn query_keyboard_and_ime(
     };
 
     if !ime_capable {
-        return (layout, ImeCompositionState::Inactive);
+        return (layout, WindowsImeOpenStatus::NotImeCapable, token);
     }
 
     // SAFETY: `focus_hwnd` is an opaque Win32 HWND validated by `ImmGetDefaultIMEWnd`.
     let ime_hwnd = unsafe { ImmGetDefaultIMEWnd(focus_hwnd) };
     if ime_hwnd.is_null() {
-        return (layout, ImeCompositionState::Unknown);
+        return (layout, WindowsImeOpenStatus::ProbeFailed, token);
     }
 
     let mut open_status: usize = 0;
@@ -424,12 +653,42 @@ fn query_keyboard_and_ime(
             &mut open_status,
         )
     };
-    let ime_state = if ok != 0 && open_status == 0 {
-        ImeCompositionState::Inactive
+    let status = if ok == 0 {
+        WindowsImeOpenStatus::ProbeFailed
+    } else if open_status == 0 {
+        WindowsImeOpenStatus::Closed
     } else {
-        ImeCompositionState::Unknown
+        WindowsImeOpenStatus::Open
     };
-    (layout, ime_state)
+    (layout, status, token)
+}
+
+/// Probe `IUIAutomationTextEditPattern` on `el` without reading any range text.
+pub fn probe_uia_text_edit_composition(el: &IUIAutomationElement) -> TextEditCompositionProbe {
+    // SAFETY: `el` is a valid `IUIAutomationElement` COM proxy on this MTA thread.
+    // When an element does not support `UIA_TextEditPatternId`, UIA returns `S_OK + NULL`
+    // (`err.code().is_ok()` in `windows 0.101`) or `E_NOINTERFACE`.
+    let pat = match unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+    } {
+        Ok(pat) => pat,
+        Err(err) if err.code().is_ok() || err.code() == E_NOINTERFACE => {
+            return TextEditCompositionProbe::Unsupported;
+        }
+        Err(err) => return TextEditCompositionProbe::PatternQueryFailed(err.code().0),
+    };
+
+    // SAFETY: `pat` is a valid `IUIAutomationTextEditPattern` COM proxy; only range existence is
+    // inspected via the 3-state adapter and the ranges are dropped immediately without reading text.
+    let active_query =
+        CompositionRangeQuery::from_com_result(unsafe { pat.GetActiveComposition() });
+    // SAFETY: Same as above for `GetConversionTarget`.
+    let target_query = CompositionRangeQuery::from_com_result(unsafe { pat.GetConversionTarget() });
+
+    TextEditCompositionProbe::Ranges {
+        active_composition: active_query.to_status(),
+        conversion_target: target_query.to_status(),
+    }
 }
 
 fn inspect_process(pid: u32, own_integrity: Option<i32>) -> ProcessInfo {
@@ -650,10 +909,13 @@ pub(crate) fn collect_child_pids(parent: HWND, host_pid: u32) -> Vec<u32> {
     ctx.pids
 }
 
-fn element_process_id(el: &IUIAutomationElement) -> Option<u32> {
+fn element_process_id(el: &IUIAutomationElement) -> Result<Option<u32>, HRESULT> {
     // SAFETY: `el` is a valid `IUIAutomationElement` COM proxy.
-    let pid = unsafe { el.CurrentProcessId() }.ok()?;
-    u32::try_from(pid).ok().filter(|&p| p != 0)
+    match unsafe { el.CurrentProcessId() } {
+        Ok(pid) => Ok(u32::try_from(pid).ok().filter(|&p| p != 0)),
+        Err(err) if err.code().is_ok() => Ok(None),
+        Err(err) => Err(err.code()),
+    }
 }
 
 pub(crate) fn compute_uia_element_token(

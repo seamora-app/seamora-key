@@ -209,7 +209,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_only,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LCtrl,
             1,
@@ -227,7 +227,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_shift,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LShift,
             2,
@@ -245,7 +245,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_shift,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::Space,
             3,
@@ -263,7 +263,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_shift,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::Space,
             3,
@@ -281,7 +281,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_only,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LShift,
             2,
@@ -299,7 +299,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ModifierState::NONE,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LCtrl,
             1,
@@ -325,7 +325,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_only,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LCtrl,
             1,
@@ -343,7 +343,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_shift,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LShift,
             2,
@@ -361,7 +361,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ctrl_only,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LShift,
             2,
@@ -379,7 +379,7 @@ fn ctrl_shift_space_voice_chord_suppresses_ve_toggle_without_sticking_modifiers(
                 is_repeat: false,
                 modifiers: ModifierState::NONE,
                 origin: EventOrigin::Physical,
-                alt_gr_produces_text: false,
+                alt_gr_active: false,
             },
             LogicalKey::LCtrl,
             1,
@@ -428,7 +428,7 @@ fn solo_modifier_ptt_tracker_between_telex_words_and_escape_cancel_preserve_word
                     is_repeat: false,
                     modifiers: ModifierState::NONE,
                     origin: EventOrigin::Physical,
-                    alt_gr_produces_text: false,
+                    alt_gr_active: false,
                 };
                 let dec = tracker.handle_key_event(down, false, queue);
                 assert!(!apply_voice_decision(dec, processor));
@@ -487,7 +487,7 @@ fn solo_modifier_ptt_tracker_between_telex_words_and_escape_cancel_preserve_word
             is_repeat: false,
             modifiers: ptt_mods,
             origin: EventOrigin::Physical,
-            alt_gr_produces_text: false,
+            alt_gr_active: false,
         };
         assert!(apply_voice_decision(
             tracker.handle_key_event(ptt_down, false, &mut queue),
@@ -502,7 +502,7 @@ fn solo_modifier_ptt_tracker_between_telex_words_and_escape_cancel_preserve_word
             is_repeat: false,
             modifiers: ptt_mods,
             origin: EventOrigin::Physical,
-            alt_gr_produces_text: false,
+            alt_gr_active: false,
         };
         assert!(apply_voice_decision(
             tracker.handle_key_event(esc_down, true, &mut queue),
@@ -517,7 +517,7 @@ fn solo_modifier_ptt_tracker_between_telex_words_and_escape_cancel_preserve_word
             is_repeat: false,
             modifiers: ModifierState::NONE,
             origin: EventOrigin::Physical,
-            alt_gr_produces_text: false,
+            alt_gr_active: false,
         };
         assert!(apply_voice_decision(
             tracker.handle_key_event(ptt_up, false, &mut queue),
@@ -623,7 +623,7 @@ fn panicking_port_on_key_is_recoverable_as_passthrough() {
         is_repeat: false,
         modifiers: ModifierState::NONE,
         origin: EventOrigin::Physical,
-        alt_gr_produces_text: false,
+        alt_gr_active: false,
     };
 
     // Mirrors the outer catch_unwind inside macOS tap_callback and Windows on_keyboard.
@@ -937,7 +937,7 @@ fn voice_port_slot_empty_passthrough_health_forward_and_panic_isolation() {
             ..ModifierState::NONE
         },
         origin: EventOrigin::Physical,
-        alt_gr_produces_text: false,
+        alt_gr_active: false,
     };
     assert_eq!(slot.on_key(raw), HookCallbackDecision::PassThrough);
     slot.on_pointer();

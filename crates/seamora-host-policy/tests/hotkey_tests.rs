@@ -15,14 +15,7 @@ fn key_event(
     modifiers: ModifierState,
     origin: EventOrigin,
 ) -> RawKeyEvent {
-    RawKeyEvent {
-        key,
-        pressed,
-        is_repeat,
-        modifiers,
-        origin,
-        alt_gr_produces_text: false,
-    }
+    RawKeyEvent::new(key, pressed, is_repeat, modifiers, origin, false)
 }
 
 #[test]
@@ -124,7 +117,7 @@ fn hotkey_validation_enforces_modifiers_os_altgr_ve_and_approval() {
 
     // Windows AltGr text-entry and OS shortcut rejections.
     let mut win_altgr = HotkeyValidationContext::for_os(HostOs::Windows);
-    win_altgr.alt_gr_produces_text = true;
+    win_altgr.layout_has_alt_gr = true;
     let ctrl_alt_e = VoiceHotkey::chord(
         ComboModifiers::new(true, true, false, false),
         TriggerKey::Letter('e'),
@@ -888,4 +881,123 @@ fn right_shift_toggle_fires_only_on_clean_tap_release() {
         &mut queue,
     );
     assert!(queue.is_empty());
+}
+
+#[test]
+fn b2_altgr_split_macos_option_printable_and_windows_us_vs_eu_layouts() {
+    // 1. macOS defaults to `layout_has_alt_gr = true`:
+    //    - Rejects `Option+<printable>` and `Option+Shift+<printable>` (`AltGrProducesText`)
+    //    - Allows solo `RightAlt` (Right Option), `Option+Space`, and `Ctrl+Option+<printable>`.
+    let mac = HotkeyValidationContext::for_os(HostOs::MacOs);
+    assert!(mac.layout_has_alt_gr);
+
+    for printable in [
+        TriggerKey::Letter('q'),
+        TriggerKey::Letter('g'),
+        TriggerKey::Digit(2),
+    ] {
+        let opt_key = VoiceHotkey::chord(ComboModifiers::new(false, true, false, false), printable);
+        let opt_shift_key =
+            VoiceHotkey::chord(ComboModifiers::new(false, true, true, false), printable);
+        assert_eq!(
+            validate_voice_hotkey(opt_key, &mac),
+            Err(HotkeyRejectReason::AltGrProducesText)
+        );
+        assert_eq!(
+            validate_voice_hotkey(opt_shift_key, &mac),
+            Err(HotkeyRejectReason::AltGrProducesText)
+        );
+    }
+    assert!(validate_voice_hotkey(VoiceHotkey::SoloModifier(ModifierKey::RightAlt), &mac).is_ok());
+    assert!(
+        validate_voice_hotkey(
+            VoiceHotkey::chord(
+                ComboModifiers::new(false, true, false, false),
+                TriggerKey::Space,
+            ),
+            &mac,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_voice_hotkey(
+            VoiceHotkey::chord(
+                ComboModifiers::new(true, true, false, false),
+                TriggerKey::Letter('v'),
+            ),
+            &mac,
+        )
+        .is_ok()
+    );
+
+    // 2. Windows US (`layout_has_alt_gr = false`) vs DE/FR/PT-BR (`layout_has_alt_gr = true`).
+    let win_us = HotkeyValidationContext::with_layout_alt_gr(HostOs::Windows, false);
+    let win_de = HotkeyValidationContext::with_layout_alt_gr(HostOs::Windows, true);
+    assert!(!win_us.layout_has_alt_gr);
+    assert!(win_de.layout_has_alt_gr);
+
+    let r_alt = VoiceHotkey::SoloModifier(ModifierKey::RightAlt);
+    let r_ctrl = VoiceHotkey::SoloModifier(ModifierKey::RightCtrl);
+    let r_shift = VoiceHotkey::SoloModifier(ModifierKey::RightShift);
+    let ctrl_alt_q = VoiceHotkey::chord(
+        ComboModifiers::new(true, true, false, false),
+        TriggerKey::Letter('q'), // '@' on DE
+    );
+    let ctrl_alt_7 = VoiceHotkey::chord(
+        ComboModifiers::new(true, true, false, false),
+        TriggerKey::Digit(7), // '{' on DE
+    );
+    let ctrl_alt_space = VoiceHotkey::chord(
+        ComboModifiers::new(true, true, false, false),
+        TriggerKey::Space,
+    );
+
+    // On US: RightAlt solo and Ctrl+Alt+Q/7 are valid.
+    assert!(validate_voice_hotkey(r_alt, &win_us).is_ok());
+    assert!(validate_voice_hotkey(ctrl_alt_q, &win_us).is_ok());
+    assert!(validate_voice_hotkey(ctrl_alt_7, &win_us).is_ok());
+
+    // On DE/FR/PT-BR: RightAlt solo and Ctrl+Alt+<printable> are rejected, while RightCtrl,
+    // RightShift, and Ctrl+Alt+Space remain allowed.
+    assert_eq!(
+        validate_voice_hotkey(r_alt, &win_de),
+        Err(HotkeyRejectReason::AltGrProducesText)
+    );
+    assert_eq!(
+        validate_voice_hotkey(ctrl_alt_q, &win_de),
+        Err(HotkeyRejectReason::AltGrProducesText)
+    );
+    assert_eq!(
+        validate_voice_hotkey(ctrl_alt_7, &win_de),
+        Err(HotkeyRejectReason::AltGrProducesText)
+    );
+    assert!(validate_voice_hotkey(r_ctrl, &win_de).is_ok());
+    assert!(validate_voice_hotkey(r_shift, &win_de).is_ok());
+    assert!(validate_voice_hotkey(ctrl_alt_space, &win_de).is_ok());
+
+    // 3. Runtime `RawKeyEvent.alt_gr_active`: even if a chord (`Ctrl+Alt+Q` or `RightAlt`) was
+    //    configured on US before hot-switching to DE, setting `alt_gr_active = true` prevents
+    //    swallowing `@ € { } [ ] \ ~` while keeping solo `RightCtrl` / `RightShift` active.
+    let mut chord_tracker = HotkeyTracker::new(ctrl_alt_q, ActivationMode::PushToTalk);
+    let mut queue = BoundedSignalQueue::new(16);
+    let altgr_mods = ModifierState {
+        l_ctrl: true,
+        r_alt: true,
+        ..ModifierState::NONE
+    };
+    let ev_at_sign = RawKeyEvent::new(
+        PolicyKey::Trigger(TriggerKey::Letter('Q')),
+        true,
+        false,
+        altgr_mods,
+        EventOrigin::Physical,
+        true,
+    );
+    assert!(ev_at_sign.alt_gr_active);
+    assert_eq!(
+        chord_tracker.handle_key_event(ev_at_sign, false, &mut queue),
+        HookCallbackDecision::PassThrough
+    );
+    assert_eq!(queue.drain_all(), vec![HotkeySignal::UserKeyActivity]);
+    assert!(!chord_tracker.is_active_down());
 }

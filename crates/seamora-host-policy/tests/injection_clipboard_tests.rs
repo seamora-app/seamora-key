@@ -9,8 +9,8 @@ use common::{
 };
 use seamora_host_policy::clipboard::{
     ClipboardBackend, ClipboardBackupError, ClipboardItem, ClipboardRestoreStatus,
-    ClipboardSnapshot, ClipboardVersion, ClipboardWriteError, GuardedClipboardPolicy,
-    GuardedPasteOutcome, execute_guarded_paste,
+    ClipboardSnapshot, ClipboardTransaction, ClipboardVersion, ClipboardWriteError,
+    GuardedClipboardPolicy, GuardedPasteOutcome, execute_guarded_paste,
 };
 use seamora_host_policy::hotkey::{HotkeySignal, ModifierState};
 use seamora_host_policy::inject::{
@@ -50,6 +50,21 @@ impl ClipboardBackend for SharedFakeClipboard {
         self.0
             .borrow_mut()
             .write_plain_text_if_version(expected_version, text)
+    }
+
+    fn write_transaction_if_version(
+        &mut self,
+        expected_version: ClipboardVersion,
+        text: &str,
+        tx_marker: &str,
+    ) -> Result<ClipboardTransaction, ClipboardWriteError> {
+        self.0
+            .borrow_mut()
+            .write_transaction_if_version(expected_version, text, tx_marker)
+    }
+
+    fn verify_transaction(&self, tx: &ClipboardTransaction) -> Result<bool, ClipboardWriteError> {
+        self.0.borrow().verify_transaction(tx)
     }
 
     fn restore_if_version(
@@ -211,6 +226,7 @@ fn unicode_nfc_sanitization_and_grapheme_safe_batch_boundaries() {
         clipboard: GuardedClipboardPolicy {
             enabled: true,
             max_backup_bytes: 1024,
+            paste_settle_delay: Duration::ZERO,
         },
         ..VoiceInjectorConfig::default()
     };
@@ -341,6 +357,7 @@ fn guarded_clipboard_preserves_multiformat_handles_unpreservable_and_never_clobb
         clipboard: GuardedClipboardPolicy {
             enabled: true,
             max_backup_bytes: 1024 * 1024,
+            paste_settle_delay: Duration::from_millis(150),
         },
         ..VoiceInjectorConfig::default()
     };
@@ -381,12 +398,11 @@ fn guarded_clipboard_preserves_multiformat_handles_unpreservable_and_never_clobb
     let out = injector.inject(&initial, 0, long_text, &mut rt);
     assert_eq!(
         out,
-        InjectionOutcome::Ok {
-            method: InjectionMethod::GuardedClipboardPaste,
-            batches_sent: 1,
-            clipboard_restore: Some(ClipboardRestoreStatus::Restored),
+        InjectionOutcome::PasteTriggered {
+            restore_status: ClipboardRestoreStatus::Restored,
         }
     );
+    assert_eq!(waiter.waited_ms(), 150);
     assert_eq!(clipboard.items, original_items);
     assert!(matches!(
         sink.calls.as_slice(),
@@ -511,6 +527,7 @@ fn guarded_clipboard_does_not_clobber_external_change_during_restore() {
     let policy = GuardedClipboardPolicy {
         enabled: true,
         max_backup_bytes: 1024,
+        paste_settle_delay: Duration::ZERO,
     };
 
     let outcome = execute_guarded_paste(
@@ -531,8 +548,8 @@ fn guarded_clipboard_does_not_clobber_external_change_during_restore() {
 
     assert_eq!(
         outcome,
-        GuardedPasteOutcome::Pasted {
-            restore: ClipboardRestoreStatus::SkippedExternalChange,
+        GuardedPasteOutcome::PasteTriggered {
+            restore_status: ClipboardRestoreStatus::RestoreSkipped,
         }
     );
     assert_eq!(
@@ -669,15 +686,11 @@ fn direct_unicode_strips_newlines_even_on_multiline_target_while_clipboard_prese
     let word_reset = Rc::new(WordResetSync::new());
     let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
     let mut clipboard = FakeClipboard::with_items(Vec::new());
-    let injector = VoiceTextInjector::new(VoiceInjectorConfig {
-        clipboard: GuardedClipboardPolicy {
-            enabled: true,
-            max_backup_bytes: 1024 * 1024,
-        },
-        ..VoiceInjectorConfig::default()
-    });
 
-    // 1) Short multiline transcript uses DirectUnicodeBatches and replaces all newline forms.
+    // 1) With clipboard paste disabled (default), short & paragraph multiline transcripts use
+    //    DirectUnicodeBatches, collapsing `\n` and `\n\n` to `' '` for Latin/Hangul and `""`
+    //    between Han/Kana without ever sending Enter or Shift+Enter.
+    let direct_only_injector = VoiceTextInjector::default();
     let mut waiter = FakeWaiter::new(&clock);
     let mut rt = InjectionRuntime {
         clock: &clock,
@@ -687,10 +700,10 @@ fn direct_unicode_strips_newlines_even_on_multiline_target_while_clipboard_prese
         clipboard: &mut clipboard,
         word_reset: &word_reset,
     };
-    let out = injector.inject(
+    let out = direct_only_injector.inject(
         &initial,
         0,
-        "line1\nline2\r\nline3\rline4\u{2028}line5",
+        "line1\n\nline2\r\nline3\rline4\u{2028}line5",
         &mut rt,
     );
     assert!(matches!(
@@ -705,9 +718,35 @@ fn direct_unicode_strips_newlines_even_on_multiline_target_while_clipboard_prese
     assert!(!emitted.contains('\r'));
     assert_eq!(emitted, "line1 line2 line3 line4 line5");
 
-    // 2) Long multiline transcript uses GuardedClipboardPaste and preserves newlines on clipboard.
+    // Verify Hangul vs Han/Kana direct paragraph collapse.
+    assert_eq!(
+        sanitize_transcript("안녕하세요\n\n반갑습니다", true),
+        "안녕하세요 반갑습니다"
+    );
+    assert_eq!(
+        sanitize_transcript("東京\n\n大阪\r\n京都", true),
+        "東京大阪京都"
+    );
+    assert_eq!(
+        sanitize_transcript("今日はいい天気ですね。\n\n明日は東京へ行きます。", true),
+        "今日はいい天気ですね。明日は東京へ行きます。"
+    );
+
+    let injector = VoiceTextInjector::new(VoiceInjectorConfig {
+        clipboard: GuardedClipboardPolicy {
+            enabled: true,
+            max_backup_bytes: 1024 * 1024,
+            paste_settle_delay: Duration::from_millis(20),
+        },
+        ..VoiceInjectorConfig::default()
+    });
+
+    // 2) With clipboard paste enabled on a VerifiedEditor, BOTH short multiline (`sanitized.contains('\n')`)
+    //    AND long transcripts route to GuardedClipboardPaste and preserve `\n\n` on the clipboard.
+    let short_multiline = "Para 1\n\nPara 2";
+    assert!(short_multiline.encode_utf16().count() <= 64);
     let long_multiline = concat!(
-        "Dòng thứ nhất dài hơn một chút để vượt ngưỡng sáu mươi bốn đơn vị UTF-16\n",
+        "Dòng thứ nhất dài hơn một chút để vượt ngưỡng sáu mươi bốn đơn vị UTF-16\n\n",
         "Dòng thứ hai vẫn giữ nguyên dấu xuống dòng khi dán qua clipboard."
     );
     assert!(long_multiline.encode_utf16().count() > 64);
@@ -725,28 +764,32 @@ fn direct_unicode_strips_newlines_even_on_multiline_target_while_clipboard_prese
         }
     });
     let mut shared_clip = SharedFakeClipboard(Rc::clone(&clip_ref));
-    let mut waiter2 = FakeWaiter::new(&clock);
-    let mut rt2 = InjectionRuntime {
-        clock: &clock,
-        waiter: &mut waiter2,
-        targets: &targets,
-        sink: &mut sink,
-        clipboard: &mut shared_clip,
-        word_reset: &word_reset,
-    };
-    let out2 = injector.inject(&initial, 0, long_multiline, &mut rt2);
-    assert!(matches!(
-        out2,
-        InjectionOutcome::Ok {
-            method: InjectionMethod::GuardedClipboardPaste,
-            ..
-        }
-    ));
-    assert_eq!(*captured_clip.borrow(), long_multiline);
-    assert!(captured_clip.borrow().contains('\n'));
+
+    for multiline in [short_multiline, long_multiline] {
+        sink.calls.clear();
+        let mut waiter2 = FakeWaiter::new(&clock);
+        let mut rt2 = InjectionRuntime {
+            clock: &clock,
+            waiter: &mut waiter2,
+            targets: &targets,
+            sink: &mut sink,
+            clipboard: &mut shared_clip,
+            word_reset: &word_reset,
+        };
+        let out2 = injector.inject(&initial, 0, multiline, &mut rt2);
+        assert_eq!(
+            out2,
+            InjectionOutcome::PasteTriggered {
+                restore_status: ClipboardRestoreStatus::Restored,
+            }
+        );
+        assert_eq!(waiter2.waited_ms(), 20);
+        assert_eq!(*captured_clip.borrow(), multiline);
+        assert!(captured_clip.borrow().contains("\n\n"));
+    }
 
     // 3) Long multiline transcript falling back from unpreservable clipboard to DirectUnicodeBatches
-    //    MUST NOT emit any newline.
+    //    MUST NOT emit any newline and collapses `\n\n` into a single space.
     let mut fallback_clip = FakeClipboard::with_items(Vec::new());
     fallback_clip.has_unpreservable_format = true;
     sink.calls.clear();
@@ -769,5 +812,376 @@ fn direct_unicode_strips_newlines_even_on_multiline_target_while_clipboard_prese
     ));
     let fallback_emitted = sink.emitted_unicode_text();
     assert!(!fallback_emitted.contains('\n'));
-    assert_eq!(fallback_emitted, long_multiline.replace('\n', " "));
+    assert_eq!(fallback_emitted, long_multiline.replace("\n\n", " "));
+}
+
+#[test]
+fn guarded_clipboard_stress_1000_cycles_never_clobbers_never_reads_concealed_and_never_retries_after_paste()
+ {
+    let clock = FakeClock::new(0);
+    let initial = safe_target(0);
+    let injector = VoiceTextInjector::new(VoiceInjectorConfig {
+        clipboard: GuardedClipboardPolicy {
+            enabled: true,
+            max_backup_bytes: 2 * 1024 * 1024,
+            paste_settle_delay: Duration::from_millis(5),
+        },
+        ..VoiceInjectorConfig::default()
+    });
+
+    for cycle in 0..1_000usize {
+        let word_reset = Rc::new(WordResetSync::new());
+        let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
+        let targets = Rc::new(FakeTargetProvider::new(initial.clone()));
+        let rich_original = vec![
+            ClipboardItem {
+                format_id: "public.utf8-plain-text".to_string(),
+                bytes: format!("saved-text-{cycle}").into_bytes(),
+            },
+            ClipboardItem {
+                format_id: "public.rtf".to_string(),
+                bytes: b"{\\rtf1\\ansi bold}".to_vec(),
+            },
+            ClipboardItem {
+                format_id: "public.png".to_string(),
+                bytes: vec![0x89, 0x50, 0x4E, 0x47, (cycle & 0xFF) as u8],
+            },
+        ];
+        let payload = format!("Paragraph one cycle {cycle}\n\nParagraph two cycle {cycle}");
+
+        match cycle % 6 {
+            // Mode 0: Happy path PNG+RTF+UTF-8 preserved & restored after settle delay.
+            0 => {
+                let mut clip = FakeClipboard::with_items(rich_original.clone());
+                let mut waiter = FakeWaiter::new(&clock);
+                let mut rt = InjectionRuntime {
+                    clock: &clock,
+                    waiter: &mut waiter,
+                    targets: targets.as_ref(),
+                    sink: &mut sink,
+                    clipboard: &mut clip,
+                    word_reset: &word_reset,
+                };
+                let out = injector.inject(&initial, 0, &payload, &mut rt);
+                assert_eq!(
+                    out,
+                    InjectionOutcome::PasteTriggered {
+                        restore_status: ClipboardRestoreStatus::Restored,
+                    }
+                );
+                assert_eq!(waiter.waited_ms(), 5);
+                assert_eq!(clip.items, rich_original);
+                assert_eq!(sink.calls.len(), 1);
+            }
+            // Mode 1: External user/app copy arrives during settle delay -> RestoreSkipped, 0 clobber!
+            1 => {
+                let clip_rc = Rc::new(RefCell::new(FakeClipboard::with_items(rich_original)));
+                let clip_for_wait = Rc::clone(&clip_rc);
+                let new_copy = format!("external-copy-{cycle}").into_bytes();
+                let new_copy_expected = new_copy.clone();
+                let mut waiter = FakeWaiter::with_hook(&clock, move |_| {
+                    clip_for_wait
+                        .borrow_mut()
+                        .external_replace("public.utf8-plain-text", new_copy.clone());
+                });
+                let mut shared_clip = SharedFakeClipboard(Rc::clone(&clip_rc));
+                let mut rt = InjectionRuntime {
+                    clock: &clock,
+                    waiter: &mut waiter,
+                    targets: targets.as_ref(),
+                    sink: &mut sink,
+                    clipboard: &mut shared_clip,
+                    word_reset: &word_reset,
+                };
+                let out = injector.inject(&initial, 0, &payload, &mut rt);
+                assert_eq!(
+                    out,
+                    InjectionOutcome::PasteTriggered {
+                        restore_status: ClipboardRestoreStatus::RestoreSkipped,
+                    }
+                );
+                assert_eq!(
+                    clip_rc.borrow().items,
+                    vec![ClipboardItem {
+                        format_id: "public.utf8-plain-text".to_string(),
+                        bytes: new_copy_expected,
+                    }]
+                );
+                assert_eq!(sink.calls.len(), 1);
+            }
+            // Mode 2: Concealed / 1Password / KeePass clipboard -> 0 concealed reads, clean Direct fallback.
+            2 => {
+                let concealed_fmt = match (cycle / 6) % 4 {
+                    0 => "org.nspasteboard.ConcealedType",
+                    1 => "com.agilebits.onepassword",
+                    2 => "ExcludeClipboardContentFromMonitorProcessing",
+                    _ => "Clipboard Viewer Ignore",
+                };
+                let secret_items = vec![
+                    ClipboardItem {
+                        format_id: "public.utf8-plain-text".to_string(),
+                        bytes: b"super-secret-password".to_vec(),
+                    },
+                    ClipboardItem {
+                        format_id: concealed_fmt.to_string(),
+                        bytes: Vec::new(),
+                    },
+                ];
+                let mut clip = FakeClipboard::with_items(secret_items.clone());
+                let mut waiter = FakeWaiter::new(&clock);
+                let mut rt = InjectionRuntime {
+                    clock: &clock,
+                    waiter: &mut waiter,
+                    targets: targets.as_ref(),
+                    sink: &mut sink,
+                    clipboard: &mut clip,
+                    word_reset: &word_reset,
+                };
+                let out = injector.inject(&initial, 0, &payload, &mut rt);
+                assert!(matches!(
+                    out,
+                    InjectionOutcome::Ok {
+                        method: InjectionMethod::DirectUnicodeBatches,
+                        ..
+                    }
+                ));
+                assert_eq!(clip.concealed_payload_reads, 0);
+                assert_eq!(clip.write_calls, 0);
+                assert_eq!(clip.items, secret_items);
+                assert!(!sink.emitted_unicode_text().contains('\n'));
+            }
+            // Mode 3: `OpenClipboard` busy during backup -> clean Direct fallback, 0 clipboard writes.
+            3 => {
+                let mut clip = FakeClipboard::with_items(rich_original.clone());
+                clip.open_busy_on_backup = true;
+                let mut waiter = FakeWaiter::new(&clock);
+                let mut rt = InjectionRuntime {
+                    clock: &clock,
+                    waiter: &mut waiter,
+                    targets: targets.as_ref(),
+                    sink: &mut sink,
+                    clipboard: &mut clip,
+                    word_reset: &word_reset,
+                };
+                let out = injector.inject(&initial, 0, &payload, &mut rt);
+                assert!(matches!(
+                    out,
+                    InjectionOutcome::Ok {
+                        method: InjectionMethod::DirectUnicodeBatches,
+                        ..
+                    }
+                ));
+                assert_eq!(clip.write_calls, 0);
+                assert_eq!(clip.items, rich_original);
+            }
+            // Mode 4: `trigger_paste` fails -> PasteIndeterminate, MUST NEVER retry Direct Unicode!
+            4 => {
+                let mut clip = FakeClipboard::with_items(rich_original.clone());
+                sink.fail_paste = true;
+                let mut waiter = FakeWaiter::new(&clock);
+                let mut rt = InjectionRuntime {
+                    clock: &clock,
+                    waiter: &mut waiter,
+                    targets: targets.as_ref(),
+                    sink: &mut sink,
+                    clipboard: &mut clip,
+                    word_reset: &word_reset,
+                };
+                let out = injector.inject(&initial, 0, &payload, &mut rt);
+                assert_eq!(
+                    out,
+                    InjectionOutcome::PasteIndeterminate {
+                        restore_status: ClipboardRestoreStatus::Restored,
+                    }
+                );
+                // Strictly 1 Paste attempt, 0 Direct Unicode batches!
+                assert_eq!(sink.calls.len(), 1);
+                assert!(sink.emitted_unicode_text().is_empty());
+                assert_eq!(clip.items, rich_original);
+            }
+            // Mode 5: Focus switches during paste settle window -> PasteIndeterminate, restored, 0 Direct retry!
+            _ => {
+                let mut clip = FakeClipboard::with_items(rich_original.clone());
+                let t_for_paste = Rc::clone(&targets);
+                sink.set_on_paste(move || {
+                    t_for_paste.update_snapshot(|s| {
+                        s.window.as_mut().unwrap().window_id = 77_777;
+                    });
+                });
+                let mut waiter = FakeWaiter::new(&clock);
+                let mut rt = InjectionRuntime {
+                    clock: &clock,
+                    waiter: &mut waiter,
+                    targets: targets.as_ref(),
+                    sink: &mut sink,
+                    clipboard: &mut clip,
+                    word_reset: &word_reset,
+                };
+                let out = injector.inject(&initial, 0, &payload, &mut rt);
+                assert_eq!(
+                    out,
+                    InjectionOutcome::PasteIndeterminate {
+                        restore_status: ClipboardRestoreStatus::Restored,
+                    }
+                );
+                assert_eq!(sink.calls.len(), 1);
+                assert!(sink.emitted_unicode_text().is_empty());
+                assert_eq!(clip.items, rich_original);
+            }
+        }
+    }
+}
+
+#[test]
+fn sf04_pre_paste_recheck_aborts_and_restores_when_paste_permission_or_terminal_flips_mid_tx() {
+    use seamora_host_policy::clipboard::ClipboardDeclineReason;
+
+    struct MidWriteRevokingClipboard {
+        inner: FakeClipboard,
+        targets: Rc<FakeTargetProvider>,
+        flip_to_terminal: bool,
+        fail_rolled_back: bool,
+    }
+
+    impl ClipboardBackend for MidWriteRevokingClipboard {
+        fn current_version(&self) -> Result<ClipboardVersion, ClipboardWriteError> {
+            self.inner.current_version()
+        }
+
+        fn backup_all_formats(
+            &self,
+            max_total_bytes: usize,
+        ) -> Result<ClipboardSnapshot, ClipboardBackupError> {
+            self.inner.backup_all_formats(max_total_bytes)
+        }
+
+        fn write_plain_text_if_version(
+            &mut self,
+            expected_version: ClipboardVersion,
+            text: &str,
+        ) -> Result<ClipboardVersion, ClipboardWriteError> {
+            self.inner
+                .write_plain_text_if_version(expected_version, text)
+        }
+
+        fn write_transaction_with_rollback(
+            &mut self,
+            expected_version: ClipboardVersion,
+            text: &str,
+            tx_marker: &str,
+            _rollback_snapshot: &ClipboardSnapshot,
+        ) -> Result<ClipboardTransaction, ClipboardWriteError> {
+            if self.fail_rolled_back {
+                return Err(ClipboardWriteError::WriteFailedRolledBack);
+            }
+            let tx = self
+                .inner
+                .write_transaction_if_version(expected_version, text, tx_marker)?;
+            // Simulate dynamic policy disable or embedded terminal focus flip AFTER clipboard write
+            // and BEFORE `trigger_paste` runs (`SF-04`).
+            let to_term = self.flip_to_terminal;
+            self.targets.update_snapshot(|s| {
+                if to_term {
+                    s.focus.as_mut().unwrap().is_terminal = true;
+                } else {
+                    s.app.clipboard_paste_allowed = false;
+                }
+            });
+            Ok(tx)
+        }
+
+        fn verify_transaction(
+            &self,
+            tx: &ClipboardTransaction,
+        ) -> Result<bool, ClipboardWriteError> {
+            self.inner.verify_transaction(tx)
+        }
+
+        fn restore_if_version(
+            &mut self,
+            expected_version: ClipboardVersion,
+            snapshot: &ClipboardSnapshot,
+        ) -> ClipboardRestoreStatus {
+            self.inner.restore_if_version(expected_version, snapshot)
+        }
+    }
+
+    let clock = FakeClock::new(0);
+    let injector = VoiceTextInjector::new(VoiceInjectorConfig {
+        clipboard: GuardedClipboardPolicy {
+            enabled: true,
+            max_backup_bytes: 1024 * 1024,
+            paste_settle_delay: Duration::ZERO,
+        },
+        ..VoiceInjectorConfig::default()
+    });
+    let original = vec![ClipboardItem {
+        format_id: "public.utf8-plain-text".to_string(),
+        bytes: b"keep-me-safe".to_vec(),
+    }];
+
+    // 1. `clipboard_paste_allowed` dynamically revoked mid-transaction -> aborts BEFORE
+    //    `trigger_paste`, restores original clipboard, holds transcript (`DisallowedByTarget`).
+    for flip_to_terminal in [false, true] {
+        let initial = safe_target(0);
+        let targets = Rc::new(FakeTargetProvider::new(initial.clone()));
+        let word_reset = Rc::new(WordResetSync::new());
+        let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
+        let mut clip = MidWriteRevokingClipboard {
+            inner: FakeClipboard::with_items(original.clone()),
+            targets: Rc::clone(&targets),
+            flip_to_terminal,
+            fail_rolled_back: false,
+        };
+        let mut waiter = FakeWaiter::new(&clock);
+        let mut rt = InjectionRuntime {
+            clock: &clock,
+            waiter: &mut waiter,
+            targets: targets.as_ref(),
+            sink: &mut sink,
+            clipboard: &mut clip,
+            word_reset: &word_reset,
+        };
+        let out = injector.inject(&initial, 0, "para 1\n\npara 2", &mut rt);
+        assert_eq!(
+            out,
+            InjectionOutcome::Held(HoldReason::ClipboardNotPreservable(
+                ClipboardDeclineReason::DisallowedByTarget
+            ))
+        );
+        assert!(sink.calls.is_empty(), "trigger_paste must NEVER run");
+        assert_eq!(clip.inner.items, original, "clipboard must be restored");
+    }
+
+    // 2. Post-clear write failure with atomic rollback (`WriteFailedRolledBack`) surfaces
+    //    `ClipboardDeclineReason::WriteFailedRolledBack` when Direct Unicode is disallowed.
+    let mut no_direct = safe_target(0);
+    no_direct.app.unicode_direct_allowed = false;
+    let targets = Rc::new(FakeTargetProvider::new(no_direct.clone()));
+    let word_reset = Rc::new(WordResetSync::new());
+    let mut sink = FakeVoiceTextSink::new(Rc::clone(&word_reset));
+    let mut clip = MidWriteRevokingClipboard {
+        inner: FakeClipboard::with_items(original.clone()),
+        targets: Rc::clone(&targets),
+        flip_to_terminal: false,
+        fail_rolled_back: true,
+    };
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: targets.as_ref(),
+        sink: &mut sink,
+        clipboard: &mut clip,
+        word_reset: &word_reset,
+    };
+    let out = injector.inject(&no_direct, 0, "para 1\n\npara 2", &mut rt);
+    assert_eq!(
+        out,
+        InjectionOutcome::Held(HoldReason::ClipboardNotPreservable(
+            ClipboardDeclineReason::WriteFailedRolledBack
+        ))
+    );
+    assert!(sink.calls.is_empty());
+    assert_eq!(clip.inner.items, original);
 }

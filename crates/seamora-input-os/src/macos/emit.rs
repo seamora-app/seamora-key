@@ -15,6 +15,12 @@ use seamora_host_policy::inject::{TextSinkError, VoiceTextSink};
 /// macOS `CGEventKeyboardSetUnicodeString` hard limit is 20 UTF-16 code units per event.
 pub const MAX_UTF16_UNITS_PER_BATCH: usize = 20;
 
+/// ANSI virtual keycode for Left Command (`kVK_Command`).
+pub const KEYCODE_COMMAND: u16 = 0x37;
+
+/// ANSI virtual keycode for `'V'` (`kVK_ANSI_V`).
+pub const KEYCODE_ANSI_V: u16 = 0x09;
+
 const BATCH_PACING: Duration = Duration::from_millis(2);
 
 /// Neutral ANSI letter keycodes (A, B, V, C, M, N) avoiding Option dead-key slots so synthetic
@@ -105,9 +111,55 @@ impl VoiceTextSink for MacTextSink {
         Ok(())
     }
 
-    fn trigger_paste(&mut self, _marker: u64) -> Result<(), TextSinkError> {
-        Err(TextSinkError::PasteTriggerFailed)
+    fn trigger_paste(&mut self, marker: u64) -> Result<(), TextSinkError> {
+        let source = self.ensure_source()?;
+        let [cmd_down, v_down, v_up, cmd_up] = build_paste_events_with_source(source, marker)?;
+
+        if let Some(last) = self.last_emit {
+            let elapsed = last.elapsed();
+            if elapsed < BATCH_PACING {
+                thread::sleep(BATCH_PACING - elapsed);
+            }
+        }
+
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&cmd_down));
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&v_down));
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&v_up));
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&cmd_up));
+        self.last_emit = Some(Instant::now());
+        Ok(())
     }
+}
+
+/// Construct the 4 marked `Cmd+V` `CGEvent`s (`Cmd down`, `V down`, `V up`, `Cmd up`) without
+/// posting them (used by [`MacTextSink::trigger_paste`] and unit tests).
+pub fn build_paste_events(marker: u64) -> Result<[CFRetained<CGEvent>; 4], TextSinkError> {
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .ok_or(TextSinkError::PasteTriggerFailed)?;
+    build_paste_events_with_source(&source, marker)
+}
+
+fn build_paste_events_with_source(
+    source: &CGEventSource,
+    marker: u64,
+) -> Result<[CFRetained<CGEvent>; 4], TextSinkError> {
+    let make = |keycode: u16, key_down: bool, flags: CGEventFlags| {
+        let ev = CGEvent::new_keyboard_event(Some(source), keycode, key_down)
+            .ok_or(TextSinkError::PasteTriggerFailed)?;
+        CGEvent::set_flags(Some(&ev), flags);
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::EventSourceUserData,
+            marker as i64,
+        );
+        Ok(ev)
+    };
+
+    let cmd_down = make(KEYCODE_COMMAND, true, CGEventFlags::MaskCommand)?;
+    let v_down = make(KEYCODE_ANSI_V, true, CGEventFlags::MaskCommand)?;
+    let v_up = make(KEYCODE_ANSI_V, false, CGEventFlags::MaskCommand)?;
+    let cmd_up = make(KEYCODE_COMMAND, false, CGEventFlags::empty())?;
+    Ok([cmd_down, v_down, v_up, cmd_up])
 }
 
 fn choose_carrier_keycode() -> u16 {

@@ -151,14 +151,9 @@ pub struct MacOsAppSwitch {
     pub secure_input_blocker: Option<SecureInputInfo>,
 }
 
-/// Global counter bumped immediately when macOS posts `NSWorkspaceDidActivateApplicationNotification`
-/// so background event-tap target continuity checks notice app switches without waiting for the
-/// next full UI refresh cycle.
-static WORKSPACE_ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
-
 /// Notify the macOS context layer immediately upon `NSWorkspaceDidActivateApplicationNotification`.
 pub fn note_workspace_app_activated() {
-    WORKSPACE_ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    seamora_input_os::macos::capture::note_workspace_app_activated();
 }
 
 /// Snapshot of macOS destination identity used to verify that frontmost app, Secure Event Input,
@@ -384,6 +379,32 @@ impl MacOsContextCache {
         true
     }
 
+    /// Non-blocking snapshot of the current frontmost bundle ID for `dev-keylog` diagnostics only.
+    #[cfg(feature = "dev-keylog")]
+    pub fn dev_frontmost_app_id_nonblocking(&self) -> String {
+        self.frontmost_app_id
+            .try_read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    /// Classify why `is_target_allowed` rejected an event without logging any keystroke content.
+    #[cfg(feature = "dev-keylog")]
+    pub fn dev_bypass_reason(&self) -> &'static str {
+        if self.is_own_app.load(Ordering::Acquire) {
+            "own_app"
+        } else if self.is_excluded_app.load(Ordering::Acquire) {
+            "excluded_app"
+        } else if self.last_secure_input.load(Ordering::Acquire) {
+            "secure_input"
+        } else if !self.latin_input_source.load(Ordering::Acquire) {
+            "non_latin_source"
+        } else {
+            "ok"
+        }
+    }
+
     /// Capture current destination identity (frontmost PID, Secure Event Input epoch, and
     /// activation generations) for continuity verification across clipboard staging.
     pub fn target_identity(&self) -> MacTargetIdentity {
@@ -392,7 +413,8 @@ impl MacOsContextCache {
             frontmost_pid: self.frontmost_pid.load(Ordering::Acquire),
             secure_input_epoch: self.secure_input_epoch.load(Ordering::Acquire),
             activation_gen: self.activation_gen.load(Ordering::Acquire),
-            workspace_activation_epoch: WORKSPACE_ACTIVATION_EPOCH.load(Ordering::Acquire),
+            workspace_activation_epoch:
+                seamora_input_os::macos::capture::workspace_activation_epoch(),
         }
     }
 

@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use seamora_input_os::instance::InstanceLock;
+use seamora_input_os::instance::{
+    HotkeyLeaseError, InstanceLock, VoiceHotkeyLease, sanitize_hotkey_lease_name,
+};
 use seamora_input_os::main_loop::run_main_loop;
 
 #[test]
@@ -122,4 +124,90 @@ mod macos_tests {
         fs::set_permissions(&bad_dir.0, fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(InstanceLock::acquire_in_dir(&bad_dir.0, "host").is_err());
     }
+}
+
+#[test]
+fn voice_hotkey_lease_detects_conflict_releases_on_drop_and_allows_distinct_hotkeys() {
+    assert_eq!(
+        sanitize_hotkey_lease_name("ctrl+alt+space"),
+        Ok("ctrl-alt-space".to_string())
+    );
+    assert_eq!(
+        sanitize_hotkey_lease_name("Right_Alt"),
+        Ok("right_alt".to_string())
+    );
+    for bad in [
+        "",
+        ".",
+        "..",
+        "+space",
+        "ctrl+",
+        "ctrl++space",
+        "a/b",
+        "a b",
+    ] {
+        assert_eq!(
+            VoiceHotkeyLease::try_acquire(bad).unwrap_err(),
+            HotkeyLeaseError::InvalidHotkey,
+            "expected InvalidHotkey for {bad:?}"
+        );
+    }
+
+    let hk_a = format!("ctrl+shift+f19+pid{}", std::process::id());
+    let hk_b = format!("ctrl+alt+f20+pid{}", std::process::id());
+
+    // 1. Acquire hk_a; second acquire on hk_a MUST return Conflict.
+    let lease_a1 = VoiceHotkeyLease::try_acquire(&hk_a).expect("first lease acquire");
+    assert!(lease_a1.lease_key().starts_with("ctrl-shift-f19-pid"));
+
+    let conflict = VoiceHotkeyLease::try_acquire(&hk_a).unwrap_err();
+    assert_eq!(conflict, HotkeyLeaseError::Conflict);
+
+    // 2. Distinct hotkey hk_b acquires simultaneously without conflict.
+    let lease_b = VoiceHotkeyLease::try_acquire(&hk_b).expect("distinct hotkey lease acquire");
+    assert!(lease_b.lease_key().starts_with("ctrl-alt-f20-pid"));
+
+    // 3. Dropping lease_a1 immediately frees hk_a for re-acquisition.
+    drop(lease_a1);
+    let lease_a2 = VoiceHotkeyLease::try_acquire(&hk_a).expect("re-acquire after drop");
+    drop(lease_a2);
+    drop(lease_b);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_voice_hotkey_lease_enforces_0700_0600_and_rejects_symlinks() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = std::env::temp_dir().join(format!("smk-hk-lease-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let l1 = VoiceHotkeyLease::try_acquire_in_dir(&dir, "ctrl+alt+space").expect("acquire l1");
+    assert_eq!(
+        VoiceHotkeyLease::try_acquire_in_dir(&dir, "ctrl+alt+space").unwrap_err(),
+        HotkeyLeaseError::Conflict
+    );
+
+    let dir_mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    let file_mode = fs::symlink_metadata(dir.join("ctrl-alt-space.lease"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600);
+
+    let real = dir.join("target.txt");
+    fs::write(&real, b"").unwrap();
+    symlink(&real, dir.join("right_alt.lease")).unwrap();
+    assert!(matches!(
+        VoiceHotkeyLease::try_acquire_in_dir(&dir, "right_alt"),
+        Err(HotkeyLeaseError::Io(_))
+    ));
+
+    drop(l1);
+    let _l2 = VoiceHotkeyLease::try_acquire_in_dir(&dir, "ctrl+alt+space")
+        .expect("re-acquire after drop");
+    let _ = fs::remove_dir_all(&dir);
 }

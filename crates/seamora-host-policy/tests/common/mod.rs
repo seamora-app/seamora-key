@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use seamora_host_policy::clipboard::{
     ClipboardBackend, ClipboardBackupError, ClipboardItem, ClipboardRestoreStatus,
-    ClipboardSnapshot, ClipboardVersion, ClipboardWriteError,
+    ClipboardSnapshot, ClipboardTransaction, ClipboardVersion, ClipboardWriteError,
+    TRANSACTION_MARKER_FORMAT_MACOS, is_concealed_or_excluded_clipboard_format,
+    is_unpreservable_clipboard_format_name,
 };
 use seamora_host_policy::hotkey::ModifierState;
 use seamora_host_policy::inject::{TextSinkError, VoiceTextSink, Waiter};
@@ -243,29 +245,38 @@ impl VoiceTextSink for FakeVoiceTextSink {
 
 pub struct FakeClipboard {
     pub version: ClipboardVersion,
+    pub tx_marker: Option<String>,
     pub items: Vec<ClipboardItem>,
     pub has_unpreservable_format: bool,
+    pub open_busy_on_backup: bool,
+    pub open_busy_on_restore: bool,
     pub bump_version_before_next_write: bool,
     pub fail_write: bool,
     pub write_calls: usize,
     pub restore_calls: usize,
+    pub concealed_payload_reads: usize,
 }
 
 impl FakeClipboard {
     pub fn with_items(items: Vec<ClipboardItem>) -> Self {
         Self {
             version: ClipboardVersion(10),
+            tx_marker: None,
             items,
             has_unpreservable_format: false,
+            open_busy_on_backup: false,
+            open_busy_on_restore: false,
             bump_version_before_next_write: false,
             fail_write: false,
             write_calls: 0,
             restore_calls: 0,
+            concealed_payload_reads: 0,
         }
     }
 
     pub fn external_replace(&mut self, format_id: &str, bytes: Vec<u8>) {
         self.version = ClipboardVersion(self.version.0 + 1);
+        self.tx_marker = None;
         self.items = vec![ClipboardItem {
             format_id: format_id.to_string(),
             bytes,
@@ -282,8 +293,20 @@ impl ClipboardBackend for FakeClipboard {
         &self,
         max_total_bytes: usize,
     ) -> Result<ClipboardSnapshot, ClipboardBackupError> {
+        if self.open_busy_on_backup {
+            return Err(ClipboardBackupError::ReadFailed);
+        }
         if self.has_unpreservable_format {
             return Err(ClipboardBackupError::UnpreservableFormat);
+        }
+        // Pass 1: check format names BEFORE reading any payload bytes.
+        for item in &self.items {
+            if is_concealed_or_excluded_clipboard_format(&item.format_id) {
+                return Err(ClipboardBackupError::ConcealedFormat);
+            }
+            if is_unpreservable_clipboard_format_name(&item.format_id) {
+                return Err(ClipboardBackupError::UnpreservableFormat);
+            }
         }
         let total: usize = self.items.iter().map(|i| i.bytes.len()).sum();
         if total > max_total_bytes {
@@ -303,6 +326,7 @@ impl ClipboardBackend for FakeClipboard {
         if self.bump_version_before_next_write {
             self.bump_version_before_next_write = false;
             self.version = ClipboardVersion(self.version.0 + 1);
+            self.tx_marker = None;
         }
         if self.version != expected_version {
             return Err(ClipboardWriteError::VersionChanged);
@@ -312,11 +336,34 @@ impl ClipboardBackend for FakeClipboard {
         }
         self.write_calls += 1;
         self.version = ClipboardVersion(self.version.0 + 1);
+        self.tx_marker = None;
         self.items = vec![ClipboardItem {
             format_id: "public.utf8-plain-text".to_string(),
             bytes: text.as_bytes().to_vec(),
         }];
         Ok(self.version)
+    }
+
+    fn write_transaction_if_version(
+        &mut self,
+        expected_version: ClipboardVersion,
+        text: &str,
+        tx_marker: &str,
+    ) -> Result<ClipboardTransaction, ClipboardWriteError> {
+        let ver = self.write_plain_text_if_version(expected_version, text)?;
+        self.tx_marker = Some(tx_marker.to_owned());
+        self.items.push(ClipboardItem {
+            format_id: TRANSACTION_MARKER_FORMAT_MACOS.to_string(),
+            bytes: tx_marker.as_bytes().to_vec(),
+        });
+        Ok(ClipboardTransaction {
+            version: ver,
+            marker: tx_marker.to_owned(),
+        })
+    }
+
+    fn verify_transaction(&self, tx: &ClipboardTransaction) -> Result<bool, ClipboardWriteError> {
+        Ok(self.version == tx.version && self.tx_marker.as_deref() == Some(tx.marker.as_str()))
     }
 
     fn restore_if_version(
@@ -325,10 +372,14 @@ impl ClipboardBackend for FakeClipboard {
         snapshot: &ClipboardSnapshot,
     ) -> ClipboardRestoreStatus {
         self.restore_calls += 1;
+        if self.open_busy_on_restore {
+            return ClipboardRestoreStatus::RestoreFailed;
+        }
         if self.version != expected_version {
-            return ClipboardRestoreStatus::SkippedExternalChange;
+            return ClipboardRestoreStatus::RestoreSkipped;
         }
         self.version = ClipboardVersion(self.version.0 + 1);
+        self.tx_marker = None;
         self.items = snapshot.items.clone();
         ClipboardRestoreStatus::Restored
     }

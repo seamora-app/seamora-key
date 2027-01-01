@@ -7,22 +7,25 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2::{AnyThread, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeString,
-    NSPasteboardWriting, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
-    NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
+    NSPasteboardWriting,
 };
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
-    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use objc2_foundation::{NSArray, NSData, NSNotification, NSObject, NSString};
+use objc2_foundation::{NSArray, NSData, NSString};
 use seamora_core::settings::SettingsStore;
 use seamora_core::viet::Edit;
 use seamora_input_os::hook_port::VoiceHookPort;
-use seamora_input_os::macos::capture::native_key_event;
+use seamora_input_os::macos::capture::{
+    dispatch_macos_voice_key_event, dispatch_macos_voice_pointer_event, macos_voice_event_mask,
+    recover_macos_tap_disabled, register_app_activate_callback as register_shared_app_activate,
+    register_wake_log_callback, register_wake_observers_on_main_thread as register_shared_wake,
+    take_wake_pending, verify_macos_tap_alive,
+};
 use seamora_input_os::{MarkedEventDisposition, VoiceResetSignal, classify_macos_hook_event};
 
 use crate::clipboard_chain::{
@@ -30,8 +33,10 @@ use crate::clipboard_chain::{
     RecoveryOwnership, StagePayload, TypingClipboardOps,
 };
 use crate::hook::processor::{HookAction, HookProcessor, KeyInput, LogicalKey, TrailingAction};
+#[cfg(feature = "dev-keylog")]
+use crate::logger::log_dev_typing;
 use crate::logger::log_hook;
-use crate::macos::context::{MacOsContextCache, note_workspace_app_activated};
+use crate::macos::context::MacOsContextCache;
 use crate::macos::keymap::{
     self, FLAG_ALPHA_SHIFT, FLAG_ALTERNATE, FLAG_COMMAND, FLAG_CONTROL, FLAG_SHIFT, KVK_ANSI_V,
     KVK_DELETE, KVK_RETURN, KVK_TAB, NX_DEVICELALTKEYMASK, NX_DEVICELCMDKEYMASK,
@@ -822,70 +827,17 @@ fn post_cmd_v(proxy: CGEventTapProxy, source: Option<&CGEventSource>) -> bool {
     true
 }
 
-static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
-static WAKE_OBSERVERS_REGISTERED: AtomicBool = AtomicBool::new(false);
-static APP_ACTIVATE_CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
-
 /// Register a callback invoked immediately when macOS activates another application.
 pub fn register_app_activate_callback(cb: Arc<dyn Fn() + Send + Sync>) {
-    let _ = APP_ACTIVATE_CALLBACK.set(cb);
+    register_shared_app_activate(cb);
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "SeamoraWakeObserver"]
-    #[ivars = ()]
-    struct WakeObserver;
-
-    impl WakeObserver {
-        #[unsafe(method(onSystemWake:))]
-        fn on_system_wake(&self, _notification: &NSNotification) {
-            WAKE_PENDING.store(true, Ordering::Release);
-            log_hook("macOS NSWorkspace wake/session-active notification received.");
-        }
-
-        #[unsafe(method(onAppActivate:))]
-        fn on_app_activate(&self, _notification: &NSNotification) {
-            note_workspace_app_activated();
-            if let Some(cb) = APP_ACTIVATE_CALLBACK.get() {
-                cb();
-            }
-        }
-    }
-);
-
 /// Register macOS `NSWorkspaceDidWakeNotification`, `NSWorkspaceSessionDidBecomeActiveNotification`,
-/// and `NSWorkspaceDidActivateApplicationNotification` observers on the main thread so the event
-/// tap immediately resyncs modifiers after Sleep/Wake and refreshes per-app context immediately on
-/// application switches.
+/// and `NSWorkspaceDidActivateApplicationNotification` observers on the main thread via the single
+/// shared observer in `seamora-input-os` used by both CakCak Pro and Syllakey.
 pub fn register_wake_observers_on_main_thread() {
-    if WAKE_OBSERVERS_REGISTERED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let observer: Retained<WakeObserver> = unsafe { msg_send![WakeObserver::alloc(), init] };
-    let nc = NSWorkspace::sharedWorkspace().notificationCenter();
-    unsafe {
-        nc.addObserver_selector_name_object(
-            &observer,
-            sel!(onSystemWake:),
-            Some(NSWorkspaceDidWakeNotification),
-            None,
-        );
-        nc.addObserver_selector_name_object(
-            &observer,
-            sel!(onSystemWake:),
-            Some(NSWorkspaceSessionDidBecomeActiveNotification),
-            None,
-        );
-        nc.addObserver_selector_name_object(
-            &observer,
-            sel!(onAppActivate:),
-            Some(NSWorkspaceDidActivateApplicationNotification),
-            None,
-        );
-    }
-    // Intentionally kept alive for the lifetime of the background daemon.
-    std::mem::forget(observer);
+    register_wake_log_callback(Arc::new(|msg| log_hook(msg)));
+    register_shared_wake();
 }
 
 struct SendableRunLoop(CFRetained<CFRunLoop>);
@@ -908,6 +860,10 @@ struct TapContext {
     /// Bitmask of physical keycodes (`< 128`) currently observed as held down by the tap.
     held_keys: u128,
     started_at: Instant,
+    #[cfg(feature = "dev-keylog")]
+    dev_seq: u64,
+    #[cfg(feature = "dev-keylog")]
+    dev_last_us: u64,
 }
 
 struct CapsDelaySyncState {
@@ -1017,7 +973,7 @@ impl MacOsInputHook {
     /// Verify the `CGEventTap` is still enabled and resync modifiers after macOS Sleep/Wake or
     /// session unlock, recreating the tap cleanly if macOS revoked the Mach port (P1.3).
     pub fn verify_tap_alive(&self) {
-        let woke = WAKE_PENDING.swap(false, Ordering::AcqRel);
+        let woke = take_wake_pending();
         if woke {
             self.resync_requested.store(true, Ordering::Release);
         }
@@ -1068,34 +1024,21 @@ impl MacOsInputHook {
             .and_then(|guard| guard.as_ref().map(|p| p.0.clone()));
         let mut need_recreate = false;
         if let Some(ref port) = tap_port {
-            let was_enabled = if woke && self.voice.is_none() {
-                true
-            } else {
-                CGEvent::tap_is_enabled(port)
-            };
-            if woke || !was_enabled {
-                if !was_enabled && let Some(voice) = self.voice.as_deref() {
-                    self.health.report(voice, false);
-                }
-                CGEvent::tap_enable(port, true);
+            let outcome = verify_macos_tap_alive(
+                port,
+                woke,
+                self.voice.as_deref(),
+                self.health.shared(),
+                || log_hook("Recovered from panic inside VoiceHookPort::on_hook_health."),
+            );
+            if outcome.woke || !outcome.was_enabled {
                 self.resync_requested.store(true, Ordering::Release);
-                if !CGEvent::tap_is_enabled(port) {
-                    if let Some(voice) = self.voice.as_deref() {
-                        self.health.report(voice, false);
-                    }
+                if outcome.need_recreate {
                     need_recreate = true;
+                } else if outcome.woke {
+                    log_hook("CGEventTap verified & modifiers resynced after Sleep/Wake.");
                 } else {
-                    if let Some(voice) = self.voice.as_deref() {
-                        if woke {
-                            self.health.reset();
-                        }
-                        self.health.report(voice, true);
-                    }
-                    if woke {
-                        log_hook("CGEventTap verified & modifiers resynced after Sleep/Wake.");
-                    } else {
-                        log_hook("CGEventTap re-enabled after sleep/wake health check.");
-                    }
+                    log_hook("CGEventTap re-enabled after sleep/wake health check.");
                 }
             }
         }
@@ -1185,13 +1128,7 @@ fn run_tap_thread(
         sink(HookEvent::PermissionChanged(PermissionStatus::Granted));
     }
 
-    let mask: CGEventMask = (1u64 << CGEventType::KeyDown.0)
-        | (1u64 << CGEventType::KeyUp.0)
-        | (1u64 << CGEventType::FlagsChanged.0)
-        | (1u64 << CGEventType::LeftMouseDown.0)
-        | (1u64 << CGEventType::RightMouseDown.0)
-        | (1u64 << CGEventType::OtherMouseDown.0)
-        | (1u64 << CGEventType::ScrollWheel.0);
+    let mask = macos_voice_event_mask();
 
     let event_source = CGEventSource::new(CGEventSourceStateID::Private);
     let private_source_state_id = event_source
@@ -1215,6 +1152,10 @@ fn run_tap_thread(
         private_source_state_id,
         held_keys: 0,
         started_at: Instant::now(),
+        #[cfg(feature = "dev-keylog")]
+        dev_seq: 0,
+        #[cfg(feature = "dev-keylog")]
+        dev_last_us: 0,
     });
 
     let ctx_ptr: *mut c_void = (&mut *ctx as *mut TapContext).cast();
@@ -1292,6 +1233,11 @@ fn run_tap_thread(
         *run_loop_slot.lock().unwrap() = Some(SendableRunLoop(rl.clone()));
         sink(HookEvent::PermissionChanged(PermissionStatus::Granted));
         log_hook("macOS CGEventTap started.");
+        #[cfg(feature = "dev-keylog")]
+        {
+            log_hook("DEV-KEYLOG enabled; writing typing trace to dev-typing.log.");
+            log_dev_typing("TAP_STARTED macOS CGEventTap active");
+        }
 
         if !stop.load(Ordering::SeqCst) {
             if let Some(voice) = ctx.voice.as_deref() {
@@ -1347,23 +1293,25 @@ unsafe extern "C-unwind" fn tap_callback(
         if event_type == CGEventType::TapDisabledByTimeout
             || event_type == CGEventType::TapDisabledByUserInput
         {
-            if let Some(voice) = ctx.voice.as_deref() {
-                ctx.health.report(voice, false);
-            }
-            if let Some(port) = &ctx.tap_port {
-                CGEvent::tap_enable(port, true);
-            }
             ctx.held_keys = 0;
             if let Some(worker) = mac_capslock_worker() {
                 worker.clear_suppression();
             }
             ctx.processor.resync_modifiers(&[]);
-            if let Some(voice) = ctx.voice.as_deref()
-                && ctx.tap_port.as_deref().is_some_and(CGEvent::tap_is_enabled)
-            {
-                ctx.health.report(voice, true);
-            }
+            let _ = recover_macos_tap_disabled(
+                ctx.tap_port.as_deref(),
+                ctx.voice.as_deref(),
+                ctx.health.shared(),
+                || log_hook("Recovered from panic inside VoiceHookPort::on_hook_health."),
+            );
             log_hook(format!("CGEventTap re-enabled after {:?}.", event_type));
+            #[cfg(feature = "dev-keylog")]
+            {
+                let (seq, t_ms, dt_ms) = dev_next_timing(ctx);
+                log_dev_typing(format!(
+                    "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) TAP_DISABLED kind={event_type:?}"
+                ));
+            }
             return event_ptr.as_ptr();
         }
 
@@ -1374,8 +1322,31 @@ unsafe extern "C-unwind" fn tap_callback(
         let source_state_id =
             CGEvent::integer_value_field(Some(event), CGEventField::EventSourceStateID);
         match classify_macos_hook_event(user_data, source_state_id, ctx.private_source_state_id) {
-            MarkedEventDisposition::PassThroughKeepWord => return event_ptr.as_ptr(),
+            MarkedEventDisposition::PassThroughKeepWord => {
+                #[cfg(feature = "dev-keylog")]
+                {
+                    let (seq, t_ms, dt_ms) = dev_next_timing(ctx);
+                    let vk = CGEvent::integer_value_field(
+                        Some(event),
+                        CGEventField::KeyboardEventKeycode,
+                    ) as u16;
+                    let hw_ms = dev_event_hw_ms(event);
+                    let uni = dev_event_unicode(event);
+                    log_dev_typing(format!(
+                        "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) hw={hw_ms:.2}ms SYNTH_SEEN kind=KeepWord type={event_type:?} vk=0x{vk:02x} uni={uni:?} ud=0x{user_data:x}"
+                    ));
+                }
+                return event_ptr.as_ptr();
+            }
             MarkedEventDisposition::PassThroughResetWord => {
+                #[cfg(feature = "dev-keylog")]
+                {
+                    let (seq, t_ms, dt_ms) = dev_next_timing(ctx);
+                    log_dev_typing(format!(
+                        "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) SYNTH_VOICE_RESET type={event_type:?} word_before={:?}",
+                        ctx.processor.dev_emitted_word()
+                    ));
+                }
                 ctx.processor.on_voice_event();
                 return event_ptr.as_ptr();
             }
@@ -1390,15 +1361,17 @@ unsafe extern "C-unwind" fn tap_callback(
                 | CGEventType::OtherMouseDown
                 | CGEventType::ScrollWheel
         ) {
+            #[cfg(feature = "dev-keylog")]
+            if !ctx.processor.dev_emitted_word().is_empty() {
+                let (seq, t_ms, dt_ms) = dev_next_timing(ctx);
+                log_dev_typing(format!(
+                    "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) MOUSE_RESET type={event_type:?} word_before={:?}",
+                    ctx.processor.dev_emitted_word()
+                ));
+            }
             ctx.processor.on_mouse_event();
             if let Some(voice) = ctx.voice.as_deref() {
-                let source_pid = CGEvent::integer_value_field(
-                    Some(event),
-                    CGEventField::EventSourceUnixProcessID,
-                );
-                if source_pid == 0 {
-                    voice.on_pointer();
-                }
+                dispatch_macos_voice_pointer_event(event, voice);
             }
             return event_ptr.as_ptr();
         }
@@ -1423,21 +1396,9 @@ unsafe extern "C-unwind" fn tap_callback(
             CGEvent::set_flags(Some(event), CGEventFlags(raw_flags));
         }
         if let Some(voice) = ctx.voice.as_deref() {
-            let source_pid =
-                CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID);
-            let autorepeat =
-                CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat)
-                    != 0;
-            let raw = native_key_event(
-                event_type == CGEventType::FlagsChanged,
-                event_type == CGEventType::KeyDown,
-                keycode,
-                raw_flags,
-                user_data,
-                source_pid,
-                autorepeat,
-            );
-            if apply_voice_decision(voice.on_key(raw), &mut ctx.processor) {
+            let decision =
+                dispatch_macos_voice_key_event(event, event_type, raw_flags, user_data, voice);
+            if apply_voice_decision(decision, &mut ctx.processor) {
                 return std::ptr::null_mut();
             }
         }
@@ -1466,6 +1427,20 @@ unsafe extern "C-unwind" fn tap_callback(
         let pid = ctx.app_ctx.frontmost_pid();
         let sec_epoch = ctx.app_ctx.secure_input_epoch();
         if pid != ctx.last_frontmost_pid || sec_epoch != ctx.last_secure_input_epoch {
+            #[cfg(feature = "dev-keylog")]
+            {
+                let (seq, t_ms, dt_ms) = dev_next_timing(ctx);
+                log_dev_typing(format!(
+                    "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) CONTEXT_RESET pid={}->{} sec_epoch={}->{} app={} mode={:?} word_before={:?}",
+                    ctx.last_frontmost_pid,
+                    pid,
+                    ctx.last_secure_input_epoch,
+                    sec_epoch,
+                    ctx.app_ctx.dev_frontmost_app_id_nonblocking(),
+                    ctx.app_ctx.delivery_mode(),
+                    ctx.processor.dev_emitted_word()
+                ));
+            }
             ctx.last_frontmost_pid = pid;
             ctx.last_secure_input_epoch = sec_epoch;
             ctx.held_keys = 0;
@@ -1593,6 +1568,37 @@ unsafe extern "C-unwind" fn tap_callback(
             opts.encoding
         };
 
+        #[cfg(feature = "dev-keylog")]
+        let dev_pre = {
+            let (seq, t_ms, dt_ms) = dev_next_timing(ctx);
+            let hw_ms = dev_event_hw_ms(event);
+            let app = ctx.app_ctx.dev_frontmost_app_id_nonblocking();
+            let mode = ctx.app_ctx.delivery_mode();
+            let autorepeat =
+                CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat)
+                    != 0;
+            if !target_allowed {
+                let reason = ctx.app_ctx.dev_bypass_reason();
+                log_dev_typing(format!(
+                    "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) hw={hw_ms:.2}ms BYPASS pid={pid} app={app} reason={reason} type={event_type:?}"
+                ));
+                None
+            } else {
+                Some((
+                    seq,
+                    t_ms,
+                    dt_ms,
+                    hw_ms,
+                    app,
+                    mode,
+                    autorepeat,
+                    dev_event_unicode(event),
+                    ctx.processor.dev_emitted_word().to_string(),
+                    ctx.processor.engine().word().to_string(),
+                ))
+            }
+        };
+
         let action = ctx.processor.handle_key_at_with_encoding(
             key_input,
             &opts,
@@ -1604,11 +1610,61 @@ unsafe extern "C-unwind" fn tap_callback(
         );
         let pending_esc_restored = ctx.processor.take_last_esc_restored();
 
+        #[cfg(feature = "dev-keylog")]
+        let dev_post = dev_pre.as_ref().map(|_| {
+            (
+                ctx.processor.dev_emitted_word().to_string(),
+                ctx.processor.engine().word().to_string(),
+                ctx.processor.engine().last_compose_rule(),
+            )
+        });
+
         match action {
-            HookAction::PassThrough => event_ptr.as_ptr(),
-            HookAction::Swallow => std::ptr::null_mut(),
+            HookAction::PassThrough => {
+                #[cfg(feature = "dev-keylog")]
+                if let (
+                    Some((seq, t_ms, dt_ms, hw_ms, app, mode, rep, raw_u, before_emit, before_eng)),
+                    Some((after_emit, after_eng, rule)),
+                ) = (dev_pre, dev_post)
+                {
+                    let kind = dev_event_kind(event_type);
+                    let flags = dev_format_flags(raw_flags);
+                    log_dev_typing(format!(
+                        "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) hw={hw_ms:.2}ms app={app} mode={mode:?} vn={} enc={effective_encoding:?} {kind} vk=0x{keycode:02x} key={logical:?} raw={raw_u:?} flags={flags} rep={} held=0x{:x} | emit:{before_emit:?}->{after_emit:?} eng:{before_eng:?}->{after_eng:?} rule={rule:?} | act=Pass",
+                        u8::from(opts.vietnamese),
+                        u8::from(rep),
+                        ctx.held_keys
+                    ));
+                }
+                event_ptr.as_ptr()
+            }
+            HookAction::Swallow => {
+                #[cfg(feature = "dev-keylog")]
+                if let (
+                    Some((seq, t_ms, dt_ms, hw_ms, app, mode, rep, raw_u, before_emit, before_eng)),
+                    Some((after_emit, after_eng, rule)),
+                ) = (dev_pre, dev_post)
+                {
+                    let kind = dev_event_kind(event_type);
+                    let flags = dev_format_flags(raw_flags);
+                    log_dev_typing(format!(
+                        "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) hw={hw_ms:.2}ms app={app} mode={mode:?} vn={} enc={effective_encoding:?} {kind} vk=0x{keycode:02x} key={logical:?} raw={raw_u:?} flags={flags} rep={} held=0x{:x} | emit:{before_emit:?}->{after_emit:?} eng:{before_eng:?}->{after_eng:?} rule={rule:?} | act=Swallow",
+                        u8::from(opts.vietnamese),
+                        u8::from(rep),
+                        ctx.held_keys
+                    ));
+                }
+                std::ptr::null_mut()
+            }
             HookAction::ToggleMode => {
                 let next = ctx.settings.toggle_mode();
+                #[cfg(feature = "dev-keylog")]
+                if let Some((seq, t_ms, dt_ms, hw_ms, app, mode, _, _, _, _)) = dev_pre {
+                    log_dev_typing(format!(
+                        "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) hw={hw_ms:.2}ms app={app} mode={mode:?} TOGGLE_MODE -> vn={}",
+                        u8::from(next.vietnamese)
+                    ));
+                }
                 if next.smart_switch
                     && let Some(app_id) = ctx.app_ctx.last_external_app_id()
                     && !ctx.settings.is_app_excluded(&app_id)
@@ -1621,6 +1677,15 @@ unsafe extern "C-unwind" fn tap_callback(
             HookAction::Inject { edit, trailing } => {
                 let initial_target = ctx.app_ctx.target_identity();
                 if !ctx.app_ctx.is_same_allowed_target(initial_target) {
+                    #[cfg(feature = "dev-keylog")]
+                    if let Some((seq, t_ms, dt_ms, hw_ms, app, mode, _, _, before_emit, _)) =
+                        dev_pre
+                    {
+                        log_dev_typing(format!(
+                            "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) hw={hw_ms:.2}ms app={app} mode={mode:?} INJECT_ABORT_TARGET_CHANGED vk=0x{keycode:02x} emit={before_emit:?} edit=(del={}, ins={:?})",
+                            edit.delete, edit.insert
+                        ));
+                    }
                     ctx.processor.cancel_consumed_key(keycode as u32);
                     return event_ptr.as_ptr();
                 }
@@ -1630,7 +1695,9 @@ unsafe extern "C-unwind" fn tap_callback(
                     (k < 128 && (held_mask & (1u128 << k)) != 0)
                         || CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, k)
                 });
-                match inject_edit(
+                #[cfg(feature = "dev-keylog")]
+                let inj_start = Instant::now();
+                let outcome = inject_edit(
                     proxy,
                     ctx.event_source.as_deref(),
                     &edit,
@@ -1639,7 +1706,25 @@ unsafe extern "C-unwind" fn tap_callback(
                     carrier_keycode,
                     opts.multiline_shift_enter,
                     || ctx.app_ctx.is_same_allowed_target(initial_target),
-                ) {
+                );
+                #[cfg(feature = "dev-keylog")]
+                if let (
+                    Some((seq, t_ms, dt_ms, hw_ms, app, _, rep, raw_u, before_emit, before_eng)),
+                    Some((after_emit, after_eng, rule)),
+                ) = (dev_pre, dev_post)
+                {
+                    let inj_ms = inj_start.elapsed().as_micros() as f64 / 1000.0;
+                    let kind = dev_event_kind(event_type);
+                    let flags = dev_format_flags(raw_flags);
+                    log_dev_typing(format!(
+                        "#{seq:05} {t_ms:.2}ms (+{dt_ms:.2}ms) hw={hw_ms:.2}ms app={app} mode={mode:?} vn={} enc={effective_encoding:?} {kind} vk=0x{keycode:02x} key={logical:?} raw={raw_u:?} flags={flags} rep={} held=0x{held_mask:x} | emit:{before_emit:?}->{after_emit:?} eng:{before_eng:?}->{after_eng:?} rule={rule:?} | act=Inject(del={}, ins={:?}, trail={trailing:?}) carrier=0x{carrier_keycode:02x} inj={inj_ms:.3}ms outcome={outcome:?}",
+                        u8::from(opts.vietnamese),
+                        u8::from(rep),
+                        edit.delete,
+                        edit.insert
+                    ));
+                }
+                match outcome {
                     MacInjectOutcome::Sent => {
                         if let Some(restored) = pending_esc_restored {
                             (ctx.sink)(HookEvent::EscRestoredWord(restored));
@@ -1667,6 +1752,77 @@ unsafe extern "C-unwind" fn tap_callback(
             event_ptr.as_ptr()
         }
     }
+}
+
+#[cfg(feature = "dev-keylog")]
+fn dev_next_timing(ctx: &mut TapContext) -> (u64, f64, f64) {
+    let now_us = ctx.started_at.elapsed().as_micros() as u64;
+    let dt_us = now_us.saturating_sub(ctx.dev_last_us);
+    ctx.dev_last_us = now_us;
+    ctx.dev_seq = ctx.dev_seq.wrapping_add(1);
+    (ctx.dev_seq, now_us as f64 / 1000.0, dt_us as f64 / 1000.0)
+}
+
+#[cfg(feature = "dev-keylog")]
+fn dev_event_hw_ms(event: &CGEvent) -> f64 {
+    CGEvent::timestamp(Some(event)) as f64 / 1_000_000.0
+}
+
+#[cfg(feature = "dev-keylog")]
+fn dev_event_kind(event_type: CGEventType) -> &'static str {
+    match event_type {
+        CGEventType::KeyDown => "DOWN",
+        CGEventType::KeyUp => "UP",
+        CGEventType::FlagsChanged => "MOD",
+        _ => "OTHER",
+    }
+}
+
+#[cfg(feature = "dev-keylog")]
+fn dev_format_flags(raw_flags: u64) -> String {
+    let mut s = String::with_capacity(5);
+    s.push(if (raw_flags & FLAG_SHIFT) != 0 {
+        'S'
+    } else {
+        '-'
+    });
+    s.push(if (raw_flags & FLAG_CONTROL) != 0 {
+        'C'
+    } else {
+        '-'
+    });
+    s.push(if (raw_flags & FLAG_ALTERNATE) != 0 {
+        'A'
+    } else {
+        '-'
+    });
+    s.push(if (raw_flags & FLAG_COMMAND) != 0 {
+        'M'
+    } else {
+        '-'
+    });
+    s.push(if (raw_flags & FLAG_ALPHA_SHIFT) != 0 {
+        'L'
+    } else {
+        '-'
+    });
+    s
+}
+
+#[cfg(feature = "dev-keylog")]
+fn dev_event_unicode(event: &CGEvent) -> String {
+    let mut buf = [0u16; 8];
+    let mut actual = 0u64;
+    unsafe {
+        CGEvent::keyboard_get_unicode_string(
+            Some(event),
+            buf.len() as u64,
+            &mut actual,
+            buf.as_mut_ptr(),
+        );
+    }
+    let len = (actual as usize).min(buf.len());
+    String::from_utf16_lossy(&buf[..len])
 }
 
 fn post_key_event(
@@ -2016,6 +2172,7 @@ fn reconcile_stale_macos_modifiers(processor: &mut HookProcessor, raw_flags: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::context::note_workspace_app_activated;
     use crate::macos::keymap::{NX_DEVICELCMDKEYMASK, NX_DEVICELCTLKEYMASK};
 
     #[test]

@@ -4,9 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod dialog;
 pub mod hook_port;
+pub mod ime_policy;
 pub mod instance;
+pub mod layout_policy;
 pub mod main_loop;
 pub mod system_state;
+
+pub use instance::{HotkeyLeaseError, VoiceHotkeyLease};
 
 #[cfg(target_os = "macos")]
 pub mod macos;

@@ -1,8 +1,10 @@
 #![allow(unsafe_code)]
 
 pub mod capture;
+pub mod clipboard;
 pub mod emit;
 pub mod keymap;
+pub mod layout;
 pub mod password_probe;
 pub mod system;
 pub mod target;
@@ -19,6 +21,7 @@ pub use crate::{
     WINDOWS_ES_PASSWORD as ES_PASSWORD, is_classic_edit_class, is_classic_password_style,
     is_password_capable_edit_class, is_password_capable_edit_style,
 };
+pub use layout::{WindowsLayoutMonitor, global_windows_layout_monitor};
 pub use system::AccessibilityShortcutGuard;
 
 /// RAII guard for a Win32 kernel `HANDLE` closed via `CloseHandle`.

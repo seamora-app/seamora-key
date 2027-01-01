@@ -82,43 +82,33 @@ const HEALTH_UNKNOWN: u8 = 0;
 const HEALTH_UNHEALTHY: u8 = 1;
 const HEALTH_HEALTHY: u8 = 2;
 
-/// Lock-free deduplicating reporter for [`VoiceHookPort::on_hook_health`].
-///
-/// Ensures identical consecutive health values are suppressed unless [`Self::reset`] was called in
-/// between (such as after a wake resync), never holds a lock while invoking the port, and isolates
-/// panics inside the port callback so typing cannot be disrupted.
+/// Lock-free deduplicating reporter for [`VoiceHookPort::on_hook_health`], backed by the single
+/// shared [`seamora_input_os::hook_port::HookHealthState`] implementation used by both CakCak Pro
+/// and Syllakey.
 #[derive(Debug, Default)]
-pub struct HookHealthState {
-    last: AtomicU8,
-}
+pub struct HookHealthState(seamora_input_os::hook_port::HookHealthState);
 
 impl HookHealthState {
     pub const fn new() -> Self {
-        Self {
-            last: AtomicU8::new(HEALTH_UNKNOWN),
-        }
+        Self(seamora_input_os::hook_port::HookHealthState::new())
+    }
+
+    /// Borrow the underlying shared [`seamora_input_os::hook_port::HookHealthState`].
+    pub const fn shared(&self) -> &seamora_input_os::hook_port::HookHealthState {
+        &self.0
     }
 
     /// Clear the remembered health state so the next report is emitted unconditionally.
     pub fn reset(&self) {
-        self.last.store(HEALTH_UNKNOWN, Ordering::Release);
+        self.0.reset();
     }
 
     /// Notify `port` when `healthy` differs from the last reported value. Returns `true` if the
     /// port was invoked.
     pub fn report(&self, port: &dyn VoiceHookPort, healthy: bool) -> bool {
-        let next = if healthy {
-            HEALTH_HEALTHY
-        } else {
-            HEALTH_UNHEALTHY
-        };
-        if self.last.swap(next, Ordering::AcqRel) == next {
-            return false;
-        }
-        if catch_unwind(AssertUnwindSafe(|| port.on_hook_health(healthy))).is_err() {
+        self.0.report_with_panic_handler(port, healthy, || {
             log_hook("Recovered from panic inside VoiceHookPort::on_hook_health.");
-        }
-        true
+        })
     }
 }
 
@@ -414,7 +404,7 @@ mod tests {
             is_repeat: false,
             modifiers: ModifierState::NONE,
             origin: EventOrigin::Physical,
-            alt_gr_produces_text: false,
+            alt_gr_active: false,
         };
         assert!(matches!(
             slot.on_key(raw),

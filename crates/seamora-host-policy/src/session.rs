@@ -344,6 +344,12 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
         self.config
     }
 
+    /// Dynamically update whether Guarded Clipboard Paste is enabled for future insertions.
+    pub fn set_clipboard_paste_enabled(&mut self, enabled: bool) {
+        self.config.injector.clipboard.enabled = enabled;
+        self.injector.set_clipboard_enabled(enabled);
+    }
+
     pub fn readiness(&self) -> ReadinessState {
         self.readiness
     }
@@ -933,6 +939,22 @@ fn map_injection_outcome(session_id: SessionId, outcome: InjectionOutcome) -> In
             method: Some(method),
             batches_sent,
             clipboard_restore,
+        },
+        InjectionOutcome::PasteTriggered { restore_status } => InsertResult {
+            session_id,
+            status: InsertStatus::Ok,
+            may_be_partial: false,
+            method: Some(InjectionMethod::GuardedClipboardPaste),
+            batches_sent: 1,
+            clipboard_restore: Some(restore_status),
+        },
+        InjectionOutcome::PasteIndeterminate { restore_status } => InsertResult {
+            session_id,
+            status: InsertStatus::InjectionFailed,
+            may_be_partial: true,
+            method: Some(InjectionMethod::GuardedClipboardPaste),
+            batches_sent: 0,
+            clipboard_restore: Some(restore_status),
         },
         InjectionOutcome::Blocked(reason) => {
             let status = match reason {
