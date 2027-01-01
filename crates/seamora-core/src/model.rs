@@ -403,6 +403,17 @@ pub struct WordState {
     pub full_raw_meta: Vec<RawKeyMeta>,
     pub literal: bool,
     pub english_word: bool,
+    /// True when `english_word` came from automatic `EnglishRevertRule` on a word whose composed
+    /// Vietnamese form was still orthographically valid (e.g. `did` -> `đi`, `dad` -> `đa`,
+    /// `two` -> `tươ`), so further Vietnamese keys (e.g. `did` + `nh` -> `đinh`) can recover cleanly.
+    pub recoverable_english: bool,
+    /// Raw char length at the moment `EnglishRevertRule` fired (used to gate Backspace recovery).
+    pub english_revert_raw_len: usize,
+    /// Composed Vietnamese syllable char length before `EnglishRevertRule` reverted the word.
+    pub english_revert_syl_len: usize,
+    /// Whether the composed Vietnamese word already had a vowel shape mark (`â, ă, ê, ô, ơ, ư`)
+    /// before `EnglishRevertRule` reverted it.
+    pub english_revert_vowel_shape: bool,
     /// True after `restore_raw_word()` (`EscRestore`) so boundary commits do not re-expand shortcuts.
     pub esc_restored: bool,
     pub shortcut_applied: bool,
@@ -424,6 +435,10 @@ impl WordState {
         self.full_raw_meta.clear();
         self.literal = false;
         self.english_word = false;
+        self.recoverable_english = false;
+        self.english_revert_raw_len = 0;
+        self.english_revert_syl_len = 0;
+        self.english_revert_vowel_shape = false;
         self.esc_restored = false;
         self.shortcut_applied = false;
         self.just_undid = false;

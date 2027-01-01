@@ -151,6 +151,18 @@ pub fn has_shape_mark(s: &str) -> bool {
     false
 }
 
+/// True if the string contains a shaped Vietnamese vowel (â, ă, ê, ô, ơ, ư), excluding `đ`/`Đ`.
+pub fn has_vowel_shape_mark(s: &str) -> bool {
+    for c in s.chars() {
+        if let Some((r, _)) = viet::info(c)
+            && r != plain_row(r)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Strip both tone marks and shape marks (horn, circumflex, breve, stroke on đ) across the active word.
 pub fn strip_all_marks(s: &str) -> String {
     s.chars()
@@ -432,6 +444,21 @@ pub fn is_known_nucleus_chars(chars: &[char], v: &[usize]) -> bool {
     NUCLEI
         .iter()
         .any(|&entry| nucleus_matches_chars(&shaped, entry))
+}
+
+/// True when the vowel nucleus of `chars` matches a complete Vietnamese nucleus in `NUCLEI`
+/// exactly (without allowing unshaped `e`/`o` to loosely match `ê`/`ô`/`ơ`).
+pub fn is_exact_nucleus_chars(chars: &[char], v: &[usize]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    for j in 1..v.len() {
+        if v[j] != v[j - 1] + 1 {
+            return false;
+        }
+    }
+    let shaped: String = v.iter().map(|&idx| viet::shape(chars[idx])).collect();
+    NUCLEI.contains(&shaped.as_str())
 }
 
 pub fn put_tone(s: &str, tone: usize, modern: bool) -> String {

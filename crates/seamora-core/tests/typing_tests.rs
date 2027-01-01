@@ -1954,3 +1954,211 @@ fn english_backspace_rebases_raw_and_full_raw_after_repeat_undo() {
     e3.backspace();
     assert_eq!(e3.word(), "pas");
 }
+
+#[test]
+fn auto_english_prefix_recovery_and_english_preservation() {
+    let run_stream =
+        |keys: &str,
+         method: InputMethod,
+         deferred_english: bool,
+         user_dict: Option<&seamora_core::english::UserDictionary>| {
+            let mut e = Engine::new();
+            let opts = TypingOptions::new(
+                method,
+                false,
+                true,
+                true,
+                true,
+                deferred_english,
+                false,
+                None,
+            )
+            .with_user_english(user_dict);
+            let mut visible = String::new();
+            for c in keys.chars() {
+                if c == '\x08' {
+                    e.backspace();
+                    visible.pop();
+                    continue;
+                }
+                if Engine::is_typing_key(c, method) {
+                    let old = e.word().to_string();
+                    let next = e.push(c, &opts);
+                    let edit = Edit::between(&old, &next);
+                    apply_edit(&mut visible, &edit);
+                    assert!(visible.ends_with(e.word()));
+                } else {
+                    if let Some(edit) = e.commit_boundary(c, &opts) {
+                        apply_edit(&mut visible, &edit);
+                    }
+                    visible.push(c);
+                }
+            }
+            visible
+        };
+
+    // 1. Vietnamese fast-typing rollover / flexible-order sequences that pass through
+    //    short English dictionary prefixes (`did`, `dad`, `dud`, `deed`, `died`, `ties`, `life`, ...).
+    let vi_cases = [
+        ("didnh ", "đinh "),
+        ("didnhj ", "định "),
+        ("didnhf ", "đình "),
+        ("didnhr ", "đỉnh "),
+        ("didnhs ", "đính "),
+        ("didnhx ", "đĩnh "),
+        ("Didnhj ", "Định "),
+        ("DIDNHJ ", "ĐỊNH "),
+        ("didnjh ", "định "),
+        ("didjnh ", "định "),
+        ("dideen ", "điên "),
+        ("dideenj ", "điện "),
+        ("didenej ", "điện "),
+        ("didaj ", "địa "),
+        ("dadng ", "đang "),
+        ("dadngs ", "đáng "),
+        ("dadnhs ", "đánh "),
+        ("dadsng ", "đáng "),
+        ("dadij ", "đại "),
+        ("dadauf ", "đầu "),
+        ("dadayf ", "đầy "),
+        ("dadwtj ", "đặt "),
+        ("dudngs ", "đúng "),
+        ("dudwngs ", "đứng "),
+        ("dudowngf ", "đường "),
+        ("dudowcj ", "được "),
+        ("dudongwf ", "đường "),
+        ("dudwa ", "đưa "),
+        ("deedm ", "đêm "),
+        ("deedns ", "đến "),
+        ("deeduf ", "đều "),
+        ("diedenj ", "điện "),
+        ("diedeuf ", "điều "),
+        ("tieseng ", "tiếng "),
+        ("lifeen ", "liền "),
+        ("hireeu ", "hiểu "),
+        ("yeseu ", "yếu "),
+        ("usee ", "uế "),
+    ];
+    for method in [
+        InputMethod::Telex,
+        InputMethod::SimpleTelex,
+        InputMethod::SimpleTelex2,
+    ] {
+        for deferred in [false, true] {
+            for (keys, exp) in vi_cases {
+                assert_eq!(
+                    run_stream(keys, method, deferred, None),
+                    exp,
+                    "VI recovery failed for [{keys}] ({method:?}, deferred={deferred})"
+                );
+            }
+        }
+    }
+
+    // Standalone `w` (`two` -> `tươ` -> `tương`/`tươi`/`tước`) in Telex & SimpleTelex2.
+    for method in [InputMethod::Telex, InputMethod::SimpleTelex2] {
+        for deferred in [false, true] {
+            for (keys, exp) in [
+                ("twong ", "tương "),
+                ("twongf ", "tường "),
+                ("twoi ", "tươi "),
+                ("twocs ", "tước "),
+            ] {
+                assert_eq!(
+                    run_stream(keys, method, deferred, None),
+                    exp,
+                    "two->tươ recovery failed for [{keys}] ({method:?}, deferred={deferred})"
+                );
+            }
+        }
+    }
+
+    // 2. Real English words, plurals, inflections, and `-n't` contractions MUST stay English.
+    let en_cases = [
+        "did ",
+        "dad ",
+        "dud ",
+        "deed ",
+        "died ",
+        "two ",
+        "didn't ",
+        "doesn't ",
+        "didnt ",
+        "doesnt ",
+        "dads ",
+        "duds ",
+        "deeds ",
+        "twos ",
+        "dude ",
+        "dudes ",
+        "daddy ",
+        "seems ",
+        "seemed ",
+        "useful ",
+        "user ",
+        "users ",
+        "lifestyle ",
+        "lifetime ",
+        "deadline ",
+        "twofold ",
+        "yesterday ",
+        "hired ",
+        "hires ",
+        "tired ",
+        "tires ",
+        "used ",
+        "uses ",
+        "using ",
+    ];
+    for method in [
+        InputMethod::Telex,
+        InputMethod::SimpleTelex,
+        InputMethod::SimpleTelex2,
+    ] {
+        for deferred in [false, true] {
+            for word in en_cases {
+                assert_eq!(
+                    run_stream(word, method, deferred, None),
+                    word,
+                    "English preservation failed for [{word}] ({method:?}, deferred={deferred})"
+                );
+            }
+        }
+    }
+
+    // 3. Explicit EscRestore and UserDictionary entries MUST stay literal and never recover.
+    let mut e = Engine::new();
+    let opts = TypingOptions::new(
+        InputMethod::Telex,
+        false,
+        true,
+        true,
+        true,
+        false,
+        false,
+        None,
+    );
+    for c in "ddi".chars() {
+        e.push(c, &opts);
+    }
+    assert_eq!(e.word(), "đi");
+    assert!(e.restore_raw_word().is_some());
+    assert_eq!(e.word(), "ddi");
+    for c in "nhj".chars() {
+        e.push(c, &opts);
+    }
+    assert_eq!(e.word(), "ddinhj");
+
+    let mut dict = seamora_core::english::UserDictionary::new();
+    dict.insert("did");
+    assert_eq!(
+        run_stream("didnh ", InputMethod::Telex, false, Some(&dict)),
+        "didnh "
+    );
+
+    // 4. Backspace right after recovery keeps raw_meta/full_raw_meta synchronized.
+    assert_eq!(
+        run_stream("didnhj\x08\x08nh ", InputMethod::Telex, false, None),
+        "định "
+    );
+}

@@ -791,6 +791,7 @@ const MORE_ENGLISH_WORDS: &[&str] = &[
     "traffic",
     "two",
     "dad",
+    "daddy",
     "dead",
     "deed",
     "did",
@@ -1010,8 +1011,10 @@ pub fn is_english_word_token_ext(
         return false;
     }
 
-    // 1. Detect known English words directly.
-    if english_words().contains(raw_lower.as_str()) {
+    // 1. Detect known English words and common `-n't` contraction stems directly.
+    if english_words().contains(raw_lower.as_str())
+        || matches!(raw_lower.as_str(), "didn" | "doesn")
+    {
         return true;
     }
 

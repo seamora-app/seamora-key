@@ -292,6 +292,16 @@ impl HookProcessor {
         &self.engine
     }
 
+    #[cfg(feature = "dev-keylog")]
+    pub fn dev_emitted_word(&self) -> &str {
+        &self.emitted_word
+    }
+
+    #[cfg(feature = "dev-keylog")]
+    pub fn dev_en_macro_word(&self) -> &str {
+        &self.en_macro_word
+    }
+
     /// Take the most recent word restored via `EscRestore` so the UI can offer 1-click whitelisting (P1.5).
     pub fn take_last_esc_restored(&mut self) -> Option<String> {
         self.last_esc_restored.take()

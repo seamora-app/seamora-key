@@ -6,6 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Local-only diagnostic trace for debugging fast-typing issues.
+# NEVER enable in release builds, CI, or distributed packages.
+dev-keylog = []
+
 [dependencies]
 seamora-core.workspace = true
 seamora-host-policy = { path = "../seamora-host-policy" }

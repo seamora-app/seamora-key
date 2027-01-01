@@ -7,6 +7,10 @@ authors.workspace = true
 license.workspace = true
 description = "CakCak desktop GUI and tray daemon"
 
+[features]
+default = []
+dev-keylog = ["seamora-platform/dev-keylog"]
+
 [dependencies]
 seamora-host-policy = { path = "../seamora-host-policy" }
 seamora-input-os = { path = "../seamora-input-os" }

@@ -1156,6 +1156,7 @@ fn simulate_stream_with_nfd(
     for &ch in seq {
         let (lk, raw, shift) = match ch {
             ' ' => (LogicalKey::Space, 0x31, false),
+            '\'' => (LogicalKey::Punctuation(PunctKey::Quote), 0x27, false),
             '\x08' => (LogicalKey::Backspace, 0x33, false),
             '\x1B' => (LogicalKey::Escape, 0x35, false),
             c if c.is_ascii_alphabetic() => (
@@ -1182,7 +1183,7 @@ fn simulate_stream_with_nfd(
                 }
                 LogicalKey::Escape => {}
                 LogicalKey::Space => screen.push(' '),
-                LogicalKey::Letter(_) => screen.push(ch),
+                LogicalKey::Letter(_) | LogicalKey::Punctuation(_) => screen.push(ch),
                 _ => {}
             },
             HookAction::Swallow | HookAction::ToggleMode => {}
@@ -2244,4 +2245,78 @@ fn english_repeat_undo_backspace_stays_in_sync_between_screen_and_engine() {
     );
     assert_eq!(screen3, "pas");
     assert_eq!(word3, "pas");
+}
+
+#[test]
+fn auto_english_recovery_keeps_screen_and_engine_in_sync() {
+    use seamora_platform::hook::processor::NfdBackspaceMode;
+
+    let opts = Options::defaults();
+
+    // Fast-typing rollover `did` + `nh` + `j` recovers from English `didn` -> `đinh` -> `định`.
+    let (screen1, word1) = simulate_stream_with_nfd(
+        &opts,
+        1,
+        &['d', 'i', 'd', 'n', 'h', 'j'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen1, "định");
+    assert_eq!(word1, "định");
+
+    // Backspace after recovery stays synchronized between screen and engine.
+    let (screen1b, word1b) = simulate_stream_with_nfd(
+        &opts,
+        2,
+        &['d', 'i', 'd', 'n', 'h', 'j', '\x08', '\x08', 'n', 'h'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen1b, "định");
+    assert_eq!(word1b, "định");
+
+    // Other short English prefixes (`dad` -> `đang`, `two` -> `tường`) recover cleanly.
+    let (screen2, word2) = simulate_stream_with_nfd(
+        &opts,
+        3,
+        &['d', 'a', 'd', 'n', 'g'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen2, "đang");
+    assert_eq!(word2, "đang");
+
+    let (screen3, word3) = simulate_stream_with_nfd(
+        &opts,
+        4,
+        &['t', 'w', 'o', 'n', 'g', 'f'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen3, "tường");
+    assert_eq!(word3, "tường");
+
+    // Real English contraction / plural / inflection stays English on screen.
+    let (screen4, word4) = simulate_stream_with_nfd(
+        &opts,
+        5,
+        &['d', 'i', 'd', 'n', '\'', 't'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen4, "didn't");
+    assert_eq!(word4, "t");
+
+    let (screen5, word5) = simulate_stream_with_nfd(
+        &opts,
+        6,
+        &['d', 'a', 'd', 's'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen5, "dads");
+    assert_eq!(word5, "dads");
+
+    let (screen6, word6) = simulate_stream_with_nfd(
+        &opts,
+        7,
+        &['d', 'u', 'd', 'e'],
+        NfdBackspaceMode::GraphemeCluster,
+    );
+    assert_eq!(screen6, "dude");
+    assert_eq!(word6, "dude");
 }

@@ -22,6 +22,10 @@ struct WordSnapshot {
     full_raw_meta: Vec<RawKeyMeta>,
     literal: bool,
     english_word: bool,
+    recoverable_english: bool,
+    english_revert_raw_len: usize,
+    english_revert_syl_len: usize,
+    english_revert_vowel_shape: bool,
     esc_restored: bool,
     shortcut_applied: bool,
     just_undid: bool,
@@ -154,6 +158,10 @@ impl Engine {
         self.st.full_raw_meta = meta;
         self.st.literal = true;
         self.st.english_word = true;
+        self.st.recoverable_english = false;
+        self.st.english_revert_raw_len = 0;
+        self.st.english_revert_syl_len = 0;
+        self.st.english_revert_vowel_shape = false;
         self.st.esc_restored = true;
         self.st.shortcut_applied = false;
         self.st.had_repeat_undo = false;
@@ -332,6 +340,20 @@ impl Engine {
                     full_raw_meta: full_raw_meta_snap,
                     literal: self.st.literal || is_english || expanded_shortcut,
                     english_word: is_english,
+                    recoverable_english: self.st.recoverable_english && !restored_english,
+                    english_revert_raw_len: if self.st.recoverable_english && !restored_english {
+                        self.st.english_revert_raw_len
+                    } else {
+                        0
+                    },
+                    english_revert_syl_len: if self.st.recoverable_english && !restored_english {
+                        self.st.english_revert_syl_len
+                    } else {
+                        0
+                    },
+                    english_revert_vowel_shape: self.st.recoverable_english
+                        && !restored_english
+                        && self.st.english_revert_vowel_shape,
                     esc_restored: self.st.esc_restored,
                     shortcut_applied: self.st.shortcut_applied || expanded_shortcut,
                     just_undid: self.st.just_undid,
@@ -484,6 +506,10 @@ impl Engine {
                     self.st.full_raw_meta = snap.full_raw_meta;
                     self.st.literal = snap.literal;
                     self.st.english_word = snap.english_word;
+                    self.st.recoverable_english = snap.recoverable_english;
+                    self.st.english_revert_raw_len = snap.english_revert_raw_len;
+                    self.st.english_revert_syl_len = snap.english_revert_syl_len;
+                    self.st.english_revert_vowel_shape = snap.english_revert_vowel_shape;
                     self.st.esc_restored = snap.esc_restored;
                     self.st.shortcut_applied = snap.shortcut_applied;
                     self.st.just_undid = snap.just_undid;
@@ -513,6 +539,12 @@ impl Engine {
             self.st.raw_meta = meta.clone();
             self.st.full_raw_meta = meta;
             self.st.literal = true;
+            if new_len < self.st.english_revert_raw_len {
+                self.st.recoverable_english = false;
+                self.st.english_revert_raw_len = 0;
+                self.st.english_revert_syl_len = 0;
+                self.st.english_revert_vowel_shape = false;
+            }
             self.st.shortcut_applied = false;
             self.st.just_undid = false;
             self.st.had_repeat_undo = false;
@@ -613,6 +645,122 @@ impl Engine {
         );
     }
 
+    /// When an auto-reverted English prefix (e.g. `did`, `dad`, `dud`, `deed`, `died`, `two`)
+    /// is extended with more keys that form a valid, non-English Vietnamese syllable (e.g.
+    /// `did` + `nh` -> `đinh`, `dad` + `ng` -> `đang`, `two` + `ng` -> `tương`), replay the raw
+    /// keystrokes through Compose and return to Vietnamese mode seamlessly.
+    fn try_recover_from_english(&mut self, options: &TypingOptions<'_>) -> Option<String> {
+        if !self.st.english_word
+            || !self.st.recoverable_english
+            || self.st.esc_restored
+            || self.st.had_repeat_undo
+            || self.st.shortcut_applied
+            || !options.auto_english
+            || self.st.raw.chars().count() > 12
+        {
+            return None;
+        }
+        let replay_opts = TypingOptions {
+            auto_english: false,
+            repeat_key_undo: false,
+            deferred_english: false,
+            ..options.clone()
+        };
+        let mut temp = WordState::default();
+        let mut last_rule = None;
+        for ch in self.st.raw.chars() {
+            let old_chars: Vec<char> = temp.word.chars().collect();
+            temp.raw.push(ch);
+            temp.full_raw.push(ch);
+            let next = {
+                let mut c = TypingContext::new(&mut temp, &replay_opts, ch);
+                if let Some(res) = RuleBook::run(RuleStage::Compose, &mut c) {
+                    last_rule = c.applied_name;
+                    res
+                } else {
+                    last_rule = None;
+                    let mut out = c.word;
+                    out.push(ch);
+                    out
+                }
+            };
+            let new_chars: Vec<char> = next.chars().collect();
+            Self::record_meta_step(&old_chars, &new_chars, &mut temp.raw_meta, None);
+            temp.word = next;
+        }
+
+        let cand = &temp.word;
+        if !orthography::has_vietnamese_mark(cand)
+            || !orthography::can_be_vietnamese_syllable_ext(
+                cand,
+                options.allow_consonant_zfwj,
+                options.quick_start_consonant,
+                options.quick_end_consonant,
+            )
+        {
+            return None;
+        }
+        let cand_chars: Vec<char> = cand.chars().collect();
+        let cand_v = orthography::nucleus_chars(&cand_chars);
+        if !orthography::syllable_chars_ext(
+            &cand_chars,
+            &cand_v,
+            options.allow_consonant_zfwj,
+            options.quick_start_consonant,
+            options.quick_end_consonant,
+        ) || !orthography::is_exact_nucleus_chars(&cand_chars, &cand_v)
+        {
+            return None;
+        }
+        // Require structural growth (new vowel/coda) or a newly formed vowel shape (`â, ă, ê, ô, ơ, ư`)
+        // so English `-s`/`-r`/`-f` inflections (e.g. `dads`, `deeds`, `seems`, `twos`, `useful`, `lifestyle`)
+        // never falsely bounce back into Vietnamese.
+        let grew_structurally = cand_chars.len() > self.st.english_revert_syl_len;
+        let gained_vowel_shape =
+            !self.st.english_revert_vowel_shape && orthography::has_vowel_shape_mark(cand);
+        if !grew_structurally && !gained_vowel_shape {
+            return None;
+        }
+        if options
+            .user_english
+            .is_some_and(|dict| dict.contains(&self.st.raw))
+            || english::is_english_word_token_ext(
+                &self.st.raw,
+                cand,
+                options.method,
+                options.quick_telex,
+                options.allow_consonant_zfwj,
+                options.quick_start_consonant,
+                options.quick_end_consonant,
+            )
+        {
+            return None;
+        }
+
+        let recovered = temp.word;
+        self.st.word = recovered.clone();
+        self.st.raw_meta = temp.raw_meta.clone();
+        self.st.full_raw_meta = temp.raw_meta;
+        self.st.english_word = false;
+        self.st.literal = false;
+        self.st.recoverable_english = false;
+        self.st.english_revert_raw_len = 0;
+        self.st.english_revert_syl_len = 0;
+        self.st.english_revert_vowel_shape = false;
+        self.st.just_undid = false;
+        self.st.pre_transform_word = None;
+        self.st.last_transform_key = None;
+        self.st.pending_deferred_english = false;
+        self.st.deferred_raw_word = None;
+        self.last_compose_rule = last_rule;
+        debug_assert_eq!(self.st.raw.chars().count(), self.st.raw_meta.len());
+        debug_assert_eq!(
+            self.st.full_raw.chars().count(),
+            self.st.full_raw_meta.len()
+        );
+        Some(recovered)
+    }
+
     fn compose(&mut self, typed: char, options: &TypingOptions<'_>) -> String {
         let mut c = TypingContext::new(&mut self.st, options, typed);
         if let Some(result) = RuleBook::run(RuleStage::Compose, &mut c) {
@@ -693,6 +841,12 @@ impl Engine {
         self.st.raw.push(typed);
         self.st.full_raw.push(typed);
         let raw_snapshot = self.st.raw.clone();
+
+        // Allow an auto-reverted English prefix (e.g. `did` + `nh` -> `đinh`) to re-enter
+        // Vietnamese composition when the extended sequence is no longer English.
+        if let Some(recovered) = self.try_recover_from_english(options) {
+            return recovered;
+        }
 
         // Stage 1: Continue
         {

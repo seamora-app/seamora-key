@@ -96,6 +96,11 @@ pub fn hook_log_path() -> PathBuf {
     config_dir().join("hook.log")
 }
 
+#[cfg(feature = "dev-keylog")]
+pub fn dev_typing_log_path() -> PathBuf {
+    config_dir().join("dev-typing.log")
+}
+
 pub fn lock_file_path() -> PathBuf {
     config_dir().join(format!("{PRODUCT_NAME}.lock"))
 }

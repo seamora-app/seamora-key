@@ -7,6 +7,10 @@ authors.workspace = true
 license.workspace = true
 description = "CakCak — Compact Vietnamese keyboard and encoding converter for Windows and macOS"
 
+[features]
+default = []
+dev-keylog = ["seamora-app/dev-keylog"]
+
 [dependencies]
 seamora-app.workspace = true
 iced.workspace = true

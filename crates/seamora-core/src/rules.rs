@@ -302,7 +302,32 @@ impl TypingRule for DeferredEnglishRule {
         options.auto_english && options.deferred_english
     }
     fn try_apply(&self, c: &mut TypingContext<'_, '_>) -> Option<String> {
-        if !c.looks_english()
+        let still_deferred = c.looks_english()
+            || (c.state.pending_deferred_english && {
+                let normalized = orthography::auto_correct_incomplete_horn(
+                    &orthography::auto_correct_horn_pair(&c.next, c.options.modern),
+                    c.options.modern,
+                );
+                let next_chars: Vec<char> = normalized.chars().collect();
+                let next_v = orthography::nucleus_chars(&next_chars);
+                let valid_exact = orthography::can_be_vietnamese_syllable_ext(
+                    &normalized,
+                    c.options.allow_consonant_zfwj,
+                    c.options.quick_start_consonant,
+                    c.options.quick_end_consonant,
+                ) && orthography::syllable_chars_ext(
+                    &next_chars,
+                    &next_v,
+                    c.options.allow_consonant_zfwj,
+                    c.options.quick_start_consonant,
+                    c.options.quick_end_consonant,
+                ) && orthography::is_exact_nucleus_chars(&next_chars, &next_v);
+                let grew = next_chars.len() > c.word_chars.len();
+                let gained_vowel_shape = !orthography::has_vowel_shape_mark(&c.word)
+                    && orthography::has_vowel_shape_mark(&normalized);
+                !(valid_exact && (grew || gained_vowel_shape))
+            });
+        if !still_deferred
             || !(orthography::has_vietnamese_mark(&c.next) || c.state.pending_deferred_english)
         {
             return None;
@@ -358,13 +383,36 @@ impl TypingRule for EnglishRevertRule {
         if !c.looks_english() {
             return None;
         }
+        let user_hit = c.options.user_english.is_some_and(|dict| {
+            dict.contains(&c.raw) || (c.state.had_repeat_undo && dict.contains(&c.state.full_raw))
+        });
         let restored = if c.state.had_repeat_undo {
             english::choose_english_restore(&c.raw, &c.state.full_raw).to_string()
         } else {
             c.raw.clone()
         };
+        let recoverable = !user_hit
+            && !c.state.had_repeat_undo
+            && !c.state.esc_restored
+            && orthography::has_vietnamese_mark(&c.next)
+            && orthography::can_be_vietnamese_syllable_ext(
+                &c.next,
+                c.options.allow_consonant_zfwj,
+                c.options.quick_start_consonant,
+                c.options.quick_end_consonant,
+            );
         c.state.english_word = true;
         c.state.literal = true;
+        c.state.recoverable_english = recoverable;
+        if recoverable {
+            c.state.english_revert_raw_len = restored.chars().count();
+            c.state.english_revert_syl_len = c.next.chars().count();
+            c.state.english_revert_vowel_shape = orthography::has_vowel_shape_mark(&c.next);
+        } else {
+            c.state.english_revert_raw_len = 0;
+            c.state.english_revert_syl_len = 0;
+            c.state.english_revert_vowel_shape = false;
+        }
         c.state.pre_transform_word = None;
         c.state.last_transform_key = None;
         c.state.pending_deferred_english = false;
