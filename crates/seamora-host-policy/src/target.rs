@@ -578,10 +578,40 @@ impl ActivityTracker {
     }
 }
 
+/// Outcome of attempting an experimental macOS direct `AXSelectedText` write (`Spec §7.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirectAxWriteOutcome {
+    /// Text was written cleanly via `AXSelectedText` and post-verified via `AXSelectedTextRange` /
+    /// `AXNumberOfCharacters`.
+    Applied,
+    /// Target control was NOT mutated (gate declined, setter errored with unchanged range/len, or
+    /// control silently ignored `AXSelectedText` with unchanged range/len) — safe to fall back to
+    /// Guarded Clipboard Paste or Direct Unicode batching with zero duplication.
+    DeclinedBeforeMutation,
+    /// Setter was invoked and post-verification was ambiguous/partial — STOP immediately, never
+    /// retry via Clipboard or Direct Unicode to prevent duplicated text.
+    IndeterminateMutation,
+}
+
 /// Abstraction over OS target snapshot and live modifier queries (fakeable in tests).
 pub trait TargetProvider {
     fn capture_snapshot(&self, activity_epoch: u64) -> TargetSnapshot;
     fn active_modifiers(&self) -> ModifierState;
+
+    /// Optional experimental direct Accessibility insertion (`AXSelectedText` on macOS).
+    ///
+    /// Implementations MUST invoke `before_write()` immediately prior to mutating the focused
+    /// control (to trigger word-reset synchronization and emit the in-band reset sentinel); if
+    /// `before_write()` returns `false`, implementations MUST abort with
+    /// [`DirectAxWriteOutcome::DeclinedBeforeMutation`] without mutating the target.
+    fn try_direct_ax_write(
+        &self,
+        _initial_target: &TargetSnapshot,
+        _text: &str,
+        _before_write: &mut dyn FnMut() -> bool,
+    ) -> DirectAxWriteOutcome {
+        DirectAxWriteOutcome::DeclinedBeforeMutation
+    }
 }
 
 #[cfg(test)]

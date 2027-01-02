@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventType,
 };
+use seamora_host_policy::VOICE_RESET_SENTINEL_KEYCODE;
 use seamora_host_policy::inject::{TextSinkError, VoiceTextSink};
 
 /// macOS `CGEventKeyboardSetUnicodeString` hard limit is 20 UTF-16 code units per event.
@@ -129,6 +131,38 @@ impl VoiceTextSink for MacTextSink {
         self.last_emit = Some(Instant::now());
         Ok(())
     }
+
+    fn emit_word_reset_sentinel(&mut self, marker: u64) -> Result<(), TextSinkError> {
+        let source = self.ensure_source()?;
+        let sentinel = build_word_reset_sentinel_event_with_source(source, marker)?;
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&sentinel));
+        Ok(())
+    }
+}
+
+/// Construct an in-band zero-delta `CGEventType::FlagsChanged` word-reset sentinel tagged with
+/// `marker` and [`VOICE_RESET_SENTINEL_KEYCODE`] (`0xFF`) without posting it.
+pub fn build_word_reset_sentinel_event(marker: u64) -> Result<CFRetained<CGEvent>, TextSinkError> {
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .ok_or(TextSinkError::UnicodeEmitFailed)?;
+    build_word_reset_sentinel_event_with_source(&source, marker)
+}
+
+fn build_word_reset_sentinel_event_with_source(
+    source: &CGEventSource,
+    marker: u64,
+) -> Result<CFRetained<CGEvent>, TextSinkError> {
+    let ev = CGEvent::new(Some(source)).ok_or(TextSinkError::UnicodeEmitFailed)?;
+    CGEvent::set_type(Some(&ev), CGEventType::FlagsChanged);
+    let current_flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
+    CGEvent::set_flags(Some(&ev), current_flags);
+    CGEvent::set_integer_value_field(
+        Some(&ev),
+        CGEventField::KeyboardEventKeycode,
+        i64::from(VOICE_RESET_SENTINEL_KEYCODE),
+    );
+    CGEvent::set_integer_value_field(Some(&ev), CGEventField::EventSourceUserData, marker as i64);
+    Ok(ev)
 }
 
 /// Construct the 4 marked `Cmd+V` `CGEvent`s (`Cmd down`, `V down`, `V up`, `Cmd up`) without
@@ -187,4 +221,24 @@ fn build_unicode_event(
         CGEvent::keyboard_set_unicode_string(Some(&ev), units.len() as _, units.as_ptr());
     }
     Ok(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seamora_host_policy::VOICE_INJECTION_MARKER;
+
+    #[test]
+    fn word_reset_sentinel_is_flags_changed_0xff_with_voice_marker() {
+        let ev = build_word_reset_sentinel_event(VOICE_INJECTION_MARKER).expect("build sentinel");
+        assert_eq!(CGEvent::r#type(Some(&ev)), CGEventType::FlagsChanged);
+        assert_eq!(
+            CGEvent::integer_value_field(Some(&ev), CGEventField::KeyboardEventKeycode) as u16,
+            VOICE_RESET_SENTINEL_KEYCODE
+        );
+        assert_eq!(
+            CGEvent::integer_value_field(Some(&ev), CGEventField::EventSourceUserData) as u64,
+            VOICE_INJECTION_MARKER
+        );
+    }
 }

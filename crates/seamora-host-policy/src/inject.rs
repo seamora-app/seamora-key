@@ -7,6 +7,7 @@ use crate::clipboard::{
     ClipboardBackend, ClipboardDeclineReason, ClipboardRestoreStatus, GuardedClipboardPolicy,
     GuardedPasteOutcome, execute_guarded_paste_with_settle,
 };
+pub use crate::target::DirectAxWriteOutcome;
 use crate::target::{
     BlockReason, ContinuityCheck, ContinuityMismatch, TargetDecision, TargetProvider,
     TargetSnapshot, UnknownReason, evaluate_voice_target,
@@ -27,6 +28,41 @@ pub const DEFAULT_UNICODE_BATCH_MAX_UTF16_UNITS: usize = 16;
 /// touching the clipboard.
 pub const DEFAULT_SHORT_DIRECT_MAX_UTF16_UNITS: usize = 64;
 
+/// Policy when a transcript contains newlines (`\n`) on a multiline target while Guarded
+/// Clipboard Paste is currently disabled (`clipboard.enabled == false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MultilineWithoutClipboardBehavior {
+    /// Flatten `\n+` into single spaces (or `""` for Han/Kana) and inject via Direct Unicode
+    /// batches (default in [`VoiceInjectorConfig`] for backwards compatibility).
+    #[default]
+    FlattenSingleLine,
+    /// On verified non-terminal multiline editors, hold the transcript with
+    /// [`HoldReason::MultilineClipboardOptInRequired`] (zero keys emitted, zero clipboard access,
+    /// `\n\n` preserved) so the UI can display a one-click Just-in-Time opt-in prompt (Spec §7.2).
+    AskOnFirstUse,
+    /// Always hold multiline transcripts in the panel without flattening or touching the clipboard.
+    HoldInPanel,
+}
+
+impl MultilineWithoutClipboardBehavior {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlattenSingleLine => "flatten_single_line",
+            Self::AskOnFirstUse => "ask_on_first_use",
+            Self::HoldInPanel => "hold_in_panel",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "flatten_single_line" => Some(Self::FlattenSingleLine),
+            "ask_on_first_use" => Some(Self::AskOnFirstUse),
+            "hold_in_panel" => Some(Self::HoldInPanel),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration for `VoiceTextInjector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceInjectorConfig {
@@ -35,6 +71,11 @@ pub struct VoiceInjectorConfig {
     pub max_utf16_units_per_batch: usize,
     pub short_direct_max_utf16_units: usize,
     pub clipboard: GuardedClipboardPolicy,
+    /// Experimental opt-in direct `AXSelectedText` insertion for native Cocoa editors on macOS
+    /// (default `false`; never enabled on browsers/Electron/terminals).
+    pub experimental_macos_ax_write: bool,
+    /// Behavior when a transcript contains newlines and Guarded Clipboard Paste is disabled.
+    pub multiline_without_clipboard: MultilineWithoutClipboardBehavior,
 }
 
 impl Default for VoiceInjectorConfig {
@@ -45,6 +86,8 @@ impl Default for VoiceInjectorConfig {
             max_utf16_units_per_batch: DEFAULT_UNICODE_BATCH_MAX_UTF16_UNITS,
             short_direct_max_utf16_units: DEFAULT_SHORT_DIRECT_MAX_UTF16_UNITS,
             clipboard: GuardedClipboardPolicy::default(),
+            experimental_macos_ax_write: false,
+            multiline_without_clipboard: MultilineWithoutClipboardBehavior::FlattenSingleLine,
         }
     }
 }
@@ -71,6 +114,13 @@ pub trait VoiceTextSink {
 
     /// Trigger the platform Paste action tagged with `marker`.
     fn trigger_paste(&mut self, marker: u64) -> Result<(), TextSinkError>;
+
+    /// Emit an optional zero-delta in-band word-reset sentinel tagged with `marker` before a
+    /// non-keyboard insertion such as macOS `AXSelectedText` so a parallel keyboard hook (CakCak)
+    /// resets its composition word synchronously in FIFO event order.
+    fn emit_word_reset_sentinel(&mut self, _marker: u64) -> Result<(), TextSinkError> {
+        Ok(())
+    }
 }
 
 /// Runtime dependencies passed into `VoiceTextInjector::inject`.
@@ -87,6 +137,7 @@ pub struct InjectionRuntime<'a, C, W, T: ?Sized, S, CB> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InjectionMethod {
     NoOp,
+    AxSelectedTextDirect,
     DirectUnicodeBatches,
     GuardedClipboardPaste,
 }
@@ -112,6 +163,11 @@ pub enum HoldReason {
     ClipboardNotPreservable(ClipboardDeclineReason),
     ClipboardChangedBeforePaste,
     DirectUnicodeDisallowed,
+    /// Multiline transcript on a verified editor with Guarded Clipboard Paste OFF and policy
+    /// [`MultilineWithoutClipboardBehavior::AskOnFirstUse`] — held with `\n\n` intact for 1-click opt-in.
+    MultilineClipboardOptInRequired,
+    /// Multiline transcript held by explicit [`MultilineWithoutClipboardBehavior::HoldInPanel`] policy.
+    MultilineHeldByPolicy,
 }
 
 /// Detailed reason an injection failed after emission began or during paste trigger.
@@ -120,6 +176,7 @@ pub enum InjectionFailureReason {
     MidBatchTargetInterrupted(PreCheckFailure),
     SinkError(TextSinkError),
     PasteTriggerFailed,
+    AxWriteIndeterminate,
 }
 
 /// Complete outcome of a single voice text injection attempt.
@@ -171,6 +228,14 @@ impl VoiceTextInjector {
 
     pub fn set_clipboard_enabled(&mut self, enabled: bool) {
         self.config.clipboard.enabled = enabled;
+    }
+
+    pub fn set_experimental_macos_ax_write(&mut self, enabled: bool) {
+        self.config.experimental_macos_ax_write = enabled;
+    }
+
+    pub fn set_multiline_without_clipboard(&mut self, behavior: MultilineWithoutClipboardBehavior) {
+        self.config.multiline_without_clipboard = behavior;
     }
 
     /// Perform guarded voice text injection against `initial_target`.
@@ -245,6 +310,67 @@ impl VoiceTextInjector {
         // per-batch target re-checks, and hold the transcript if direct Unicode is disallowed.
         let paste_allowed = verified_snap.app.clipboard_paste_allowed
             && verified_snap.is_field_continuity_verified();
+
+        // Step 4.5: Optional experimental macOS direct `AXSelectedText` write for verified native
+        // editors (preserves `\n\n` with zero clipboard mutation; strictly opt-in, default OFF).
+        if self.config.experimental_macos_ax_write
+            && verified_snap.is_field_continuity_verified()
+            && !verified_snap.app.is_terminal_app
+            && !verified_snap.focus.as_ref().is_some_and(|f| f.is_terminal)
+        {
+            let word_reset = runtime.word_reset;
+            let sink = &mut *runtime.sink;
+            let mut before_write = || {
+                word_reset.request_reset();
+                sink.emit_word_reset_sentinel(VOICE_INJECTION_MARKER)
+                    .is_ok()
+            };
+            match runtime
+                .targets
+                .try_direct_ax_write(initial_target, &sanitized, &mut before_write)
+            {
+                DirectAxWriteOutcome::Applied => {
+                    return InjectionOutcome::Ok {
+                        method: InjectionMethod::AxSelectedTextDirect,
+                        batches_sent: 1,
+                        clipboard_restore: None,
+                    };
+                }
+                DirectAxWriteOutcome::IndeterminateMutation => {
+                    // Forbidden to fall back once `AXSelectedText` mutation outcome is ambiguous.
+                    return InjectionOutcome::Failed {
+                        partial: true,
+                        batches_sent: 1,
+                        total_batches: 1,
+                        reason: InjectionFailureReason::AxWriteIndeterminate,
+                    };
+                }
+                DirectAxWriteOutcome::DeclinedBeforeMutation => {
+                    // Target was not mutated; safe to continue to Guarded Clipboard / Direct Unicode.
+                }
+            }
+        }
+
+        // Step 4.8: Just-in-Time multiline handling when Guarded Clipboard Paste is OFF (Spec §7.2).
+        // Never prompts on terminals, single-line fields (already flattened by `sanitize_transcript`),
+        // or coarse containers where clipboard paste is disallowed anyway.
+        if sanitized.contains('\n') && !self.config.clipboard.enabled {
+            let eligible_for_clipboard_opt_in = verified_snap.is_field_continuity_verified()
+                && !verified_snap.app.is_terminal_app
+                && !verified_snap.focus.as_ref().is_some_and(|f| f.is_terminal);
+            match self.config.multiline_without_clipboard {
+                MultilineWithoutClipboardBehavior::AskOnFirstUse
+                    if eligible_for_clipboard_opt_in =>
+                {
+                    return InjectionOutcome::Held(HoldReason::MultilineClipboardOptInRequired);
+                }
+                MultilineWithoutClipboardBehavior::HoldInPanel => {
+                    return InjectionOutcome::Held(HoldReason::MultilineHeldByPolicy);
+                }
+                MultilineWithoutClipboardBehavior::AskOnFirstUse
+                | MultilineWithoutClipboardBehavior::FlattenSingleLine => {}
+            }
+        }
 
         // Step 5: Route to Guarded Clipboard Paste when transcript contains newlines OR exceeds
         // short direct threshold, clipboard paste is enabled, and target allows paste.

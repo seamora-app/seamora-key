@@ -18,9 +18,9 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 use seamora_host_policy::hotkey::ModifierState;
 use seamora_host_policy::target::{
-    ContinuityConfidence, FocusElementIdentity, ImeCompositionState, IntegrityStatus,
-    KeyboardLayoutKind, ProcessIdentity, TargetProvider, TargetSecuritySignals, TargetSnapshot,
-    WindowIdentity,
+    ContinuityConfidence, DirectAxWriteOutcome, FocusElementIdentity, ImeCompositionState,
+    IntegrityStatus, KeyboardLayoutKind, ProcessIdentity, TargetProvider, TargetSecuritySignals,
+    TargetSnapshot, WindowIdentity,
 };
 
 use crate::hook_port::AppPolicy;
@@ -43,9 +43,11 @@ const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
 const K_AX_ERROR_NO_VALUE: AXError = -25212;
 const K_AX_VALUE_TYPE_CF_RANGE: AXValueType = 4;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+const MAX_AX_PARENT_WEBAREA_HOPS: usize = 8;
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct CfRange {
     location: isize,
     length: isize,
@@ -102,6 +104,8 @@ unsafe extern "C" {
     fn CFGetTypeID(cf: *const c_void) -> usize;
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
     fn CFStringGetTypeID() -> usize;
     fn CFStringGetCString(
         the_string: *const c_void,
@@ -654,6 +658,308 @@ impl TargetProvider for MacTargetProvider {
     fn active_modifiers(&self) -> ModifierState {
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0;
         keymap::modifier_state(flags)
+    }
+
+    fn try_direct_ax_write(
+        &self,
+        initial_target: &TargetSnapshot,
+        text: &str,
+        before_write: &mut dyn FnMut() -> bool,
+    ) -> DirectAxWriteOutcome {
+        self.try_direct_ax_selected_text_write(initial_target, text, before_write)
+    }
+}
+
+/// Bundle IDs / prefixes excluded from experimental macOS `AXSelectedText` direct write
+/// (browsers, Electron, Chromium, JetBrains, and web-view editors whose AX setters are unreliable
+/// or corrupt undo/DOM state).
+pub fn is_excluded_from_macos_ax_direct_write(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "com.google.chrome",
+        "org.chromium.",
+        "com.apple.safari",
+        "org.mozilla.firefox",
+        "com.brave.browser",
+        "com.microsoft.edgemac",
+        "company.thebrowser.browser",
+        "com.operasoftware.",
+        "com.vivaldi.",
+        "com.microsoft.vscode",
+        "com.todesktop.",
+        "com.anysphere.cursor",
+        "com.jetbrains.",
+        "com.electron.",
+        "org.electronjs.",
+    ];
+    const EXCLUDED_EXACT: &[&str] = &[
+        "md.obsidian",
+        "notion.id",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "net.whatsapp.whatsapp",
+        "ru.keepcoder.telegram",
+    ];
+    EXCLUDED_EXACT.contains(&lower.as_str())
+        || EXCLUDED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn classify_ax_selected_text_post_state(
+    err: AXError,
+    pre_range: CfRange,
+    pre_len: Option<isize>,
+    utf16_len: isize,
+    post_range: Option<CfRange>,
+    post_len: Option<isize>,
+) -> DirectAxWriteOutcome {
+    if utf16_len <= 0 || pre_range.location < 0 || pre_range.length < 0 {
+        return DirectAxWriteOutcome::DeclinedBeforeMutation;
+    }
+    let unchanged = post_range == Some(pre_range) && post_len == pre_len;
+    if err != K_AX_ERROR_SUCCESS {
+        return if unchanged {
+            DirectAxWriteOutcome::DeclinedBeforeMutation
+        } else {
+            DirectAxWriteOutcome::IndeterminateMutation
+        };
+    }
+    // Control returned `kAXErrorSuccess` while ignoring `AXSelectedText` completely -> safe fallback.
+    if unchanged {
+        return DirectAxWriteOutcome::DeclinedBeforeMutation;
+    }
+    let caret_ok = pre_range
+        .location
+        .checked_add(utf16_len)
+        .is_some_and(|loc| {
+            post_range
+                == Some(CfRange {
+                    location: loc,
+                    length: 0,
+                })
+        });
+    let len_ok = match (pre_len, post_len) {
+        (Some(pre), Some(post)) => {
+            pre.checked_sub(pre_range.length)
+                .and_then(|v| v.checked_add(utf16_len))
+                == Some(post)
+        }
+        (None, _) | (_, None) => true,
+    };
+    if caret_ok && len_ok {
+        DirectAxWriteOutcome::Applied
+    } else {
+        DirectAxWriteOutcome::IndeterminateMutation
+    }
+}
+
+impl MacTargetProvider {
+    /// 6-gate macOS `AXSelectedText` direct insertion (never reads `AXValue` or `AXSelectedText`;
+    /// emits in-band zero-delta `FlagsChanged` sentinel via `before_write` right before mutation).
+    fn try_direct_ax_selected_text_write(
+        &self,
+        initial_target: &TargetSnapshot,
+        text: &str,
+        before_write: &mut dyn FnMut() -> bool,
+    ) -> DirectAxWriteOutcome {
+        let Ok(utf16_len) = isize::try_from(text.encode_utf16().count()) else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        if utf16_len <= 0 {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+
+        // Gate (i): Re-verify Accessibility trust, Secure Event Input, initial snapshot safety,
+        // VerifiedEditor confidence, non-terminal, and live PID + start_time_ticks continuity.
+        if !is_accessibility_trusted() || super::is_secure_event_input_enabled() {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        if !initial_target.is_field_continuity_verified()
+            || initial_target.app.is_terminal_app
+            || initial_target.security.ime_composition != ImeCompositionState::Inactive
+            || initial_target.security.secure_event_input != Some(false)
+        {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        let Some(focus) = initial_target.focus.as_ref() else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        if focus.is_terminal || focus.is_password_field != Some(false) {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        let Some(expected_token) = focus.element_token else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        let Some(proc_id) = initial_target.process.as_ref() else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        let Ok(expected_pid) = libc::pid_t::try_from(proc_id.pid) else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        if expected_pid <= 0
+            || proc_id.start_time_ticks.is_none()
+            || process_start_time_ticks(expected_pid) != proc_id.start_time_ticks
+        {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+
+        // Gate (ii): Exclude browsers / Electron / Chromium / JetBrains / web-view apps.
+        let Some(bundle_id) = bundle_id_for_pid(expected_pid) else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        if initial_target
+            .app
+            .app_id
+            .as_deref()
+            .is_some_and(|expected_id| !expected_id.eq_ignore_ascii_case(&bundle_id))
+            || is_excluded_from_macos_ax_direct_write(&bundle_id)
+        {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+
+        // Gate (iii): Re-query live focused `AXUIElementRef`, confirm same interned token, native
+        // `AXTextArea` / `AXTextField` role, non-password, IME inactive, and zero `AXWebArea`
+        // ancestors within 8 `AXParent` hops.
+        let Some(system_wide) = ax_create_system_wide() else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        let app_el = ax_create_application(expected_pid);
+        let Some(focused_el) = query_focused_element(&system_wide, app_el.as_ref(), expected_pid)
+        else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        if self.intern_element(&focused_el) != Some(expected_token) {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        let Some(role) = ax_copy_role(&focused_el) else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        if !matches!(role.as_str(), "AXTextArea" | "AXTextField") {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        if role == "AXTextField" && text.contains('\n') {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        if classify_password_field(&focused_el, Some(role.as_str()), true, Some(false))
+            != Some(false)
+        {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        let ime_snap = self.ime.snapshot();
+        match ime_snap.kind {
+            SourceKind::PlainLayout => {}
+            SourceKind::InputMethod => {
+                if query_marked_range_state(&focused_el) != ImeCompositionState::Inactive {
+                    return DirectAxWriteOutcome::DeclinedBeforeMutation;
+                }
+            }
+            SourceKind::Unknown => return DirectAxWriteOutcome::DeclinedBeforeMutation,
+        }
+        if has_web_area_ancestor(&focused_el, MAX_AX_PARENT_WEBAREA_HOPS) {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+
+        // Gate (iv): Both `AXSelectedText` and `AXSelectedTextRange` must be settable.
+        if !ax_is_attribute_settable(&focused_el, "AXSelectedText")
+            || !ax_is_attribute_settable(&focused_el, "AXSelectedTextRange")
+        {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+
+        // Gate (v): Read strictly non-content integer metrics (`AXSelectedTextRange` &
+        // `AXNumberOfCharacters`) before mutating.
+        let Some(pre_range) = ax_copy_cf_range_attr(&focused_el, "AXSelectedTextRange") else {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        };
+        let pre_len = ax_copy_isize_attr(&focused_el, "AXNumberOfCharacters");
+
+        // Gate (vi): Emit in-band zero-delta `FlagsChanged` `0xFF` sentinel & word reset right
+        // before calling `AXUIElementSetAttributeValue`, then post-verify caret & length delta.
+        if !before_write() {
+            return DirectAxWriteOutcome::DeclinedBeforeMutation;
+        }
+        let err = ax_set_string_attr(&focused_el, "AXSelectedText", text);
+        let post_range = ax_copy_cf_range_attr(&focused_el, "AXSelectedTextRange");
+        let post_len = ax_copy_isize_attr(&focused_el, "AXNumberOfCharacters");
+
+        classify_ax_selected_text_post_state(
+            err, pre_range, pre_len, utf16_len, post_range, post_len,
+        )
+    }
+}
+
+fn has_web_area_ancestor(element: &CfRef, max_hops: usize) -> bool {
+    let mut cur = element.retain();
+    for _ in 0..max_hops {
+        let Some(node) = cur else {
+            break;
+        };
+        let Some(parent) = ax_copy_element_attr(&node, "AXParent") else {
+            break;
+        };
+        if ax_copy_role(&parent).as_deref() == Some("AXWebArea") {
+            return true;
+        }
+        cur = Some(parent);
+    }
+    false
+}
+
+fn ax_copy_cf_range_attr(element: &CfRef, attr: &str) -> Option<CfRange> {
+    let val = ax_copy_raw_attr(element, attr).ok()?;
+    // SAFETY: `val` is a valid CFTypeRef; `AXValueGetTypeID` returns a constant type ID.
+    if unsafe { CFGetTypeID(val.as_ptr()) != AXValueGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `val` is a verified `AXValueRef`.
+    if unsafe { AXValueGetType(val.as_ptr()) } != K_AX_VALUE_TYPE_CF_RANGE {
+        return None;
+    }
+    let mut range = CfRange::default();
+    // SAFETY: `val` holds a `CFRange` and `range` is valid writable `CfRange`.
+    let ok = unsafe {
+        AXValueGetValue(
+            val.as_ptr(),
+            K_AX_VALUE_TYPE_CF_RANGE,
+            (&mut range as *mut CfRange).cast::<c_void>(),
+        )
+    };
+    (ok != 0 && range.location >= 0 && range.length >= 0).then_some(range)
+}
+
+fn ax_copy_isize_attr(element: &CfRef, attr: &str) -> Option<isize> {
+    let val = ax_copy_raw_attr(element, attr).ok()?;
+    // SAFETY: `val` is a valid CFTypeRef; `CFNumberGetTypeID` returns a constant type ID.
+    if unsafe { CFGetTypeID(val.as_ptr()) != CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut num: i64 = 0;
+    // SAFETY: `val` is a verified `CFNumberRef` and `num` is valid writable `i64`.
+    let ok = unsafe {
+        CFNumberGetValue(
+            val.as_ptr(),
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut num as *mut i64).cast::<c_void>(),
+        )
+    };
+    if ok == 0 || num < 0 {
+        return None;
+    }
+    isize::try_from(num).ok()
+}
+
+fn ax_set_string_attr(element: &CfRef, attr: &str, value: &str) -> AXError {
+    let cf_attr = CFString::from_str(attr);
+    let cf_val = CFString::from_str(value);
+    // SAFETY: `element` is a valid `AXUIElementRef`; `cf_attr` and `cf_val` are live `CFString`s.
+    unsafe {
+        AXUIElementSetAttributeValue(
+            element.as_ptr(),
+            (&*cf_attr as *const CFString).cast::<c_void>(),
+            (&*cf_val as *const CFString).cast::<c_void>(),
+        )
     }
 }
 
@@ -1222,5 +1528,149 @@ mod tests {
         assert_ne!(abc, dvorak);
         assert_ne!(abc, us);
         assert_ne!(dvorak, us);
+    }
+
+    #[test]
+    fn ax_direct_write_exclusion_and_post_verification_matrix() {
+        // Browsers, Electron, JetBrains, and empty IDs are strictly excluded.
+        for excluded in [
+            "",
+            "com.google.Chrome",
+            "com.apple.Safari",
+            "org.mozilla.firefox",
+            "com.microsoft.VSCode",
+            "com.anysphere.cursor",
+            "com.jetbrains.rustrover",
+            "md.obsidian",
+            "notion.id",
+            "com.tinyspeck.slackmacgap",
+            "com.hnc.discord",
+        ] {
+            assert!(
+                is_excluded_from_macos_ax_direct_write(excluded),
+                "{excluded:?} must be excluded from AXSelectedText direct write"
+            );
+        }
+        // Native Cocoa editors pass bundle exclusion gate.
+        for native in [
+            "com.apple.Notes",
+            "com.apple.TextEdit",
+            "com.apple.mail",
+            "com.apple.iWork.Pages",
+        ] {
+            assert!(
+                !is_excluded_from_macos_ax_direct_write(native),
+                "{native:?} should be eligible for AXSelectedText direct write"
+            );
+        }
+
+        // Clean insert at caret (location 10, len 0 -> location 15, len 0; chars 20 -> 25).
+        assert_eq!(
+            classify_ax_selected_text_post_state(
+                K_AX_ERROR_SUCCESS,
+                CfRange {
+                    location: 10,
+                    length: 0
+                },
+                Some(20),
+                5,
+                Some(CfRange {
+                    location: 15,
+                    length: 0
+                }),
+                Some(25),
+            ),
+            DirectAxWriteOutcome::Applied
+        );
+        // Replacing equal-length selection (location 4, len 3 -> location 7, len 0; chars 12 -> 12).
+        assert_eq!(
+            classify_ax_selected_text_post_state(
+                K_AX_ERROR_SUCCESS,
+                CfRange {
+                    location: 4,
+                    length: 3
+                },
+                Some(12),
+                3,
+                Some(CfRange {
+                    location: 7,
+                    length: 0
+                }),
+                Some(12),
+            ),
+            DirectAxWriteOutcome::Applied
+        );
+        // Fake-success no-op control (err == 0, range & len unchanged) -> DeclinedBeforeMutation.
+        assert_eq!(
+            classify_ax_selected_text_post_state(
+                K_AX_ERROR_SUCCESS,
+                CfRange {
+                    location: 10,
+                    length: 0
+                },
+                Some(20),
+                5,
+                Some(CfRange {
+                    location: 10,
+                    length: 0
+                }),
+                Some(20),
+            ),
+            DirectAxWriteOutcome::DeclinedBeforeMutation
+        );
+        // Error with unchanged range/len -> DeclinedBeforeMutation (safe fallback).
+        assert_eq!(
+            classify_ax_selected_text_post_state(
+                K_AX_ERROR_FAILURE,
+                CfRange {
+                    location: 10,
+                    length: 0
+                },
+                Some(20),
+                5,
+                Some(CfRange {
+                    location: 10,
+                    length: 0
+                }),
+                Some(20),
+            ),
+            DirectAxWriteOutcome::DeclinedBeforeMutation
+        );
+        // Error with mutated range -> IndeterminateMutation (must NOT retry).
+        assert_eq!(
+            classify_ax_selected_text_post_state(
+                K_AX_ERROR_FAILURE,
+                CfRange {
+                    location: 10,
+                    length: 0
+                },
+                Some(20),
+                5,
+                Some(CfRange {
+                    location: 12,
+                    length: 0
+                }),
+                Some(22),
+            ),
+            DirectAxWriteOutcome::IndeterminateMutation
+        );
+        // Partial / mismatched length delta -> IndeterminateMutation.
+        assert_eq!(
+            classify_ax_selected_text_post_state(
+                K_AX_ERROR_SUCCESS,
+                CfRange {
+                    location: 10,
+                    length: 0
+                },
+                Some(20),
+                5,
+                Some(CfRange {
+                    location: 15,
+                    length: 0
+                }),
+                Some(23),
+            ),
+            DirectAxWriteOutcome::IndeterminateMutation
+        );
     }
 }

@@ -1185,3 +1185,338 @@ fn sf04_pre_paste_recheck_aborts_and_restores_when_paste_permission_or_terminal_
     assert!(sink.calls.is_empty());
     assert_eq!(clip.inner.items, original);
 }
+
+#[test]
+fn experimental_macos_ax_write_gates_sentinel_fallback_and_indeterminate_stop() {
+    use std::cell::RefCell;
+
+    use seamora_host_policy::inject::{
+        DirectAxWriteOutcome, InjectionFailureReason, TextSinkError, VoiceTextSink,
+    };
+    use seamora_host_policy::target::{TargetProvider, TargetSnapshot};
+
+    struct AxTarget {
+        inner: FakeTargetProvider,
+        outcome: DirectAxWriteOutcome,
+        written_texts: RefCell<Vec<String>>,
+        calls: RefCell<usize>,
+    }
+
+    impl TargetProvider for AxTarget {
+        fn capture_snapshot(&self, activity_epoch: u64) -> TargetSnapshot {
+            self.inner.capture_snapshot(activity_epoch)
+        }
+        fn active_modifiers(&self) -> seamora_host_policy::hotkey::ModifierState {
+            self.inner.active_modifiers()
+        }
+        fn try_direct_ax_write(
+            &self,
+            _initial_target: &TargetSnapshot,
+            text: &str,
+            before_write: &mut dyn FnMut() -> bool,
+        ) -> DirectAxWriteOutcome {
+            *self.calls.borrow_mut() += 1;
+            if !before_write() {
+                return DirectAxWriteOutcome::DeclinedBeforeMutation;
+            }
+            self.written_texts.borrow_mut().push(text.to_owned());
+            self.outcome
+        }
+    }
+
+    struct SentinelSink {
+        word_reset: Rc<WordResetSync>,
+        sentinels: Vec<u64>,
+        unicode_batches: Vec<String>,
+        paste_calls: usize,
+        fail_sentinel: bool,
+    }
+
+    impl VoiceTextSink for SentinelSink {
+        fn emit_unicode_batch(&mut self, text: &str, _marker: u64) -> Result<(), TextSinkError> {
+            self.unicode_batches.push(text.to_owned());
+            Ok(())
+        }
+        fn trigger_paste(&mut self, _marker: u64) -> Result<(), TextSinkError> {
+            self.paste_calls += 1;
+            Ok(())
+        }
+        fn emit_word_reset_sentinel(&mut self, marker: u64) -> Result<(), TextSinkError> {
+            assert!(
+                self.word_reset.is_pending(),
+                "word_reset must be requested BEFORE sentinel is emitted"
+            );
+            if self.fail_sentinel {
+                return Err(TextSinkError::UnicodeEmitFailed);
+            }
+            self.sentinels.push(marker);
+            Ok(())
+        }
+    }
+
+    let clock = FakeClock::new(0);
+    let snap = safe_target(0);
+
+    // 1. Default config (`experimental_macos_ax_write == false`) never touches `try_direct_ax_write`.
+    let ax_off = AxTarget {
+        inner: FakeTargetProvider::new(snap.clone()),
+        outcome: DirectAxWriteOutcome::Applied,
+        written_texts: RefCell::new(Vec::new()),
+        calls: RefCell::new(0),
+    };
+    let wr = Rc::new(WordResetSync::new());
+    let mut sink = SentinelSink {
+        word_reset: Rc::clone(&wr),
+        sentinels: Vec::new(),
+        unicode_batches: Vec::new(),
+        paste_calls: 0,
+        fail_sentinel: false,
+    };
+    let mut clip = FakeClipboard::with_items(vec![]);
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &ax_off,
+        sink: &mut sink,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let out_off = VoiceTextInjector::default().inject(&snap, 0, "hello", &mut rt);
+    assert_eq!(
+        out_off,
+        InjectionOutcome::Ok {
+            method: InjectionMethod::DirectUnicodeBatches,
+            batches_sent: 1,
+            clipboard_restore: None,
+        }
+    );
+    assert_eq!(*ax_off.calls.borrow(), 0);
+
+    // 2. Enabled + `Applied`: preserves `\n\n`, emits reset sentinel, zero clipboard touches!
+    let mut cfg = VoiceInjectorConfig {
+        experimental_macos_ax_write: true,
+        ..VoiceInjectorConfig::default()
+    };
+    cfg.clipboard.enabled = true;
+    let injector = VoiceTextInjector::new(cfg);
+
+    let ax_ok = AxTarget {
+        inner: FakeTargetProvider::new(snap.clone()),
+        outcome: DirectAxWriteOutcome::Applied,
+        written_texts: RefCell::new(Vec::new()),
+        calls: RefCell::new(0),
+    };
+    let wr = Rc::new(WordResetSync::new());
+    let mut sink = SentinelSink {
+        word_reset: Rc::clone(&wr),
+        sentinels: Vec::new(),
+        unicode_batches: Vec::new(),
+        paste_calls: 0,
+        fail_sentinel: false,
+    };
+    let mut clip = FakeClipboard::with_items(vec![]);
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &ax_ok,
+        sink: &mut sink,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let out_ok = injector.inject(&snap, 0, "Line 1\n\nLine 2", &mut rt);
+    assert_eq!(
+        out_ok,
+        InjectionOutcome::Ok {
+            method: InjectionMethod::AxSelectedTextDirect,
+            batches_sent: 1,
+            clipboard_restore: None,
+        }
+    );
+    assert_eq!(
+        ax_ok.written_texts.borrow().as_slice(),
+        ["Line 1\n\nLine 2"]
+    );
+    assert_eq!(sink.sentinels, vec![VOICE_INJECTION_MARKER]);
+    assert_eq!(sink.paste_calls, 0);
+    assert!(sink.unicode_batches.is_empty());
+
+    // 3. `DeclinedBeforeMutation` (including when sentinel fails) safely falls back to Direct Unicode.
+    let ax_dec = AxTarget {
+        inner: FakeTargetProvider::new(snap.clone()),
+        outcome: DirectAxWriteOutcome::Applied,
+        written_texts: RefCell::new(Vec::new()),
+        calls: RefCell::new(0),
+    };
+    let wr = Rc::new(WordResetSync::new());
+    let mut sink = SentinelSink {
+        word_reset: Rc::clone(&wr),
+        sentinels: Vec::new(),
+        unicode_batches: Vec::new(),
+        paste_calls: 0,
+        fail_sentinel: true,
+    };
+    let mut clip = FakeClipboard::with_items(vec![]);
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &ax_dec,
+        sink: &mut sink,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let out_fb = injector.inject(&snap, 0, "short fallback", &mut rt);
+    assert_eq!(
+        out_fb,
+        InjectionOutcome::Ok {
+            method: InjectionMethod::DirectUnicodeBatches,
+            batches_sent: 1,
+            clipboard_restore: None,
+        }
+    );
+    assert!(ax_dec.written_texts.borrow().is_empty());
+    assert_eq!(sink.unicode_batches, vec!["short fallback"]);
+
+    // 4. `IndeterminateMutation` MUST STOP immediately with `partial: true`, never retrying!
+    let ax_ind = AxTarget {
+        inner: FakeTargetProvider::new(snap.clone()),
+        outcome: DirectAxWriteOutcome::IndeterminateMutation,
+        written_texts: RefCell::new(Vec::new()),
+        calls: RefCell::new(0),
+    };
+    let wr = Rc::new(WordResetSync::new());
+    let mut sink = SentinelSink {
+        word_reset: Rc::clone(&wr),
+        sentinels: Vec::new(),
+        unicode_batches: Vec::new(),
+        paste_calls: 0,
+        fail_sentinel: false,
+    };
+    let mut clip = FakeClipboard::with_items(vec![]);
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &ax_ind,
+        sink: &mut sink,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let out_ind = injector.inject(&snap, 0, "do not duplicate", &mut rt);
+    assert_eq!(
+        out_ind,
+        InjectionOutcome::Failed {
+            partial: true,
+            batches_sent: 1,
+            total_batches: 1,
+            reason: InjectionFailureReason::AxWriteIndeterminate,
+        }
+    );
+    assert_eq!(sink.paste_calls, 0);
+    assert!(sink.unicode_batches.is_empty());
+}
+
+#[test]
+fn multiline_without_clipboard_behaviors_ask_hold_and_flatten() {
+    use seamora_host_policy::inject::MultilineWithoutClipboardBehavior;
+    use seamora_host_policy::target::ContinuityConfidence;
+
+    let clock = FakeClock::new(0);
+
+    // 1. `AskOnFirstUse` on a verified multiline editor with clipboard OFF -> holds with
+    //    `MultilineClipboardOptInRequired`, emits zero keys, does not touch clipboard.
+    let mut editor_snap = safe_target(0);
+    editor_snap.app.clipboard_paste_allowed = false; // Mirrors `ConfigurableAppPolicy(false)`!
+    let targets = FakeTargetProvider::new(editor_snap.clone());
+    let wr = Rc::new(WordResetSync::new());
+    let mut sink = FakeVoiceTextSink::new(Rc::clone(&wr));
+    let mut clip = FakeClipboard::with_items(vec![]);
+    let mut waiter = FakeWaiter::new(&clock);
+    let mut rt = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &targets,
+        sink: &mut sink,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let mut cfg = VoiceInjectorConfig::default();
+    cfg.clipboard.enabled = false;
+    cfg.multiline_without_clipboard = MultilineWithoutClipboardBehavior::AskOnFirstUse;
+    let injector = VoiceTextInjector::new(cfg);
+
+    let out = injector.inject(&editor_snap, 0, "Paragraph 1\n\nParagraph 2", &mut rt);
+    assert_eq!(
+        out,
+        InjectionOutcome::Held(HoldReason::MultilineClipboardOptInRequired)
+    );
+    assert!(sink.calls.is_empty(), "must not emit keys on JIT hold");
+
+    // 2. `AskOnFirstUse` on a CoarseContainer (Electron/Chrome) MUST NOT prompt for clipboard
+    //    paste (which is forbidden on coarse containers); it flattens to Direct Unicode instead.
+    let mut coarse_snap = safe_target(0);
+    coarse_snap.continuity = ContinuityConfidence::CoarseContainer;
+    coarse_snap.security.input_source_token = Some(1001);
+    coarse_snap.app.clipboard_paste_allowed = false;
+    let coarse_targets = FakeTargetProvider::new(coarse_snap.clone());
+    let mut sink2 = FakeVoiceTextSink::new(Rc::clone(&wr));
+    let mut rt2 = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &coarse_targets,
+        sink: &mut sink2,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let out_coarse = injector.inject(&coarse_snap, 0, "Line A\n\nLine B", &mut rt2);
+    assert_eq!(
+        out_coarse,
+        InjectionOutcome::Ok {
+            method: InjectionMethod::DirectUnicodeBatches,
+            batches_sent: 1,
+            clipboard_restore: None,
+        }
+    );
+
+    // 3. `HoldInPanel` holds multiline transcripts even without clipboard opt-in prompt.
+    let mut hold_cfg = cfg;
+    hold_cfg.multiline_without_clipboard = MultilineWithoutClipboardBehavior::HoldInPanel;
+    let hold_injector = VoiceTextInjector::new(hold_cfg);
+    let mut sink3 = FakeVoiceTextSink::new(Rc::clone(&wr));
+    let mut rt3 = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &targets,
+        sink: &mut sink3,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let out_hold = hold_injector.inject(&editor_snap, 0, "Line 1\nLine 2", &mut rt3);
+    assert_eq!(
+        out_hold,
+        InjectionOutcome::Held(HoldReason::MultilineHeldByPolicy)
+    );
+    assert!(sink3.calls.is_empty());
+
+    // 4. `AskOnFirstUse` when `clipboard.enabled == true` and `clipboard_paste_allowed == true`
+    //    goes straight to Guarded Clipboard Paste without holding!
+    let mut enabled_snap = safe_target(0);
+    enabled_snap.app.clipboard_paste_allowed = true;
+    let enabled_targets = FakeTargetProvider::new(enabled_snap.clone());
+    let mut enabled_cfg = cfg;
+    enabled_cfg.clipboard.enabled = true;
+    let enabled_injector = VoiceTextInjector::new(enabled_cfg);
+    let mut sink4 = FakeVoiceTextSink::new(Rc::clone(&wr));
+    let mut rt4 = InjectionRuntime {
+        clock: &clock,
+        waiter: &mut waiter,
+        targets: &enabled_targets,
+        sink: &mut sink4,
+        clipboard: &mut clip,
+        word_reset: &wr,
+    };
+    let out_paste = enabled_injector.inject(&enabled_snap, 0, "Para 1\n\nPara 2", &mut rt4);
+    assert!(matches!(out_paste, InjectionOutcome::PasteTriggered { .. }));
+}

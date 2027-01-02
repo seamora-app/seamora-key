@@ -1348,6 +1348,13 @@ unsafe extern "C-unwind" fn tap_callback(
                     ));
                 }
                 ctx.processor.on_voice_event();
+                if event_type == CGEventType::FlagsChanged
+                    && CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode)
+                        as u16
+                        == seamora_host_policy::VOICE_RESET_SENTINEL_KEYCODE
+                {
+                    return std::ptr::null_mut();
+                }
                 return event_ptr.as_ptr();
             }
             MarkedEventDisposition::ProcessRealKey => {}

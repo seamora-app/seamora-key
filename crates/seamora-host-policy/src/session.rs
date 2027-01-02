@@ -4,8 +4,9 @@ use std::time::Duration;
 use crate::clipboard::{ClipboardBackend, ClipboardRestoreStatus};
 use crate::hotkey::{ActivationMode, HotkeySignal};
 use crate::inject::{
-    HoldReason, InjectionMethod, InjectionOutcome, InjectionRuntime, VoiceInjectorConfig,
-    VoiceTextInjector, VoiceTextSink, Waiter,
+    HoldReason, InjectionMethod, InjectionOutcome, InjectionRuntime,
+    MultilineWithoutClipboardBehavior, VoiceInjectorConfig, VoiceTextInjector, VoiceTextSink,
+    Waiter,
 };
 use crate::target::{
     ActivityEvent, ActivityTracker, BlockReason, ContinuityCheck, ContinuityMismatch,
@@ -186,6 +187,7 @@ impl InsertStatus {
 pub struct InsertResult {
     pub session_id: SessionId,
     pub status: InsertStatus,
+    pub hold_reason: Option<HoldReason>,
     pub may_be_partial: bool,
     pub method: Option<InjectionMethod>,
     pub batches_sent: usize,
@@ -321,6 +323,7 @@ pub struct HostSessionController<G> {
     injector: VoiceTextInjector,
     closed: ClosedSessionHistory,
     voice_fault: Option<VoiceFaultReason>,
+    last_multiline_opt_in_target: Option<(SessionId, TargetSnapshot)>,
 }
 
 impl<G: SessionIdGenerator> HostSessionController<G> {
@@ -337,6 +340,7 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
             injector,
             closed,
             voice_fault: None,
+            last_multiline_opt_in_target: None,
         }
     }
 
@@ -348,6 +352,37 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
     pub fn set_clipboard_paste_enabled(&mut self, enabled: bool) {
         self.config.injector.clipboard.enabled = enabled;
         self.injector.set_clipboard_enabled(enabled);
+    }
+
+    /// Dynamically update whether experimental macOS `AXSelectedText` direct write is enabled.
+    pub fn set_experimental_macos_ax_write(&mut self, enabled: bool) {
+        self.config.injector.experimental_macos_ax_write = enabled;
+        self.injector.set_experimental_macos_ax_write(enabled);
+    }
+
+    /// Dynamically update multiline handling when Guarded Clipboard Paste is disabled.
+    pub fn set_multiline_without_clipboard(&mut self, behavior: MultilineWithoutClipboardBehavior) {
+        self.config.injector.multiline_without_clipboard = behavior;
+        self.injector.set_multiline_without_clipboard(behavior);
+    }
+
+    /// Consumes (single-use) the verified `initial_target` snapshot captured when `session_id`
+    /// was held with [`HoldReason::MultilineClipboardOptInRequired`].
+    pub fn take_multiline_opt_in_target(
+        &mut self,
+        session_id: SessionId,
+    ) -> Option<TargetSnapshot> {
+        if self
+            .last_multiline_opt_in_target
+            .as_ref()
+            .is_some_and(|(sid, _)| *sid == session_id)
+        {
+            self.last_multiline_opt_in_target
+                .take()
+                .map(|(_, snap)| snap)
+        } else {
+            None
+        }
     }
 
     pub fn readiness(&self) -> ReadinessState {
@@ -473,12 +508,14 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
         self.connection_epoch = self.connection_epoch.saturating_add(1);
         self.readiness.peer_authenticated = false;
         self.readiness.agent_ready = false;
+        self.last_multiline_opt_in_target = None;
         self.cancel_active(CancelReason::IpcDisconnected)
     }
 
     /// OS hook died, was disabled, or is being reinstalled. Never resumes the old session.
     pub fn on_hook_lost(&mut self) -> Vec<HostCommand> {
         self.readiness.hook_healthy = false;
+        self.last_multiline_opt_in_target = None;
         self.cancel_active(CancelReason::HookLost)
     }
 
@@ -490,10 +527,12 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
     }
 
     pub fn on_screen_locked(&mut self) -> Vec<HostCommand> {
+        self.last_multiline_opt_in_target = None;
         self.cancel_active(CancelReason::ScreenLocked)
     }
 
     pub fn on_system_sleep(&mut self) -> Vec<HostCommand> {
+        self.last_multiline_opt_in_target = None;
         self.cancel_active(CancelReason::SystemSleep)
     }
 
@@ -505,6 +544,7 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
     /// ownership, and emit `HostCommand::HostReleased`. Keyboard hook stays intact.
     pub fn on_host_release(&mut self) -> Vec<HostCommand> {
         self.readiness.voice_enabled = false;
+        self.last_multiline_opt_in_target = None;
         let mut cmds = self.cancel_active(CancelReason::HostSwitch);
         cmds.push(HostCommand::HostReleased);
         cmds
@@ -549,6 +589,7 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
         if !changed {
             return Vec::new();
         }
+        self.last_multiline_opt_in_target = None;
 
         match &mut self.phase {
             Phase::Recording(_) => {
@@ -728,6 +769,7 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
     {
         // Always enforce monotonic deadlines before accepting an insert.
         let mut cmds = self.tick(runtime.clock);
+        self.last_multiline_opt_in_target = None;
 
         let is_matching_waiting = matches!(
             &self.phase,
@@ -748,6 +790,7 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
             cmds.push(HostCommand::InsertResult(InsertResult {
                 session_id,
                 status,
+                hold_reason: None,
                 may_be_partial: false,
                 method: None,
                 batches_sent: 0,
@@ -782,6 +825,7 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
                 InsertResult {
                     session_id,
                     status,
+                    hold_reason: None,
                     may_be_partial: false,
                     method: None,
                     batches_sent: 0,
@@ -793,6 +837,12 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
                 let outcome =
                     self.injector
                         .inject(&initial_target, self.activity.epoch(), raw_text, runtime);
+                if matches!(
+                    outcome,
+                    InjectionOutcome::Held(HoldReason::MultilineClipboardOptInRequired)
+                ) {
+                    self.last_multiline_opt_in_target = Some((session_id, initial_target));
+                }
                 map_injection_outcome(session_id, outcome)
             }
         };
@@ -815,6 +865,7 @@ impl<G: SessionIdGenerator> HostSessionController<G> {
             self.phase = Phase::NotReady;
             return Vec::new();
         }
+        self.last_multiline_opt_in_target = None;
 
         // Capture initial target snapshot and seed ActivityTracker without incrementing epoch
         // for this session-control trigger.
@@ -935,6 +986,7 @@ fn map_injection_outcome(session_id: SessionId, outcome: InjectionOutcome) -> In
         } => InsertResult {
             session_id,
             status: InsertStatus::Ok,
+            hold_reason: None,
             may_be_partial: false,
             method: Some(method),
             batches_sent,
@@ -943,6 +995,7 @@ fn map_injection_outcome(session_id: SessionId, outcome: InjectionOutcome) -> In
         InjectionOutcome::PasteTriggered { restore_status } => InsertResult {
             session_id,
             status: InsertStatus::Ok,
+            hold_reason: None,
             may_be_partial: false,
             method: Some(InjectionMethod::GuardedClipboardPaste),
             batches_sent: 1,
@@ -951,6 +1004,7 @@ fn map_injection_outcome(session_id: SessionId, outcome: InjectionOutcome) -> In
         InjectionOutcome::PasteIndeterminate { restore_status } => InsertResult {
             session_id,
             status: InsertStatus::InjectionFailed,
+            hold_reason: None,
             may_be_partial: true,
             method: Some(InjectionMethod::GuardedClipboardPaste),
             batches_sent: 0,
@@ -970,6 +1024,7 @@ fn map_injection_outcome(session_id: SessionId, outcome: InjectionOutcome) -> In
             InsertResult {
                 session_id,
                 status,
+                hold_reason: None,
                 may_be_partial: false,
                 method: None,
                 batches_sent: 0,
@@ -984,11 +1039,14 @@ fn map_injection_outcome(session_id: SessionId, outcome: InjectionOutcome) -> In
                 HoldReason::UnknownSafety(_)
                 | HoldReason::ClipboardNotPreservable(_)
                 | HoldReason::ClipboardChangedBeforePaste
-                | HoldReason::DirectUnicodeDisallowed => InsertStatus::HeldUnknownSafety,
+                | HoldReason::DirectUnicodeDisallowed
+                | HoldReason::MultilineClipboardOptInRequired
+                | HoldReason::MultilineHeldByPolicy => InsertStatus::HeldUnknownSafety,
             };
             InsertResult {
                 session_id,
                 status,
+                hold_reason: Some(hold),
                 may_be_partial: false,
                 method: None,
                 batches_sent: 0,
@@ -1002,6 +1060,7 @@ fn map_injection_outcome(session_id: SessionId, outcome: InjectionOutcome) -> In
         } => InsertResult {
             session_id,
             status: InsertStatus::InjectionFailed,
+            hold_reason: None,
             may_be_partial: partial,
             method: None,
             batches_sent,

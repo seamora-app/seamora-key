@@ -39,6 +39,12 @@ pub const KEYBOARD_INJECTION_MARKER: u64 = 0x534D_4B59;
 /// distinguish voice output from keyboard edits. Never used for authentication.
 pub const VOICE_INJECTION_MARKER: u64 = 0x534D_5643;
 
+/// Reserved virtual keycode (`0xFF`) used on macOS for an in-band zero-delta
+/// `CGEventType::FlagsChanged` word-reset sentinel emitted immediately before direct
+/// `AXSelectedText` insertion so CakCak's `CGEventTap` resets its active Vietnamese word buffer
+/// synchronously in WindowServer FIFO order without emitting any text or beep.
+pub const VOICE_RESET_SENTINEL_KEYCODE: u16 = 0xFF;
+
 /// Provenance of an OS input event for loop avoidance and activity accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventOrigin {
